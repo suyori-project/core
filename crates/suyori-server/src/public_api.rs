@@ -38,27 +38,32 @@ use suyori_contracts::suyori::api::v1::{
 };
 use suyori_contracts::suyori::common::v1::{
     AnimeFormat as ProtoAnimeFormat, Artwork as ProtoArtwork, CanonicalRef,
-    ConflictPolicy as ProtoConflictPolicy, EpisodeKind as ProtoEpisodeKind, EpisodeRef,
-    ExternalId as ProtoExternalId, FallbackDecision, FallbackTrace, HdrProfile as ProtoHdrProfile,
+    ConflictPolicy as ProtoConflictPolicy, DeliveryMode as ProtoDeliveryMode,
+    EpisodeKind as ProtoEpisodeKind, EpisodeRef, ExternalId as ProtoExternalId, FallbackDecision,
+    FallbackTrace, HardwareAccelKind as ProtoHwAccelKind, HdrProfile as ProtoHdrProfile,
     LocalizedText as ProtoLocalizedText, MediaDomain as ProtoMediaDomain, PageResponse,
     ReleaseStatus as ProtoReleaseStatus, SyncRole as ProtoSyncRole,
     WatchStatus as ProtoWatchStatus,
 };
 use suyori_contracts::suyori::plugin::v1::{
-    AvailabilityState, CheckAvailabilityRequest, CompleteAuthorizationRequest, EpisodeMetadata,
-    ExchangeTrackerOAuthRequest, GetIdentityCapabilitiesRequest, IdentityPluginServiceClient,
-    IndexerPluginServiceClient, LibraryPluginServiceClient, MediaMetadata, MediaStreamDescriptor,
-    PollDeviceFlowRequest, ReleaseProtocol, ResolveStreamRequest, SearchByIdsRequest,
-    SourcePluginServiceClient, StartAuthorizationRequest, StartDeviceFlowRequest,
-    StartTrackerOAuthRequest,
+    AnalyzeCandidatesRequest, AvailabilityState, CheckAvailabilityRequest,
+    CompleteAuthorizationRequest, EpisodeMetadata, ExchangeTrackerOAuthRequest, GetChaptersRequest,
+    GetIdentityCapabilitiesRequest, GetPlaybackSegmentsRequest, GetTransformCapabilitiesRequest,
+    GetTrickplayRequest, IdentityPluginServiceClient, IndexerPluginServiceClient,
+    LibraryPluginServiceClient, MediaMetadata, MediaStreamDescriptor,
+    PlaybackEnrichmentPluginServiceClient, PlaybackTransformPluginServiceClient,
+    PollDeviceFlowRequest, ReleaseIntelligencePluginServiceClient, ReleaseProtocol,
+    ResolveStreamRequest, SearchByIdsRequest, SearchSubtitlesRequest, SourcePluginServiceClient,
+    StartAuthorizationRequest, StartDeviceFlowRequest, StartTrackerOAuthRequest,
+    StartTransformSessionRequest, SubtitlesPluginServiceClient, TransformPolicyLimits,
 };
 use suyori_domain::DomainError;
 use suyori_domain::media::{
     AnimeFormat, CanonicalEpisode, CanonicalMedia, EpisodeKind, MediaDomain, ReleaseStatus,
 };
 use suyori_domain::playback::{
-    CandidateAvailabilityState, CandidateInput, ClientProfile, StreamSpec, negotiate_delivery,
-    rank_candidates,
+    CandidateAvailabilityState, CandidateInput, ClientProfile, DeliveryMode, IntelSignal,
+    StreamSpec, TransformWorkerSnapshot, negotiate_delivery, rank_candidates,
 };
 use suyori_domain::smart_view::{evaluate_layout, evaluate_smart_view_in_memory};
 use suyori_domain::sync::{LibraryEntryState, WatchStatus};
@@ -1352,6 +1357,45 @@ impl PlaybackService for PublicApiHandler {
             }
         }
 
+        // 2b. Collect advisory signals from configured `release_intelligence` plugins.
+        let mut intel_signals = Vec::new();
+        for ip in self.state.plugins.by_category("release_intelligence") {
+            let ip_id = ip.config.id.clone();
+            let cref = canonical_ref.clone();
+            let eref = episode_ref.clone();
+            let cands = raw_candidates.clone();
+            if let Ok(signals) = self
+                .state
+                .plugins
+                .execute_guarded(&ip_id, |cfg| async move {
+                    let client =
+                        ReleaseIntelligencePluginServiceClient::new(HttpClient::plaintext(), cfg);
+                    let resp = client
+                        .analyze_candidates(AnalyzeCandidatesRequest {
+                            media: MessageField::some(cref),
+                            episode: eref.map(MessageField::some).unwrap_or_default(),
+                            candidates: cands,
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .into_view()
+                        .to_owned_message();
+                    Ok(resp.signals)
+                })
+                .await
+            {
+                for sig in signals {
+                    intel_signals.push(IntelSignal {
+                        candidate_id: sig.candidate_id,
+                        signal_key: sig.signal_key,
+                        score_delta_hint: sig.score_delta_hint,
+                        badges: sig.badges,
+                    });
+                }
+            }
+        }
+
         // 3. Apply declarative ranking profile + guardrails (cached_only enforced here!).
         let ranking_profile = self
             .state
@@ -1379,7 +1423,7 @@ impl PlaybackService for PublicApiHandler {
 
         let (ranked, prior_decisions) = rank_candidates(
             &candidate_inputs,
-            &[],
+            &intel_signals,
             &ranking_profile,
             &client_profile,
             &delivery_policy,
@@ -1398,6 +1442,7 @@ impl PlaybackService for PublicApiHandler {
         // 4. Resolve stream URL from winning source plugin.
         let allow_uncached = !ranking_profile.cached_only;
         let prefer_redirect = delivery_policy.prefer_direct_redirect;
+        let resolve_ep = episode_ref.clone();
         let resolved_stream = self
             .state
             .plugins
@@ -1406,7 +1451,7 @@ impl PlaybackService for PublicApiHandler {
                 let resp = client
                     .resolve_stream(ResolveStreamRequest {
                         candidate: MessageField::some(winner_proto_cand),
-                        episode: episode_ref.map(MessageField::some).unwrap_or_default(),
+                        episode: resolve_ep.map(MessageField::some).unwrap_or_default(),
                         allow_uncached,
                         prefer_direct_redirect: prefer_redirect,
                         raw_payload: Default::default(),
@@ -1423,6 +1468,49 @@ impl PlaybackService for PublicApiHandler {
             .await
             .map_err(|e| ConnectError::unavailable(e.to_string()))?;
 
+        // 4b. Probe optional `playback_transform` worker plugin (e.g. `worker-ffmpeg`) if configured.
+        let mut worker_snapshot: Option<TransformWorkerSnapshot> = None;
+        for wp in self.state.plugins.by_category("playback_transform") {
+            let wp_id = wp.config.id.clone();
+            if let Ok(Some(caps)) = self
+                .state
+                .plugins
+                .execute_guarded(&wp_id, |cfg| async move {
+                    let client =
+                        PlaybackTransformPluginServiceClient::new(HttpClient::plaintext(), cfg);
+                    let resp = client
+                        .get_transform_capabilities(GetTransformCapabilitiesRequest::default())
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .into_view()
+                        .to_owned_message();
+                    Ok(resp.capabilities.into_option())
+                })
+                .await
+            {
+                worker_snapshot = Some(TransformWorkerSnapshot {
+                    plugin_id: wp_id,
+                    supported_modes: caps
+                        .supported_modes
+                        .iter()
+                        .filter_map(|m| from_proto_delivery_mode(m.as_known()?))
+                        .collect(),
+                    hardware_accel: caps
+                        .hardware_accel
+                        .iter()
+                        .map(|h| proto_hw_accel_str(h.as_known()).to_string())
+                        .collect(),
+                    preserves_ass_subtitles: caps.preserves_ass_subtitles,
+                    preserves_embedded_fonts: caps.preserves_embedded_fonts,
+                    preserves_chapters: caps.preserves_chapters,
+                    preserves_hdr_metadata: caps.preserves_hdr_metadata,
+                    max_concurrent_sessions: caps.max_concurrent_sessions,
+                    active_sessions: caps.active_sessions,
+                });
+                break;
+            }
+        }
+
         // 5. Negotiate delivery mode & capture transparent FallbackTrace.
         let stream_spec = StreamSpec {
             source_plugin_id: winner.candidate.source_plugin_id.clone(),
@@ -1438,11 +1526,143 @@ impl PlaybackService for PublicApiHandler {
             &stream_spec,
             &client_profile,
             &delivery_policy,
-            None,
+            worker_snapshot.as_ref(),
             prior_decisions,
             OffsetDateTime::now_utc(),
         )
         .map_err(domain_err_to_connect)?;
+
+        // 5b. If transform worker was selected, start the transform session out-of-process.
+        let mut final_stream = resolved_stream.clone();
+        if !trace_record.transform_worker_plugin_id.is_empty() {
+            let worker_id = trace_record.transform_worker_plugin_id.clone();
+            let src_stream = resolved_stream.clone();
+            let client_caps_msg = req.client.clone();
+            let limits = TransformPolicyLimits {
+                allow_lossless_remux: delivery_policy.allow_lossless_remux,
+                allow_audio_transcode: delivery_policy.allow_audio_transcode,
+                allow_video_transcode: delivery_policy.allow_video_transcode,
+                preserve_ass_subtitles: delivery_policy.preserve_ass_subtitles,
+                preserve_hdr_metadata: delivery_policy.preserve_hdr_metadata,
+                ..Default::default()
+            };
+            let started = self
+                .state
+                .plugins
+                .execute_guarded(&worker_id, |cfg| async move {
+                    let client =
+                        PlaybackTransformPluginServiceClient::new(HttpClient::plaintext(), cfg);
+                    let resp = client
+                        .start_transform_session(StartTransformSessionRequest {
+                            source_stream: MessageField::some(src_stream),
+                            client: client_caps_msg,
+                            limits: MessageField::some(limits),
+                            start_position_seconds: 0.0,
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .into_view()
+                        .to_owned_message();
+                    Ok(resp)
+                })
+                .await
+                .map_err(|e| ConnectError::unavailable(e.to_string()))?;
+
+            final_stream.session_id = started.transform_session_id;
+            final_stream.stream_url = started.playlist_or_stream_url;
+            final_stream.required_headers = started.headers;
+        }
+
+        // 5c. Collect optional subtitles and playback enrichment (best-effort; never blocks playback).
+        let mut subtitles = Vec::new();
+        for sub_plugin in self.state.plugins.by_category("subtitles") {
+            let pid = sub_plugin.config.id.clone();
+            let cref = canonical_ref.clone();
+            let eref = episode_ref.clone();
+            let rel_title = winner.candidate.title.clone();
+            if let Ok(tracks) = self
+                .state
+                .plugins
+                .execute_guarded(&pid, |cfg| async move {
+                    let client = SubtitlesPluginServiceClient::new(HttpClient::plaintext(), cfg);
+                    let resp = client
+                        .search_subtitles(SearchSubtitlesRequest {
+                            media: MessageField::some(cref),
+                            episode: eref.map(MessageField::some).unwrap_or_default(),
+                            languages: vec!["en".into()],
+                            file_hash: String::new(),
+                            release_title: rel_title,
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?
+                        .into_view()
+                        .to_owned_message();
+                    Ok(resp.tracks)
+                })
+                .await
+            {
+                subtitles.extend(tracks);
+            }
+        }
+
+        let mut segments = Vec::new();
+        let mut chapters = Vec::new();
+        let mut trickplay = None;
+        for enr_plugin in self.state.plugins.by_category("playback_enrichment") {
+            let pid = enr_plugin.config.id.clone();
+            let cref = canonical_ref.clone();
+            let eref = episode_ref.clone();
+            let stream_url = final_stream.stream_url.clone();
+            if let Ok((segs, chaps, sheet)) = self
+                .state
+                .plugins
+                .execute_guarded(&pid, |cfg| async move {
+                    let client =
+                        PlaybackEnrichmentPluginServiceClient::new(HttpClient::plaintext(), cfg);
+                    let seg_resp = client
+                        .get_playback_segments(GetPlaybackSegmentsRequest {
+                            media: MessageField::some(cref.clone()),
+                            episode: eref.clone().map(MessageField::some).unwrap_or_default(),
+                            duration_seconds: None,
+                            ..Default::default()
+                        })
+                        .await
+                        .map(|r| r.into_view().to_owned_message().segments)
+                        .unwrap_or_default();
+                    let chap_resp = client
+                        .get_chapters(GetChaptersRequest {
+                            media: MessageField::some(cref.clone()),
+                            episode: eref.clone().map(MessageField::some).unwrap_or_default(),
+                            stream_url,
+                            ..Default::default()
+                        })
+                        .await
+                        .map(|r| r.into_view().to_owned_message().chapters)
+                        .unwrap_or_default();
+                    let tp_resp = client
+                        .get_trickplay(GetTrickplayRequest {
+                            media: MessageField::some(cref),
+                            episode: eref.map(MessageField::some).unwrap_or_default(),
+                            ..Default::default()
+                        })
+                        .await
+                        .ok()
+                        .and_then(|r| r.into_view().to_owned_message().sheet.into_option());
+                    Ok((seg_resp, chap_resp, tp_resp))
+                })
+                .await
+            {
+                segments.extend(segs);
+                chapters.extend(chaps);
+                if trickplay.is_none()
+                    && let Some(s) = sheet
+                {
+                    trickplay = Some(s);
+                }
+            }
+        }
 
         let proto_trace = FallbackTrace {
             trace_id: trace_record.trace_id.to_string(),
@@ -1483,9 +1703,13 @@ impl PlaybackService for PublicApiHandler {
         Ok(Response::new(ResolvePlaybackResponse {
             primary_stream: MessageField::some(MediaStreamDescriptor {
                 delivery_mode: proto_trace.selected_mode,
-                ..resolved_stream
+                ..final_stream
             }),
             fallback_options,
+            subtitles,
+            segments,
+            chapters,
+            trickplay: trickplay.map(MessageField::some).unwrap_or_default(),
             trace: MessageField::some(proto_trace),
             ..Default::default()
         }))
@@ -2105,6 +2329,26 @@ fn proto_hdr_to_str(hdr: Option<ProtoHdrProfile>) -> &'static str {
         Some(ProtoHdrProfile::HDR_PROFILE_DOLBY_VISION) => "dolby_vision",
         Some(ProtoHdrProfile::HDR_PROFILE_HLG) => "hlg",
         _ => "sdr",
+    }
+}
+
+fn from_proto_delivery_mode(mode: ProtoDeliveryMode) -> Option<DeliveryMode> {
+    match mode {
+        ProtoDeliveryMode::DELIVERY_MODE_DIRECT_REDIRECT => Some(DeliveryMode::DirectRedirect),
+        ProtoDeliveryMode::DELIVERY_MODE_DIRECT_STREAM => Some(DeliveryMode::DirectStream),
+        ProtoDeliveryMode::DELIVERY_MODE_LOSSLESS_REMUX => Some(DeliveryMode::LosslessRemux),
+        ProtoDeliveryMode::DELIVERY_MODE_AUDIO_TRANSCODE => Some(DeliveryMode::AudioTranscode),
+        ProtoDeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE => Some(DeliveryMode::VideoTranscode),
+        ProtoDeliveryMode::DELIVERY_MODE_UNSPECIFIED => None,
+    }
+}
+
+fn proto_hw_accel_str(hw: Option<ProtoHwAccelKind>) -> &'static str {
+    match hw {
+        Some(ProtoHwAccelKind::HARDWARE_ACCEL_KIND_QSV) => "qsv",
+        Some(ProtoHwAccelKind::HARDWARE_ACCEL_KIND_VAAPI) => "vaapi",
+        Some(ProtoHwAccelKind::HARDWARE_ACCEL_KIND_NVENC) => "nvenc",
+        _ => "none",
     }
 }
 
