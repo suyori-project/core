@@ -1,0 +1,80 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.suyori.io/v1/export-manifest.schema.json",
+  "title": "Suyori Canonical Export Archive Manifest (v1)",
+  "description": "Manifest file stored inside a portable .tar.zst NDJSON backup/export archive.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "archive_id",
+    "exported_at",
+    "server_version",
+    "scope",
+    "includes_secrets",
+    "streams"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "suyori.io/v1"
+    },
+    "kind": {
+      "const": "ExportArchiveManifest"
+    },
+    "archive_id": {
+      "type": "string",
+      "minLength": 8
+    },
+    "exported_at": {
+      "type": "string",
+      "format": "date-time"
+    },
+    "server_version": {
+      "type": "string",
+      "minLength": 1
+    },
+    "scope": {
+      "type": "string",
+      "enum": ["profile", "instance"]
+    },
+    "includes_secrets": {
+      "const": false,
+      "description": "Canonical portable exports exclude credentials and OAuth tokens."
+    },
+    "streams": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["path", "record_type", "record_count", "sha256"],
+        "properties": {
+          "path": {
+            "type": "string",
+            "pattern": "^data/[a-z0-9_/-]+\\.ndjson$"
+          },
+          "record_type": {
+            "type": "string",
+            "enum": [
+              "profiles",
+              "canonical_media_refs",
+              "library_entries",
+              "watched_episodes",
+              "custom_lists",
+              "playback_preferences"
+            ]
+          },
+          "record_count": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "sha256": {
+            "type": "string",
+            "pattern": "^[a-f0-9]{64}$"
+          }
+        }
+      }
+    }
+  }
+}

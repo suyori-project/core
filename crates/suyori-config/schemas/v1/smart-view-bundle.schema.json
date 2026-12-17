@@ -1,0 +1,265 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.suyori.io/v1/smart-view-bundle.schema.json",
+  "title": "Suyori Declarative SmartView Bundle (v1)",
+  "description": "Typed, versioned YAML predicate AST inspired by Navidrome NSP. Compiled strictly to parameterized SQL on the server; no arbitrary SQL or executable scripts.",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "views"],
+  "properties": {
+    "apiVersion": {
+      "const": "suyori.io/v1"
+    },
+    "kind": {
+      "const": "SmartViewBundle"
+    },
+    "views": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "domain", "uses"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{1,62}$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "domain": {
+            "type": "string",
+            "enum": ["anime", "show", "movie", "mixed"]
+          },
+          "uses": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "type": "string",
+              "enum": [
+                "home",
+                "discovery",
+                "collection",
+                "notification",
+                "automation"
+              ]
+            }
+          },
+          "builtin": {
+            "type": "string",
+            "enum": ["continue_watching", "next_up", "missed_sequels"]
+          },
+          "base_catalog_ref": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{1,62}$"
+          },
+          "base_view_ref": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{1,62}$"
+          },
+          "filter": {
+            "$ref": "#/$defs/predicate"
+          },
+          "scoring": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["when", "weight"],
+              "properties": {
+                "when": {
+                  "$ref": "#/$defs/predicate"
+                },
+                "weight": {
+                  "type": "number"
+                }
+              }
+            }
+          },
+          "sort": {
+            "type": "array",
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["by", "direction"],
+              "properties": {
+                "by": {
+                  "type": "string",
+                  "enum": [
+                    "computed_score",
+                    "library.updated_at",
+                    "library.last_watched_at",
+                    "library.score",
+                    "media.community_score",
+                    "media.release_year",
+                    "media.started_at",
+                    "media.title",
+                    "catalog.rank"
+                  ]
+                },
+                "direction": {
+                  "type": "string",
+                  "enum": ["asc", "desc"]
+                }
+              }
+            }
+          },
+          "deduplicate_by": {
+            "type": "string",
+            "enum": ["canonical_id", "franchise_root"],
+            "default": "canonical_id"
+          },
+          "limit": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 500,
+            "default": 50
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "predicate": {
+      "oneOf": [
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["all"],
+          "properties": {
+            "all": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/predicate"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["any"],
+          "properties": {
+            "any": {
+              "type": "array",
+              "minItems": 1,
+              "items": {
+                "$ref": "#/$defs/predicate"
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["not"],
+          "properties": {
+            "not": {
+              "$ref": "#/$defs/predicate"
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["field", "op"],
+          "properties": {
+            "field": {
+              "type": "string",
+              "enum": [
+                "media.domain",
+                "media.anime_format",
+                "media.release_status",
+                "media.release_year",
+                "media.genres",
+                "media.tags",
+                "media.studios",
+                "media.community_score",
+                "media.is_adult",
+                "media.has_unaired_episodes",
+                "library.in_library",
+                "library.status",
+                "library.score",
+                "library.progress_count",
+                "library.rewatch_count",
+                "library.has_unwatched_aired_episodes",
+                "library.days_since_last_watched",
+                "library.custom_lists"
+              ]
+            },
+            "op": {
+              "type": "string",
+              "enum": [
+                "eq",
+                "ne",
+                "in",
+                "not_in",
+                "gt",
+                "gte",
+                "lt",
+                "lte",
+                "contains",
+                "is_null"
+              ]
+            },
+            "value": {
+              "type": ["string", "number", "boolean", "array", "null"]
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["relation_exists"],
+          "properties": {
+            "relation_exists": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["relation_type", "where"],
+              "properties": {
+                "relation_type": {
+                  "type": "string",
+                  "enum": [
+                    "prequel",
+                    "sequel",
+                    "side_story",
+                    "spin_off",
+                    "adaptation",
+                    "parent",
+                    "summary",
+                    "alternative",
+                    "collection"
+                  ]
+                },
+                "max_depth": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 5,
+                  "default": 1
+                },
+                "where": {
+                  "$ref": "#/$defs/predicate"
+                }
+              }
+            }
+          }
+        },
+        {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["in_view"],
+          "properties": {
+            "in_view": {
+              "type": "string",
+              "pattern": "^[a-z][a-z0-9_-]{1,62}$"
+            }
+          }
+        }
+      ]
+    }
+  }
+}

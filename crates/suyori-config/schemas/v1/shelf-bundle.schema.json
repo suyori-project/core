@@ -1,0 +1,130 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.suyori.io/v1/shelf-bundle.schema.json",
+  "title": "Suyori Declarative Presentation Shelf Bundle (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "policy", "layouts"],
+  "properties": {
+    "apiVersion": {
+      "const": "suyori.io/v1"
+    },
+    "kind": {
+      "const": "ShelfBundle"
+    },
+    "policy": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["allow_profile_overrides"],
+      "properties": {
+        "allow_profile_overrides": {
+          "type": "boolean",
+          "description": "When false, profile pin/hide/reorder customization is completely disabled."
+        },
+        "locked_shelf_ids": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{1,62}$"
+          }
+        }
+      }
+    },
+    "layouts": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["placement", "shelves"],
+        "properties": {
+          "placement": {
+            "type": "string",
+            "enum": [
+              "home",
+              "anime_home",
+              "shows_home",
+              "movies_home",
+              "discover"
+            ]
+          },
+          "shelves": {
+            "type": "array",
+            "minItems": 1,
+            "items": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["id", "title", "source"],
+              "properties": {
+                "id": {
+                  "type": "string",
+                  "pattern": "^[a-z][a-z0-9_-]{1,62}$"
+                },
+                "title": {
+                  "type": "string",
+                  "minLength": 1
+                },
+                "source": {
+                  "oneOf": [
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["smart_view_ref"],
+                      "properties": {
+                        "smart_view_ref": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9_-]{1,62}$"
+                        }
+                      }
+                    },
+                    {
+                      "type": "object",
+                      "additionalProperties": false,
+                      "required": ["catalog_ref"],
+                      "properties": {
+                        "catalog_ref": {
+                          "type": "string",
+                          "pattern": "^[a-z][a-z0-9_-]{1,62}$"
+                        }
+                      }
+                    }
+                  ]
+                },
+                "max_items": {
+                  "type": "integer",
+                  "minimum": 1,
+                  "maximum": 100,
+                  "default": 20
+                },
+                "exclude_items_from_shelves": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]{1,62}$"
+                  }
+                },
+                "visible_to_roles": {
+                  "type": "array",
+                  "items": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]{1,62}$"
+                  }
+                },
+                "empty_behavior": {
+                  "type": "string",
+                  "enum": ["hide", "show_empty"],
+                  "default": "hide"
+                },
+                "degraded_behavior": {
+                  "type": "string",
+                  "enum": ["serve_stale", "hide"],
+                  "default": "serve_stale"
+                }
+              }
+            }
+          }
+        }
+      }
+    }
+  }
+}

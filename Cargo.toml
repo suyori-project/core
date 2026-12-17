@@ -1,0 +1,35 @@
+[workspace]
+members = [
+    "crates/suyori-config",
+    "crates/suyori-infra",
+    "crates/suyori-domain",
+    "crates/suyori-server",
+]
+resolver = "2"
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.88"
+license = "AGPL-3.0-or-later"
+repository = "https://github.com/suyori-project/core"
+homepage = "https://github.com/suyori-project/docs"
+
+[workspace.dependencies]
+http = "1"
+jsonschema = { version = "0.45", default-features = false }
+prometheus-client = "0.24"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+serde_norway = "0.9"
+sha2 = "0.10"
+sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio-rustls", "time", "uuid", "json", "macros", "migrate"] }
+suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "df1619814c5ca4120f066ac4f7e5702a2e80d9fd" }
+tar = "0.4"
+thiserror = "2"
+time = { version = "0.3", features = ["serde-well-known", "formatting", "parsing"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tracing = "0.1"
+tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
+uuid = { version = "1", features = ["v7", "serde"] }
+zstd = "0.13"

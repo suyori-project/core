@@ -1,0 +1,20 @@
+[package]
+name = "suyori-domain"
+description = "Core canonical media, 3-way sync, SmartView AST, playback negotiation, Watch Together, and export engines for Suyori."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[dependencies]
+time = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sha2 = { workspace = true }
+suyori-config = { version = "0.1.0", path = "../suyori-config" }
+tar = { workspace = true }
+thiserror = { workspace = true }
+uuid = { workspace = true }
+zstd = { workspace = true }

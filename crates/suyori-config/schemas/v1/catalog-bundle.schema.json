@@ -1,0 +1,113 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.suyori.io/v1/catalog-bundle.schema.json",
+  "title": "Suyori Declarative Catalog Bundle (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": ["apiVersion", "kind", "catalogs"],
+  "properties": {
+    "apiVersion": {
+      "const": "suyori.io/v1"
+    },
+    "kind": {
+      "const": "CatalogBundle"
+    },
+    "catalogs": {
+      "type": "array",
+      "minItems": 1,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "title", "domain", "source"],
+        "properties": {
+          "id": {
+            "type": "string",
+            "pattern": "^[a-z][a-z0-9_-]{1,62}$"
+          },
+          "title": {
+            "type": "string",
+            "minLength": 1
+          },
+          "domain": {
+            "type": "string",
+            "enum": ["anime", "show", "movie"]
+          },
+          "cache_ttl_seconds": {
+            "type": "integer",
+            "minimum": 30,
+            "default": 1800
+          },
+          "stale_while_revalidate_seconds": {
+            "type": "integer",
+            "minimum": 60,
+            "default": 86400
+          },
+          "source": {
+            "oneOf": [
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["type", "plugin_id", "remote_catalog_id"],
+                "properties": {
+                  "type": {
+                    "const": "plugin_catalog"
+                  },
+                  "plugin_id": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]{1,62}$"
+                  },
+                  "remote_catalog_id": {
+                    "type": "string",
+                    "minLength": 1
+                  },
+                  "filters": {
+                    "type": "object",
+                    "additionalProperties": {
+                      "type": "string"
+                    }
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["type", "plugin_id"],
+                "properties": {
+                  "type": {
+                    "const": "plugin_recommendation"
+                  },
+                  "plugin_id": {
+                    "type": "string",
+                    "pattern": "^[a-z][a-z0-9_-]{1,62}$"
+                  },
+                  "seed_statuses": {
+                    "type": "array",
+                    "items": {
+                      "type": "string",
+                      "enum": ["watching", "rewatching", "completed"]
+                    }
+                  },
+                  "min_seed_score": {
+                    "type": "integer",
+                    "minimum": 0,
+                    "maximum": 100
+                  }
+                }
+              },
+              {
+                "type": "object",
+                "additionalProperties": false,
+                "required": ["type"],
+                "properties": {
+                  "type": {
+                    "const": "local_canonical"
+                  }
+                }
+              }
+            ]
+          }
+        }
+      }
+    }
+  }
+}

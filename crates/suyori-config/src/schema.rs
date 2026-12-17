@@ -1,0 +1,47 @@
+//! Embedded Draft 2020-12 JSON Schemas synced from `suyori-project/contracts`.
+
+use serde_json::Value;
+
+use crate::ConfigError;
+
+/// Raw `config.schema.json` (v1).
+pub const CONFIG_SCHEMA_JSON: &str = include_str!("../schemas/v1/config.schema.json");
+/// Raw `catalog-bundle.schema.json` (v1).
+pub const CATALOG_BUNDLE_SCHEMA_JSON: &str =
+    include_str!("../schemas/v1/catalog-bundle.schema.json");
+/// Raw `smart-view-bundle.schema.json` (v1).
+pub const SMART_VIEW_BUNDLE_SCHEMA_JSON: &str =
+    include_str!("../schemas/v1/smart-view-bundle.schema.json");
+/// Raw `shelf-bundle.schema.json` (v1).
+pub const SHELF_BUNDLE_SCHEMA_JSON: &str = include_str!("../schemas/v1/shelf-bundle.schema.json");
+/// Raw `export-manifest.schema.json` (v1).
+pub const EXPORT_MANIFEST_SCHEMA_JSON: &str =
+    include_str!("../schemas/v1/export-manifest.schema.json");
+
+/// Validate a parsed JSON value against an embedded Draft 2020-12 schema string.
+pub fn validate_against_schema(
+    schema_name: &str,
+    schema_json: &str,
+    instance: &Value,
+) -> Result<(), ConfigError> {
+    let schema_val: Value = serde_json::from_str(schema_json)?;
+    let validator =
+        jsonschema::validator_for(&schema_val).map_err(|err| ConfigError::SchemaValidation {
+            schema: schema_name.to_owned(),
+            errors: vec![format!("failed to compile schema: {err}")],
+        })?;
+
+    let errors: Vec<String> = validator
+        .iter_errors(instance)
+        .map(|err| format!("  - {}: {}", err.instance_path(), err))
+        .collect();
+
+    if errors.is_empty() {
+        Ok(())
+    } else {
+        Err(ConfigError::SchemaValidation {
+            schema: schema_name.to_owned(),
+            errors,
+        })
+    }
+}

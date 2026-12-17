@@ -1,0 +1,580 @@
+{
+  "$schema": "https://json-schema.org/draft/2020-12/schema",
+  "$id": "https://schemas.suyori.io/v1/config.schema.json",
+  "title": "Suyori Declarative Server Configuration (v1)",
+  "type": "object",
+  "additionalProperties": false,
+  "required": [
+    "apiVersion",
+    "kind",
+    "server",
+    "database",
+    "security",
+    "infrastructure",
+    "plugins"
+  ],
+  "properties": {
+    "apiVersion": {
+      "const": "suyori.io/v1"
+    },
+    "kind": {
+      "const": "ServerConfig"
+    },
+    "server": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["public_listen", "ha_mode"],
+      "properties": {
+        "public_listen": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Address:port for Public Client API and WebSockets (e.g. 0.0.0.0:8080)."
+        },
+        "ops_listen": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Optional isolated internal/management address:port for read-only OpsService and /metrics (e.g. 0.0.0.0:9090)."
+        },
+        "ha_mode": {
+          "type": "boolean",
+          "description": "When true, startup enforces HA-capable infrastructure backends and fails fast on in-memory multi-replica incompatibilities."
+        },
+        "hot_reload": {
+          "type": "boolean",
+          "default": true
+        },
+        "otel_endpoint": {
+          "type": "string",
+          "format": "uri"
+        }
+      }
+    },
+    "database": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["postgres"],
+      "properties": {
+        "postgres": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["dsn_file"],
+          "properties": {
+            "dsn_file": {
+              "$ref": "#/$defs/secretFileUri"
+            },
+            "max_connections": {
+              "type": "integer",
+              "minimum": 2,
+              "maximum": 500,
+              "default": 20
+            },
+            "tls_mode": {
+              "type": "string",
+              "enum": ["require", "verify-ca", "verify-full"],
+              "default": "verify-full"
+            }
+          }
+        }
+      }
+    },
+    "security": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["token_encryption_key_file", "session_signing_key_file"],
+      "properties": {
+        "token_encryption_key_file": {
+          "$ref": "#/$defs/secretFileUri",
+          "description": "AEAD key encryption key (KEK) used to envelope-encrypt per-profile tracker OAuth tokens at rest in PostgreSQL."
+        },
+        "session_signing_key_file": {
+          "$ref": "#/$defs/secretFileUri",
+          "description": "Asymmetric or symmetric key file for signing client session tokens."
+        }
+      }
+    },
+    "infrastructure": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "event_bus",
+        "client_transport",
+        "distributed_cache",
+        "presence_store",
+        "outbox_queue",
+        "lease_coordinator"
+      ],
+      "properties": {
+        "event_bus": {
+          "$ref": "#/$defs/infraBackendRef"
+        },
+        "client_transport": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["backend"],
+          "properties": {
+            "backend": {
+              "type": "string",
+              "enum": ["websocket", "sse", "websocket_and_sse"]
+            },
+            "heartbeat_seconds": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 120,
+              "default": 20
+            }
+          }
+        },
+        "distributed_cache": {
+          "$ref": "#/$defs/infraBackendRef"
+        },
+        "presence_store": {
+          "$ref": "#/$defs/infraBackendRef"
+        },
+        "outbox_queue": {
+          "type": "object",
+          "additionalProperties": false,
+          "required": ["backend"],
+          "properties": {
+            "backend": {
+              "type": "string",
+              "enum": ["postgres", "nats"]
+            },
+            "endpoint": {
+              "type": "string"
+            },
+            "auth_file": {
+              "$ref": "#/$defs/secretFileUri"
+            }
+          }
+        },
+        "lease_coordinator": {
+          "$ref": "#/$defs/infraBackendRef"
+        }
+      }
+    },
+    "plugins": {
+      "type": "array",
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "endpoint", "categories"],
+        "properties": {
+          "id": {
+            "$ref": "#/$defs/identifier"
+          },
+          "endpoint": {
+            "type": "string",
+            "pattern": "^(https?://|unix://).+"
+          },
+          "categories": {
+            "type": "array",
+            "minItems": 1,
+            "uniqueItems": true,
+            "items": {
+              "$ref": "#/$defs/pluginCategory"
+            }
+          },
+          "enabled": {
+            "type": "boolean",
+            "default": true
+          },
+          "timeout_ms": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 120000,
+            "default": 10000
+          },
+          "max_concurrency": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 256,
+            "default": 8
+          },
+          "circuit_breaker": {
+            "type": "object",
+            "additionalProperties": false,
+            "properties": {
+              "failure_threshold": {
+                "type": "integer",
+                "minimum": 1,
+                "default": 5
+              },
+              "cooldown_seconds": {
+                "type": "integer",
+                "minimum": 5,
+                "default": 60
+              }
+            }
+          },
+          "secret_files": {
+            "type": "object",
+            "additionalProperties": {
+              "$ref": "#/$defs/secretFileUri"
+            }
+          },
+          "config": {
+            "type": "object",
+            "description": "Opaque plugin-specific configuration validated via PluginService.ValidateConfig."
+          }
+        }
+      }
+    },
+    "identity": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "default_provider_plugin_id": {
+          "$ref": "#/$defs/identifier"
+        },
+        "self_service_tracker_oauth": {
+          "type": "boolean",
+          "default": true
+        },
+        "rbac": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "roles": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "object",
+                "additionalProperties": false,
+                "properties": {
+                  "ops_read": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "multi_profile": {
+                    "type": "boolean",
+                    "default": false
+                  },
+                  "max_profiles": {
+                    "type": "integer",
+                    "minimum": 1,
+                    "maximum": 20,
+                    "default": 1
+                  },
+                  "watch_together_host": {
+                    "type": "boolean",
+                    "default": true
+                  },
+                  "ranking_profile": {
+                    "$ref": "#/$defs/identifier"
+                  },
+                  "delivery_policy": {
+                    "$ref": "#/$defs/identifier"
+                  }
+                }
+              }
+            },
+            "group_mappings": {
+              "type": "object",
+              "additionalProperties": {
+                "type": "array",
+                "items": {
+                  "$ref": "#/$defs/identifier"
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "metadata": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "cache_ttl_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "default": 86400
+        },
+        "stale_while_revalidate_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "default": 604800
+        },
+        "domain_precedence": {
+          "type": "object",
+          "additionalProperties": false,
+          "properties": {
+            "anime": {
+              "$ref": "#/$defs/metadataPrecedence"
+            },
+            "show": {
+              "$ref": "#/$defs/metadataPrecedence"
+            },
+            "movie": {
+              "$ref": "#/$defs/metadataPrecedence"
+            }
+          }
+        }
+      }
+    },
+    "library_sync": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "poll_interval_seconds": {
+          "type": "integer",
+          "minimum": 60,
+          "default": 300
+        },
+        "trackers": {
+          "type": "array",
+          "items": {
+            "type": "object",
+            "additionalProperties": false,
+            "required": ["plugin_id", "domains", "sync_role"],
+            "properties": {
+              "plugin_id": {
+                "$ref": "#/$defs/identifier"
+              },
+              "domains": {
+                "type": "array",
+                "minItems": 1,
+                "items": {
+                  "$ref": "#/$defs/mediaDomain"
+                }
+              },
+              "sync_role": {
+                "type": "string",
+                "enum": ["bidirectional", "push_only", "pull_only"]
+              },
+              "conflict_policy": {
+                "type": "string",
+                "enum": [
+                  "non_regressive_merge",
+                  "prefer_local",
+                  "prefer_remote",
+                  "manual_review"
+                ],
+                "default": "non_regressive_merge"
+              },
+              "unsupported_status_strategy": {
+                "type": "string",
+                "enum": ["skip_status_push", "map_to_fallback"],
+                "default": "skip_status_push"
+              },
+              "status_fallback_map": {
+                "type": "object",
+                "additionalProperties": {
+                  "type": "string",
+                  "enum": [
+                    "watching",
+                    "rewatching",
+                    "paused",
+                    "completed",
+                    "plan_to_watch",
+                    "dropped"
+                  ]
+                }
+              }
+            }
+          }
+        }
+      }
+    },
+    "ranking_profiles": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "cached_only": {
+            "type": "boolean",
+            "default": true
+          },
+          "max_size_bytes": {
+            "type": "integer",
+            "minimum": 0
+          },
+          "allowed_protocols": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["bittorrent", "usenet_nzb", "http_direct", "storage_path"]
+            }
+          },
+          "rule_packs": {
+            "type": "array",
+            "items": {
+              "type": "string"
+            }
+          },
+          "signal_weights": {
+            "type": "object",
+            "additionalProperties": {
+              "type": "integer"
+            }
+          }
+        }
+      }
+    },
+    "delivery_policies": {
+      "type": "object",
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "properties": {
+          "prefer_direct_redirect": {
+            "type": "boolean",
+            "default": true
+          },
+          "allow_lossless_remux": {
+            "type": "boolean",
+            "default": true
+          },
+          "allow_audio_transcode": {
+            "type": "boolean",
+            "default": true
+          },
+          "allow_video_transcode": {
+            "type": "boolean",
+            "default": false
+          },
+          "preserve_ass_subtitles": {
+            "type": "boolean",
+            "default": true
+          },
+          "preserve_embedded_fonts": {
+            "type": "boolean",
+            "default": true
+          },
+          "preserve_chapters": {
+            "type": "boolean",
+            "default": true
+          },
+          "preserve_hdr_metadata": {
+            "type": "boolean",
+            "default": true
+          },
+          "preferred_hw_accel": {
+            "type": "array",
+            "items": {
+              "type": "string",
+              "enum": ["qsv", "vaapi", "nvenc", "none"]
+            }
+          },
+          "max_concurrent_transforms": {
+            "type": "integer",
+            "minimum": 0,
+            "default": 2
+          }
+        }
+      }
+    },
+    "presentation": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "catalog_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "smart_view_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        },
+        "shelf_files": {
+          "type": "array",
+          "items": {
+            "type": "string"
+          }
+        }
+      }
+    }
+  },
+  "$defs": {
+    "identifier": {
+      "type": "string",
+      "pattern": "^[a-z][a-z0-9_-]{1,62}$"
+    },
+    "secretFileUri": {
+      "type": "string",
+      "pattern": "^file:///.+"
+    },
+    "mediaDomain": {
+      "type": "string",
+      "enum": ["anime", "show", "movie"]
+    },
+    "pluginCategory": {
+      "type": "string",
+      "enum": [
+        "identity",
+        "library",
+        "metadata",
+        "mapping",
+        "catalog",
+        "recommendation",
+        "indexer",
+        "release_intelligence",
+        "source",
+        "storage",
+        "subtitles",
+        "playback_enrichment",
+        "playback_transform",
+        "notifications",
+        "presence",
+        "import_export"
+      ]
+    },
+    "infraBackendRef": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": ["backend"],
+      "properties": {
+        "backend": {
+          "type": "string",
+          "enum": ["postgres", "in_memory", "valkey", "redis", "nats"]
+        },
+        "endpoint": {
+          "type": "string"
+        },
+        "auth_file": {
+          "$ref": "#/$defs/secretFileUri"
+        }
+      }
+    },
+    "metadataPrecedence": {
+      "type": "object",
+      "additionalProperties": false,
+      "properties": {
+        "titles": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/identifier"
+          }
+        },
+        "synopses": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/identifier"
+          }
+        },
+        "episodes": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/identifier"
+          }
+        },
+        "relations": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/identifier"
+          }
+        },
+        "artwork": {
+          "type": "array",
+          "items": {
+            "$ref": "#/$defs/identifier"
+          }
+        }
+      }
+    }
+  }
+}

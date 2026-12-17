@@ -1,0 +1,30 @@
+[package]
+name = "suyori-server"
+description = "Declarative Suyori core server hosting ConnectRPC Public API and isolated read-only OpsService."
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+homepage.workspace = true
+
+[[bin]]
+name = "suyori-core"
+path = "src/main.rs"
+
+[dependencies]
+time = { workspace = true }
+http = { workspace = true }
+prometheus-client = { workspace = true }
+serde = { workspace = true }
+serde_json = { workspace = true }
+sqlx = { workspace = true }
+suyori-config = { version = "0.1.0", path = "../suyori-config" }
+suyori-contracts = { workspace = true }
+suyori-domain = { version = "0.1.0", path = "../suyori-domain" }
+suyori-infra = { version = "0.1.0", path = "../suyori-infra" }
+thiserror = { workspace = true }
+tokio = { workspace = true }
+tracing = { workspace = true }
+tracing-subscriber = { workspace = true }
+uuid = { workspace = true }

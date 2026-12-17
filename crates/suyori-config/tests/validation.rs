@@ -1,0 +1,132 @@
+//! Unit tests for declarative config loading, JSON Schema validation, HA topology checks, and redaction.
+
+use suyori_config::{CatalogBundle, ConfigError, ServerConfig, ShelfBundle, SmartViewBundle};
+
+const SAMPLE_CONFIG: &str = r#"
+apiVersion: suyori.io/v1
+kind: ServerConfig
+server:
+  public_listen: "0.0.0.0:8080"
+  ops_listen: "0.0.0.0:9090"
+  ha_mode: true
+database:
+  postgres:
+    dsn_file: "file:///run/secrets/postgres/dsn"
+security:
+  token_encryption_key_file: "file:///run/secrets/security/kek"
+  session_signing_key_file: "file:///run/secrets/security/session-key"
+infrastructure:
+  event_bus:
+    backend: postgres
+  client_transport:
+    backend: websocket_and_sse
+  distributed_cache:
+    backend: postgres
+  presence_store:
+    backend: postgres
+  outbox_queue:
+    backend: postgres
+  lease_coordinator:
+    backend: postgres
+plugins:
+  - id: identity_oidc
+    endpoint: "http://plugin-identity-oidc.suyori.svc:50051"
+    categories: [identity]
+    secret_files:
+      client_secret: "file:///run/secrets/oidc/client-secret"
+"#;
+
+#[test]
+fn valid_ha_config_parses_and_redacts_secrets() {
+    let eff = ServerConfig::from_yaml_str(SAMPLE_CONFIG).expect("valid config");
+    assert!(eff.config.server.ha_mode);
+    assert_eq!(eff.sha256.len(), 64);
+    assert!(!eff.redacted_yaml.contains("/run/secrets/postgres/dsn"));
+    assert!(
+        !eff.redacted_yaml
+            .contains("/run/secrets/oidc/client-secret")
+    );
+    assert!(eff.redacted_yaml.contains("[REDACTED]"));
+}
+
+#[test]
+fn ha_mode_with_in_memory_event_bus_fails_fast() {
+    let invalid = SAMPLE_CONFIG.replace(
+        "event_bus:\n    backend: postgres",
+        "event_bus:\n    backend: in_memory",
+    );
+    let err = ServerConfig::from_yaml_str(&invalid).expect_err("must reject HA + in_memory");
+    assert!(matches!(err, ConfigError::IncompatibleTopology(_)));
+}
+
+#[test]
+fn smart_view_catalog_and_shelf_bundles_validate() {
+    let catalogs = r#"
+apiVersion: suyori.io/v1
+kind: CatalogBundle
+catalogs:
+  - id: anime_trending
+    title: "Trending Anime"
+    domain: anime
+    source:
+      type: plugin_catalog
+      plugin_id: metadata_anilist
+      remote_catalog_id: trending
+"#;
+    let parsed_cat = CatalogBundle::from_yaml_str(catalogs).expect("valid catalog bundle");
+    assert_eq!(parsed_cat.catalogs.len(), 1);
+
+    let views = r#"
+apiVersion: suyori.io/v1
+kind: SmartViewBundle
+views:
+  - id: missed_sequels
+    title: "Sequels You Missed"
+    domain: anime
+    uses: [home, discovery, notification]
+    builtin: missed_sequels
+    filter:
+      all:
+        - field: media.domain
+          op: eq
+          value: anime
+        - field: library.in_library
+          op: eq
+          value: false
+        - relation_exists:
+            relation_type: prequel
+            where:
+              field: library.status
+              op: eq
+              value: completed
+    scoring:
+      - when:
+          field: media.release_status
+          op: eq
+          value: finished
+        weight: 25
+    sort:
+      - by: computed_score
+        direction: desc
+"#;
+    let parsed_views = SmartViewBundle::from_yaml_str(views).expect("valid smart-view bundle");
+    assert_eq!(parsed_views.views[0].id, "missed_sequels");
+
+    let shelves = r#"
+apiVersion: suyori.io/v1
+kind: ShelfBundle
+policy:
+  allow_profile_overrides: true
+  locked_shelf_ids: [home_continue]
+layouts:
+  - placement: home
+    shelves:
+      - id: home_continue
+        title: "Continue Watching"
+        source:
+          smart_view_ref: missed_sequels
+        exclude_items_from_shelves: []
+"#;
+    let parsed_shelves = ShelfBundle::from_yaml_str(shelves).expect("valid shelf bundle");
+    assert_eq!(parsed_shelves.layouts[0].shelves.len(), 1);
+}
