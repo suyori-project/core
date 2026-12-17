@@ -28,7 +28,7 @@ suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project
 tar = "0.4"
 thiserror = "2"
 time = { version = "0.3", features = ["serde-well-known", "formatting", "parsing"] }
-tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
+tokio = { version = "1", features = ["io-util", "macros", "net", "rt-multi-thread", "signal", "sync", "time"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "json"] }
 uuid = { version = "1", features = ["v7", "serde"] }
