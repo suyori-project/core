@@ -20,7 +20,7 @@ use suyori_contracts::suyori::plugin::v1::{
     SearchByIdsRequest, SearchSubtitlesRequest, SourcePluginServiceClient,
     StoragePluginServiceClient, SubtitleTrack, SubtitlesPluginServiceClient,
 };
-use suyori_domain::media::EpisodeKind;
+use suyori_domain::media::{CanonicalMedia, EpisodeKind};
 use suyori_domain::playback::{
     CandidateAvailabilityState, CandidateInput, ClientProfile, IntelSignal, StreamSpec,
     negotiate_delivery, parse_release_title, rank_candidates,
@@ -228,6 +228,7 @@ pub(super) async fn resolve_playback_impl(
         external_ids: ext_ids_proto.clone(),
         ..Default::default()
     };
+    let indexer_ref_proto = build_indexer_canonical_ref(&media, &ext_ids_proto);
     let ep_ref_proto = episode.as_ref().map(|e| EpisodeRef {
         canonical_episode_id: e.canonical_episode_id.to_string(),
         canonical_media_id: e.canonical_media_id.to_string(),
@@ -248,7 +249,7 @@ pub(super) async fn resolve_playback_impl(
     let mut indexed_candidates: Vec<ReleaseCandidate> = Vec::new();
     for indexer in state.plugins.by_category("indexer") {
         let pid = indexer.config.id.clone();
-        let media_ref = canonical_ref_proto.clone();
+        let media_ref = indexer_ref_proto.clone();
         let ep_clone = ep_ref_proto.clone();
         if let Ok(found) = state
             .plugins
@@ -649,4 +650,110 @@ pub(super) async fn resolve_playback_impl(
         trace: MessageField::some(trace_to_proto(&trace)),
         ..Default::default()
     }))
+}
+
+fn build_indexer_canonical_ref(
+    media: &CanonicalMedia,
+    ext_ids_proto: &[ExternalId],
+) -> CanonicalRef {
+    let mut external_ids = ext_ids_proto.to_vec();
+    if !media.primary_title.trim().is_empty() && !external_ids.iter().any(|e| e.provider == "title")
+    {
+        external_ids.push(ExternalId {
+            provider: "title".into(),
+            domain: EnumValue::from(to_proto_domain(media.domain)),
+            value: media.primary_title.clone(),
+            confidence: 1.0,
+            ..Default::default()
+        });
+    }
+    CanonicalRef {
+        canonical_id: media.canonical_id.to_string(),
+        domain: EnumValue::from(to_proto_domain(media.domain)),
+        external_ids,
+        ..Default::default()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use suyori_domain::media::{AnimeFormat, MediaDomain, ReleaseStatus};
+
+    fn sample_media(primary_title: &str) -> CanonicalMedia {
+        CanonicalMedia {
+            canonical_id: Uuid::now_v7(),
+            domain: MediaDomain::Anime,
+            anime_format: Some(AnimeFormat::Tv),
+            release_status: ReleaseStatus::Finished,
+            primary_title: primary_title.into(),
+            titles: vec![],
+            synopses: vec![],
+            release_year: Some(2023),
+            started_at: None,
+            ended_at: None,
+            total_episodes: Some(28),
+            runtime_seconds: Some(1440),
+            genres: vec![],
+            tags: vec![],
+            studios: vec![],
+            community_score: None,
+            artwork: vec![],
+            is_adult: false,
+            franchise_root_id: None,
+            external_ids: vec![],
+            relations: vec![],
+            updated_at: OffsetDateTime::now_utc(),
+        }
+    }
+
+    #[test]
+    fn indexer_ref_appends_primary_title_hint_when_missing() {
+        let media = sample_media("Frieren: Beyond Journey's End");
+        let existing = vec![ExternalId {
+            provider: "anilist".into(),
+            domain: EnumValue::from(to_proto_domain(MediaDomain::Anime)),
+            value: "154587".into(),
+            confidence: 1.0,
+            ..Default::default()
+        }];
+
+        let cref = build_indexer_canonical_ref(&media, &existing);
+        assert_eq!(cref.external_ids.len(), 2);
+        let title_hint = cref
+            .external_ids
+            .iter()
+            .find(|e| e.provider == "title")
+            .expect("title external ID hint should be appended");
+        assert_eq!(title_hint.value, "Frieren: Beyond Journey's End");
+        assert_eq!(
+            title_hint.domain,
+            EnumValue::from(to_proto_domain(MediaDomain::Anime))
+        );
+        assert_eq!(title_hint.confidence, 1.0);
+        assert!(media.external_ids.is_empty());
+    }
+
+    #[test]
+    fn indexer_ref_does_not_duplicate_existing_title_hint() {
+        let media = sample_media("Frieren: Beyond Journey's End");
+        let existing = vec![ExternalId {
+            provider: "title".into(),
+            domain: EnumValue::from(to_proto_domain(MediaDomain::Anime)),
+            value: "Existing Title".into(),
+            confidence: 0.9,
+            ..Default::default()
+        }];
+
+        let cref = build_indexer_canonical_ref(&media, &existing);
+        assert_eq!(cref.external_ids.len(), 1);
+        assert_eq!(cref.external_ids[0].value, "Existing Title");
+    }
+
+    #[test]
+    fn indexer_ref_skips_blank_primary_title() {
+        let media = sample_media("   ");
+        let cref = build_indexer_canonical_ref(&media, &[]);
+        assert!(cref.external_ids.is_empty());
+    }
 }

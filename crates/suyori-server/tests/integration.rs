@@ -129,6 +129,10 @@ impl IdentityPluginService for MockIdentityPlugin {
         req: ServiceRequest<'_, StartAuthorizationRequest>,
     ) -> ServiceResult<impl Encodable<StartAuthorizationResponse> + Send + use<'a>> {
         let r = req.to_owned_message();
+        assert!(
+            r.scopes.is_empty(),
+            "core must delegate OIDC default scopes to identity plugin"
+        );
         Ok(Response::new(StartAuthorizationResponse {
             authorization_url: format!(
                 "https://idp.example.invalid/authorize?state={}&nonce={}",
