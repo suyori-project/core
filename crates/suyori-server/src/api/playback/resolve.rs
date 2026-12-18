@@ -22,7 +22,8 @@ use suyori_contracts::suyori::plugin::v1::{
 };
 use suyori_domain::media::{CanonicalMedia, EpisodeKind};
 use suyori_domain::playback::{
-    CandidateAvailabilityState, CandidateInput, ClientProfile, IntelSignal, StreamSpec,
+    CandidateAvailabilityState, CandidateInput, ClientProfile, DeliveryMode,
+    FallbackDecisionRecord, FallbackTraceRecord, IntelSignal, RankedCandidate, StreamSpec,
     negotiate_delivery, parse_release_title, rank_candidates,
 };
 use time::OffsetDateTime;
@@ -38,6 +39,7 @@ use super::helpers::{
     file_extension, infer_subtitle_lang, match_sidecar_subtitles, match_storage_videos,
     normalize_container, parse_uuid, protocol_name, resolve_target_episode,
 };
+use super::session::release_source_session_best_effort;
 
 struct StorageMatch {
     plugin_id: String,
@@ -381,7 +383,7 @@ pub(super) async fn resolve_playback_impl(
         }
     }
 
-    let (ranked, prior_decisions) = rank_candidates(
+    let (ranked, mut prior_decisions) = rank_candidates(
         &candidates,
         &intel_signals,
         &ranking_profile,
@@ -395,12 +397,32 @@ pub(super) async fn resolve_playback_impl(
         ));
     }
 
-    let preferred_idx = req
-        .preferred_option_id
-        .as_deref()
-        .and_then(|pref| ranked.iter().position(|r| r.candidate.candidate_id == pref))
-        .unwrap_or(0);
+    let has_transform_worker = !state.plugins.by_category("playback_transform").is_empty();
+    let preferred_idx = select_candidate_index(
+        &ranked,
+        req.preferred_option_id.as_deref(),
+        has_transform_worker,
+    );
     let chosen = &ranked[preferred_idx];
+    if !has_transform_worker
+        && req
+            .preferred_option_id
+            .as_deref()
+            .is_none_or(|s| s.trim().is_empty())
+        && preferred_idx > 0
+    {
+        prior_decisions.push(FallbackDecisionRecord {
+            step: "direct_play_preference".into(),
+            candidate_id: chosen.candidate.candidate_id.clone(),
+            outcome: "selected".into(),
+            reason: format!(
+                "preferred direct-playable candidate (predicted {:?}) over higher-scored `{}` (predicted {:?}) because no playback_transform worker is configured",
+                chosen.predicted_mode,
+                ranked[0].candidate.candidate_id,
+                ranked[0].predicted_mode,
+            ),
+        });
+    }
 
     // 4. Resolve chosen candidate into a concrete stream descriptor + sidecar subtitles.
     let mut subtitle_tracks: Vec<SubtitleTrack> = Vec::new();
@@ -512,15 +534,36 @@ pub(super) async fn resolve_playback_impl(
             == EnumValue::from(ProtoDeliveryMode::DELIVERY_MODE_DIRECT_REDIRECT),
     };
 
-    let trace = negotiate_delivery(
+    let now = OffsetDateTime::now_utc();
+    let trace = match negotiate_delivery(
         &spec,
         &client_profile,
         &delivery_policy,
         None,
-        prior_decisions,
-        OffsetDateTime::now_utc(),
-    )
-    .map_err(|e| ConnectError::failed_precondition(e.to_string()))?;
+        prior_decisions.clone(),
+        now,
+    ) {
+        Ok(trace) => trace,
+        Err(err) => {
+            if let (Some(pid), Some(src_sess)) =
+                (source_plugin_for_session.as_deref(), source_session_id)
+            {
+                release_source_session_best_effort(state, pid, src_sess).await;
+            }
+            let failure_trace = build_negotiation_failure_trace(
+                &spec,
+                &client_profile,
+                chosen.predicted_mode,
+                prior_decisions,
+                &err.to_string(),
+                now,
+            );
+            state
+                .record_playback_trace(Some(profile.profile_id), Some(media_id), failure_trace)
+                .await;
+            return Err(ConnectError::failed_precondition(err.to_string()));
+        }
+    };
 
     primary_stream.delivery_mode = EnumValue::from(to_proto_delivery_mode(trace.selected_mode));
 
@@ -652,6 +695,88 @@ pub(super) async fn resolve_playback_impl(
     }))
 }
 
+fn select_candidate_index(
+    ranked: &[RankedCandidate],
+    preferred_option_id: Option<&str>,
+    has_transform_worker: bool,
+) -> usize {
+    let explicit_pref = preferred_option_id.map(str::trim).filter(|s| !s.is_empty());
+    if let Some(pref) = explicit_pref
+        && let Some(idx) = ranked.iter().position(|r| r.candidate.candidate_id == pref)
+    {
+        return idx;
+    }
+
+    if !has_transform_worker
+        && explicit_pref.is_none()
+        && let Some(idx) = ranked.iter().position(|r| {
+            matches!(
+                r.predicted_mode,
+                DeliveryMode::DirectRedirect | DeliveryMode::DirectStream
+            )
+        })
+    {
+        return idx;
+    }
+
+    0
+}
+
+fn build_negotiation_failure_trace(
+    spec: &StreamSpec,
+    client: &ClientProfile,
+    predicted_mode: DeliveryMode,
+    mut decisions: Vec<FallbackDecisionRecord>,
+    error_reason: &str,
+    now: OffsetDateTime,
+) -> FallbackTraceRecord {
+    let container_ok = client
+        .direct_containers
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case(&spec.container));
+    let hdr_ok = client
+        .hdr_profiles
+        .iter()
+        .any(|h| h.eq_ignore_ascii_case(&spec.hdr_profile));
+    let height_ok = client.max_height == 0 || spec.height <= client.max_height;
+    let video_ok = client
+        .video_codecs
+        .iter()
+        .any(|v| v.eq_ignore_ascii_case(&spec.video_codec))
+        && hdr_ok
+        && height_ok;
+    let audio_ok = client
+        .audio_codecs
+        .iter()
+        .any(|a| a.eq_ignore_ascii_case(&spec.audio_codec));
+
+    decisions.push(FallbackDecisionRecord {
+        step: "direct_play".into(),
+        candidate_id: spec.source_plugin_id.clone(),
+        outcome: "skipped".into(),
+        reason: format!(
+            "direct play incompatible for {}/{}/{} ({}, {}p): container_ok={container_ok}, video_ok={video_ok}, audio_ok={audio_ok}, hdr_ok={hdr_ok}, height_ok={height_ok}",
+            spec.container, spec.video_codec, spec.audio_codec, spec.hdr_profile, spec.height
+        ),
+    });
+    decisions.push(FallbackDecisionRecord {
+        step: "negotiation".into(),
+        candidate_id: spec.source_plugin_id.clone(),
+        outcome: "rejected".into(),
+        reason: error_reason.to_owned(),
+    });
+
+    FallbackTraceRecord {
+        trace_id: Uuid::now_v7(),
+        selected_mode: predicted_mode,
+        selected_source_plugin_id: spec.source_plugin_id.clone(),
+        transform_worker_plugin_id: String::new(),
+        selected_hw_accel: "none".into(),
+        decisions,
+        evaluated_at: now,
+    }
+}
+
 fn build_indexer_canonical_ref(
     media: &CanonicalMedia,
     ext_ids_proto: &[ExternalId],
@@ -755,5 +880,98 @@ mod tests {
         let media = sample_media("   ");
         let cref = build_indexer_canonical_ref(&media, &[]);
         assert!(cref.external_ids.is_empty());
+    }
+
+    fn sample_ranked(id: &str, score: i32, mode: DeliveryMode) -> RankedCandidate {
+        RankedCandidate {
+            candidate: CandidateInput {
+                candidate_id: id.into(),
+                title: id.into(),
+                protocol: "http_direct".into(),
+                size_bytes: 1_000_000,
+                availability: CandidateAvailabilityState::InstantCached,
+                source_plugin_id: "source_mock".into(),
+            },
+            parsed: Default::default(),
+            total_score: score,
+            badges: Vec::new(),
+            predicted_mode: mode,
+        }
+    }
+
+    #[test]
+    fn select_candidate_prefers_direct_playable_when_no_transform_worker() {
+        let ranked = vec![
+            sample_ranked("mkv_remux", 550, DeliveryMode::LosslessRemux),
+            sample_ranked("mp4_direct", 480, DeliveryMode::DirectStream),
+            sample_ranked("mp4_redirect", 460, DeliveryMode::DirectRedirect),
+        ];
+
+        assert_eq!(select_candidate_index(&ranked, None, false), 1);
+        assert_eq!(select_candidate_index(&ranked, Some(""), false), 1);
+        assert_eq!(select_candidate_index(&ranked, Some("   "), false), 1);
+        assert_eq!(select_candidate_index(&ranked, Some("mkv_remux"), false), 0);
+        assert_eq!(select_candidate_index(&ranked, None, true), 0);
+    }
+
+    #[test]
+    fn select_candidate_falls_back_to_top_ranked_when_no_direct_playable_exists() {
+        let ranked = vec![
+            sample_ranked("mkv_remux", 550, DeliveryMode::LosslessRemux),
+            sample_ranked("hevc_transcode", 400, DeliveryMode::VideoTranscode),
+        ];
+
+        assert_eq!(select_candidate_index(&ranked, None, false), 0);
+    }
+
+    #[test]
+    fn negotiation_failure_trace_preserves_prior_decisions_and_mismatch_without_urls() {
+        let spec = StreamSpec {
+            source_plugin_id: "source_mock".into(),
+            container: "mkv".into(),
+            video_codec: "h264".into(),
+            audio_codec: "aac".into(),
+            hdr_profile: "sdr".into(),
+            height: 1080,
+            supports_direct_redirect: false,
+        };
+        let client = ClientProfile {
+            direct_containers: vec!["mp4".into()],
+            video_codecs: vec!["h264".into()],
+            audio_codecs: vec!["aac".into()],
+            subtitle_formats: vec!["vtt".into()],
+            hdr_profiles: vec!["sdr".into()],
+            max_height: 1080,
+            supports_direct_redirect: true,
+        };
+        let prior = vec![FallbackDecisionRecord {
+            step: "ranking".into(),
+            candidate_id: "cand-1".into(),
+            outcome: "accepted".into(),
+            reason: "scored 440 (predicted LosslessRemux)".into(),
+        }];
+
+        let trace = build_negotiation_failure_trace(
+            &spec,
+            &client,
+            DeliveryMode::LosslessRemux,
+            prior,
+            "stream requires remux/transcode but no playback_transform worker is configured",
+            OffsetDateTime::now_utc(),
+        );
+
+        assert_eq!(trace.selected_source_plugin_id, "source_mock");
+        assert_eq!(trace.decisions.len(), 3);
+        assert_eq!(trace.decisions[0].step, "ranking");
+        assert_eq!(trace.decisions[1].step, "direct_play");
+        assert!(trace.decisions[1].reason.contains("container_ok=false"));
+        assert!(trace.decisions[1].reason.contains("video_ok=true"));
+        assert_eq!(trace.decisions[2].step, "negotiation");
+        assert_eq!(trace.decisions[2].outcome, "rejected");
+        assert!(
+            trace.decisions[2]
+                .reason
+                .contains("no playback_transform worker")
+        );
     }
 }
