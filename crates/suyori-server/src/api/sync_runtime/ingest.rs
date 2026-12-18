@@ -1,152 +1,186 @@
-//! Best-effort single-entry tracker pushes/deletes and canonical media/metadata ingestion.
+//! Canonical media metadata ingestion (batched + single-item) and placeholder healing.
 
-use std::collections::BTreeMap;
+use std::collections::{HashMap, HashSet};
 
-use suyori_config::TrackerSyncConfig;
 use suyori_contracts::buffa::{EnumValue, MessageField};
-use suyori_contracts::suyori::common::v1::ExternalId;
+use suyori_contracts::suyori::common::v1::{ExternalId, MediaDomain as ProtoMediaDomain};
 use suyori_contracts::suyori::plugin::v1::{
-    DeleteRemoteEntriesRequest, GetEpisodesMetadataRequest, GetMediaMetadataRequest,
-    LibraryPluginServiceClient, MappingPluginServiceClient, MetadataPluginServiceClient,
-    RemoteLibraryEntry, ResolveIdsRequest, UpsertRemoteEntriesRequest,
+    GetEpisodesMetadataRequest, GetMediaMetadataRequest, MappingPluginServiceClient,
+    MediaMetadata as ProtoMediaMetadata, MetadataPluginServiceClient, ResolveIdsRequest,
 };
 use suyori_domain::media::{
-    CanonicalEpisode, CanonicalMedia, ExternalId as DomainExternalId, MediaDomain, ReleaseStatus,
-};
-use suyori_domain::sync::{
-    ConflictPolicy, LibraryEntryState, SyncReconcilePolicy, SyncRole, UnsupportedStatusStrategy,
-    WatchStatus,
+    CanonicalEpisode, CanonicalMedia, EpisodeKind, ExternalId as DomainExternalId, MediaDomain,
+    ReleaseStatus,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::ops::to_proto_domain;
-use crate::registry::{PluginRegistry, chrono_to_proto_ts};
+use crate::registry::PluginRegistry;
 use crate::state::CoreState;
-use crate::store::SyncSnapshotRecord;
 
 use super::super::conversions::{
-    proto_episode_to_canonical, proto_metadata_to_canonical, proto_ts_to_offset,
-    proto_watch_status_to_domain, watch_status_to_proto,
+    deterministic_episode_uuid, proto_episode_to_canonical, proto_metadata_to_canonical,
 };
-use super::decrypt_tracker_auth;
+use super::ingest_rpc::{enrich_pending_with_mappers, fetch_pending_metadata_batches};
 
-/// Immediately push a single updated library entry to all linked bidirectional/push trackers.
-pub async fn push_single_entry_best_effort(
-    state: &CoreState,
-    profile_id: Uuid,
-    media: &CanonicalMedia,
-    entry: &LibraryEntryState,
-    clear_score: bool,
-    clear_notes: bool,
-    clear_custom_lists: bool,
-) {
-    let Ok(links) = state.store.list_stored_tracker_links(profile_id).await else {
-        return;
-    };
-    let now = OffsetDateTime::now_utc();
-    for link in links {
-        let role = state
-            .effective_config
-            .config
-            .library_sync
-            .trackers
-            .iter()
-            .find(|t| t.plugin_id == link.plugin_id)
-            .map(|t| t.sync_role.as_str())
-            .unwrap_or("bidirectional");
-        if role == "pull_only" {
-            continue;
-        }
-        let Some(ext) = find_provider_external_id(Some(media), &link.plugin_id) else {
-            continue;
-        };
-        let Ok(auth) = decrypt_tracker_auth(state, &link) else {
-            continue;
-        };
-        let mut payload = build_remote_entry_payload(ext, entry, "");
-        payload.clear_score = clear_score;
-        payload.clear_notes = clear_notes;
-        payload.clear_custom_lists = clear_custom_lists;
+pub(super) const METADATA_BATCH_SIZE: usize = 50;
+const MAX_SYNTHESIZED_EPISODES: u32 = 2000;
 
-        let pid = link.plugin_id.clone();
-        let res = state
-            .plugins
-            .execute_guarded(&pid, |cfg| async move {
-                let http = PluginRegistry::http_client_for(&cfg)?;
-                let client = LibraryPluginServiceClient::new(http, cfg);
-                client
-                    .upsert_remote_entries(UpsertRemoteEntriesRequest {
-                        auth: MessageField::some(auth),
-                        entries: vec![payload],
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(())
-            })
-            .await;
-
-        if res.is_ok() {
-            let _ = state
-                .store
-                .upsert_sync_snapshot(SyncSnapshotRecord {
-                    profile_id,
-                    plugin_id: link.plugin_id.clone(),
-                    canonical_media_id: media.canonical_id,
-                    remote_entry_id: String::new(),
-                    state: entry.clone(),
-                    synced_at: now,
-                })
-                .await;
-            let _ = state
-                .store
-                .update_tracker_sync_cursor(profile_id, &link.plugin_id, None, now)
-                .await;
-        } else if let Err(err) = res {
-            tracing::warn!(plugin_id = %link.plugin_id, error = %err, "outbound library push failed");
-        }
-    }
+pub(super) struct PendingIngest {
+    pub(super) key: (String, String),
+    pub(super) primary_ext: ExternalId,
+    pub(super) existing_id: Option<Uuid>,
+    pub(super) all_ext_ids: Vec<ExternalId>,
+    pub(super) resolved_id: Option<Uuid>,
+    pub(super) fetched_meta: Option<(String, ProtoMediaMetadata)>,
 }
 
-/// Immediately delete a single library entry on linked bidirectional/push trackers.
-pub async fn delete_single_entry_best_effort(
+/// Resolve a batch of external IDs to canonical media UUIDs, healing placeholder records and
+/// querying configured metadata plugins via `BatchGetMediaMetadata` in chunks of up to 50.
+pub async fn resolve_or_ingest_media_batch(
     state: &CoreState,
-    profile_id: Uuid,
-    media: &CanonicalMedia,
-) {
-    let Ok(links) = state.store.list_stored_tracker_links(profile_id).await else {
-        return;
-    };
-    for link in links {
-        let Some(ext) = find_provider_external_id(Some(media), &link.plugin_id) else {
-            continue;
-        };
-        let Ok(auth) = decrypt_tracker_auth(state, &link) else {
-            continue;
-        };
-        let pid = link.plugin_id.clone();
-        let _ = state
-            .plugins
-            .execute_guarded(&pid, |cfg| async move {
-                let http = PluginRegistry::http_client_for(&cfg)?;
-                let client = LibraryPluginServiceClient::new(http, cfg);
-                client
-                    .delete_remote_entries(DeleteRemoteEntriesRequest {
-                        auth: MessageField::some(auth),
-                        external_ids: vec![ext],
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(())
-            })
-            .await;
-        let _ = state
-            .store
-            .delete_sync_snapshot(profile_id, &link.plugin_id, media.canonical_id)
-            .await;
+    domain: MediaDomain,
+    ext_ids: &[ExternalId],
+) -> Result<HashMap<(String, String), Uuid>, String> {
+    let mut resolved: HashMap<(String, String), Uuid> = HashMap::new();
+    if ext_ids.is_empty() {
+        return Ok(resolved);
     }
+
+    let mut seen_keys: HashSet<(String, String)> = HashSet::new();
+    let mut pending: Vec<PendingIngest> = Vec::new();
+
+    for ext_id in ext_ids {
+        let provider = ext_id.provider.to_ascii_lowercase();
+        let key = (provider.clone(), ext_id.value.clone());
+        if !seen_keys.insert(key.clone()) {
+            continue;
+        }
+        let normalized_ext = ensure_ext_id_domain(ext_id, domain);
+
+        if let Some(existing) = state
+            .store
+            .find_media_by_external_id(&provider, domain, &ext_id.value)
+            .await?
+        {
+            match state.store.get_media(existing).await? {
+                Some(existing_media)
+                    if is_placeholder_media(&existing_media, &provider, &ext_id.value) =>
+                {
+                    let mut all_ext_ids = vec![normalized_ext.clone()];
+                    merge_stored_external_ids(&mut all_ext_ids, &existing_media);
+                    pending.push(PendingIngest {
+                        key,
+                        primary_ext: normalized_ext,
+                        existing_id: Some(existing),
+                        all_ext_ids,
+                        resolved_id: None,
+                        fetched_meta: None,
+                    });
+                }
+                Some(_) => {
+                    resolved.insert(key, existing);
+                }
+                None => {
+                    pending.push(PendingIngest {
+                        key,
+                        primary_ext: normalized_ext.clone(),
+                        existing_id: Some(existing),
+                        all_ext_ids: vec![normalized_ext],
+                        resolved_id: None,
+                        fetched_meta: None,
+                    });
+                }
+            }
+        } else {
+            pending.push(PendingIngest {
+                key,
+                primary_ext: normalized_ext.clone(),
+                existing_id: None,
+                all_ext_ids: vec![normalized_ext],
+                resolved_id: None,
+                fetched_meta: None,
+            });
+        }
+    }
+
+    if pending.is_empty() {
+        return Ok(resolved);
+    }
+
+    // 1. Enrich missing/placeholder external IDs through configured `mapping` plugins (best-effort).
+    enrich_pending_with_mappers(state, domain, &mut pending, &mut resolved).await?;
+
+    // 2. Fetch canonical metadata in batches from configured `metadata` plugins (best-effort).
+    fetch_pending_metadata_batches(state, domain, &mut pending).await;
+
+    // 3. Persist resolved metadata (synthesizing numbered episodes when empty) or placeholder fallback.
+    let mut batch_ext_to_canonical: HashMap<(String, String), Uuid> = HashMap::new();
+    for item in pending {
+        if let Some(cid) = item.resolved_id {
+            resolved.insert(item.key, cid);
+            continue;
+        }
+
+        if item.existing_id.is_none()
+            && let Some(&already_cid) = item.all_ext_ids.iter().find_map(|ext| {
+                batch_ext_to_canonical.get(&(ext.provider.to_ascii_lowercase(), ext.value.clone()))
+            })
+        {
+            resolved.insert(item.key, already_cid);
+            continue;
+        }
+
+        let canonical_id = item.existing_id.unwrap_or_else(Uuid::now_v7);
+        let (final_media, episodes) = if let Some((pid, meta)) = item.fetched_meta {
+            let mut m = proto_metadata_to_canonical(canonical_id, &meta, &pid);
+            normalize_canonical_domain(&mut m, domain);
+            merge_proto_external_ids(&mut m, &item.all_ext_ids, domain, &pid);
+
+            let episodes = match m.total_episodes {
+                Some(total) if total > 0 && total <= MAX_SYNTHESIZED_EPISODES => {
+                    let has_existing = if item.existing_id.is_some() {
+                        !state
+                            .store
+                            .list_episodes(canonical_id)
+                            .await
+                            .unwrap_or_default()
+                            .is_empty()
+                    } else {
+                        false
+                    };
+                    if has_existing {
+                        Vec::new()
+                    } else {
+                        synthesize_regular_episodes(canonical_id, total, m.runtime_seconds)
+                    }
+                }
+                _ => Vec::new(),
+            };
+            (m, episodes)
+        } else {
+            let m =
+                build_placeholder_media(canonical_id, domain, &item.primary_ext, &item.all_ext_ids);
+            (m, Vec::new())
+        };
+
+        for ext in &final_media.external_ids {
+            batch_ext_to_canonical.insert(
+                (ext.provider.to_ascii_lowercase(), ext.value.clone()),
+                canonical_id,
+            );
+        }
+        batch_ext_to_canonical.insert(item.key.clone(), canonical_id);
+
+        state
+            .store
+            .upsert_canonical_media(final_media, episodes)
+            .await?;
+        resolved.insert(item.key, canonical_id);
+    }
+
+    Ok(resolved)
 }
 
 /// Resolve an external ID to an existing canonical media UUID or ingest fresh metadata + episodes.
@@ -156,19 +190,33 @@ pub async fn resolve_or_ingest_media(
     ext_id: &ExternalId,
 ) -> Result<Uuid, String> {
     let provider = ext_id.provider.to_ascii_lowercase();
+    let normalized_ext = ensure_ext_id_domain(ext_id, domain);
+    let mut existing_placeholder_id: Option<Uuid> = None;
+    let mut all_ext_ids = vec![normalized_ext.clone()];
+
     if let Some(existing) = state
         .store
         .find_media_by_external_id(&provider, domain, &ext_id.value)
         .await?
     {
-        return Ok(existing);
+        match state.store.get_media(existing).await? {
+            Some(existing_media)
+                if is_placeholder_media(&existing_media, &provider, &ext_id.value) =>
+            {
+                existing_placeholder_id = Some(existing);
+                merge_stored_external_ids(&mut all_ext_ids, &existing_media);
+            }
+            Some(_) => return Ok(existing),
+            None => {
+                existing_placeholder_id = Some(existing);
+            }
+        }
     }
 
     // 1. Enrich external IDs through configured `mapping` plugins (best-effort).
-    let mut all_ext_ids = vec![ext_id.clone()];
     for mapper in state.plugins.by_category("mapping") {
         let pid = mapper.config.id.clone();
-        let query_id = ext_id.clone();
+        let query_id = normalized_ext.clone();
         if let Ok(resolved) = state
             .plugins
             .execute_guarded(&pid, |cfg| async move {
@@ -192,24 +240,29 @@ pub async fn resolve_or_ingest_media(
             .await
         {
             for r in resolved {
+                let r_provider = r.provider.to_ascii_lowercase();
                 if let Ok(Some(existing)) = state
                     .store
-                    .find_media_by_external_id(&r.provider.to_ascii_lowercase(), domain, &r.value)
+                    .find_media_by_external_id(&r_provider, domain, &r.value)
                     .await
+                    && existing_placeholder_id != Some(existing)
                 {
-                    return Ok(existing);
+                    match state.store.get_media(existing).await? {
+                        Some(existing_media)
+                            if is_placeholder_media(&existing_media, &r_provider, &r.value) =>
+                        {
+                            existing_placeholder_id.get_or_insert(existing);
+                        }
+                        Some(_) => return Ok(existing),
+                        None => {}
+                    }
                 }
-                if !all_ext_ids
-                    .iter()
-                    .any(|e| e.provider.eq_ignore_ascii_case(&r.provider) && e.value == r.value)
-                {
-                    all_ext_ids.push(r);
-                }
+                push_unique_ext_id(&mut all_ext_ids, ensure_ext_id_domain(&r, domain));
             }
         }
     }
 
-    let canonical_id = Uuid::now_v7();
+    let canonical_id = existing_placeholder_id.unwrap_or_else(Uuid::now_v7);
     let mut canonical: Option<CanonicalMedia> = None;
     let mut episodes: Vec<CanonicalEpisode> = Vec::new();
 
@@ -236,23 +289,8 @@ pub async fn resolve_or_ingest_media(
                 .await
             {
                 let mut m = proto_metadata_to_canonical(canonical_id, &meta, &pid);
-                for ext in &all_ext_ids {
-                    if !m.external_ids.iter().any(|e| {
-                        e.provider.eq_ignore_ascii_case(&ext.provider) && e.value == ext.value
-                    }) {
-                        m.external_ids.push(DomainExternalId {
-                            provider: ext.provider.to_ascii_lowercase(),
-                            domain,
-                            value: ext.value.clone(),
-                            confidence: if ext.confidence > 0.0 {
-                                ext.confidence
-                            } else {
-                                1.0
-                            },
-                            source_plugin_id: pid.clone(),
-                        });
-                    }
-                }
+                normalize_canonical_domain(&mut m, domain);
+                merge_proto_external_ids(&mut m, &all_ext_ids, domain, &pid);
                 canonical = Some(m);
 
                 let ext_for_eps = ext_candidate.clone();
@@ -284,12 +322,71 @@ pub async fn resolve_or_ingest_media(
     }
 
     // 3. Fallback minimal canonical record if metadata plugins are offline (availability resilience).
-    let final_media = canonical.unwrap_or_else(|| CanonicalMedia {
+    let final_media = canonical.unwrap_or_else(|| {
+        build_placeholder_media(canonical_id, domain, &normalized_ext, &all_ext_ids)
+    });
+
+    state
+        .store
+        .upsert_canonical_media(final_media, episodes)
+        .await?;
+    Ok(canonical_id)
+}
+
+pub(super) fn is_placeholder_media(media: &CanonicalMedia, provider: &str, value: &str) -> bool {
+    if !media.artwork.is_empty() || !media.synopses.is_empty() {
+        return false;
+    }
+    if media
+        .primary_title
+        .eq_ignore_ascii_case(&format!("{provider}:{value}"))
+    {
+        return true;
+    }
+    media.external_ids.iter().any(|e| {
+        media
+            .primary_title
+            .eq_ignore_ascii_case(&format!("{}:{}", e.provider, e.value))
+    })
+}
+
+fn synthesize_regular_episodes(
+    canonical_media_id: Uuid,
+    total_episodes: u32,
+    runtime_seconds: Option<u32>,
+) -> Vec<CanonicalEpisode> {
+    (1..=total_episodes)
+        .map(|n| CanonicalEpisode {
+            canonical_episode_id: deterministic_episode_uuid(
+                canonical_media_id,
+                EpisodeKind::Regular,
+                Some(1),
+                n,
+            ),
+            canonical_media_id,
+            kind: EpisodeKind::Regular,
+            season_number: Some(1),
+            episode_number: n,
+            absolute_number: Some(n),
+            titles: Vec::new(),
+            aired_at: None,
+            runtime_seconds,
+        })
+        .collect()
+}
+
+fn build_placeholder_media(
+    canonical_id: Uuid,
+    domain: MediaDomain,
+    primary_ext: &ExternalId,
+    all_ext_ids: &[ExternalId],
+) -> CanonicalMedia {
+    CanonicalMedia {
         canonical_id,
         domain,
         anime_format: None,
         release_status: ReleaseStatus::Unknown,
-        primary_title: format!("{}:{}", ext_id.provider, ext_id.value),
+        primary_title: format!("{}:{}", primary_ext.provider, primary_ext.value),
         titles: Vec::new(),
         synopses: Vec::new(),
         release_year: None,
@@ -316,115 +413,147 @@ pub async fn resolve_or_ingest_media(
             .collect(),
         relations: Vec::new(),
         updated_at: OffsetDateTime::now_utc(),
-    });
-
-    state
-        .store
-        .upsert_canonical_media(final_media, episodes)
-        .await?;
-    Ok(canonical_id)
-}
-
-pub(super) fn find_provider_external_id(
-    media: Option<&CanonicalMedia>,
-    plugin_id: &str,
-) -> Option<ExternalId> {
-    let media = media?;
-    let expected_provider = plugin_id.strip_prefix("library_").unwrap_or(plugin_id);
-    let link = media
-        .external_ids
-        .iter()
-        .find(|e| e.provider.eq_ignore_ascii_case(expected_provider))
-        .or_else(|| media.external_ids.first())?;
-    Some(ExternalId {
-        provider: link.provider.clone(),
-        domain: EnumValue::from(to_proto_domain(link.domain)),
-        value: link.value.clone(),
-        confidence: link.confidence,
-        ..Default::default()
-    })
-}
-
-pub(super) fn remote_entry_to_state(
-    rem: &RemoteLibraryEntry,
-    now: OffsetDateTime,
-) -> LibraryEntryState {
-    LibraryEntryState {
-        status: proto_watch_status_to_domain(rem.status).unwrap_or(WatchStatus::PlanToWatch),
-        progress_count: rem.progress_count,
-        rewatch_count: rem.rewatch_count,
-        score_normalized: rem.score_normalized.and_then(|v| u8::try_from(v).ok()),
-        started_at: rem.started_at.as_option().and_then(proto_ts_to_offset),
-        completed_at: rem.completed_at.as_option().and_then(proto_ts_to_offset),
-        notes: rem.notes.clone(),
-        is_private: rem.is_private,
-        custom_lists: rem.custom_lists.clone(),
-        updated_at: rem
-            .updated_at
-            .as_option()
-            .and_then(proto_ts_to_offset)
-            .unwrap_or(now),
     }
 }
 
-pub(super) fn build_remote_entry_payload(
-    external_id: ExternalId,
-    state: &LibraryEntryState,
-    remote_entry_id: &str,
-) -> RemoteLibraryEntry {
-    RemoteLibraryEntry {
-        external_id: MessageField::some(external_id),
-        status: EnumValue::from(watch_status_to_proto(state.status)),
-        progress_count: state.progress_count,
-        rewatch_count: state.rewatch_count,
-        score_normalized: state.score_normalized.map(u32::from),
-        started_at: state
-            .started_at
-            .map(chrono_to_proto_ts)
-            .map(MessageField::some)
-            .unwrap_or_default(),
-        completed_at: state
-            .completed_at
-            .map(chrono_to_proto_ts)
-            .map(MessageField::some)
-            .unwrap_or_default(),
-        updated_at: MessageField::some(chrono_to_proto_ts(state.updated_at)),
-        notes: state.notes.clone(),
-        is_private: state.is_private,
-        custom_lists: state.custom_lists.clone(),
-        remote_entry_id: remote_entry_id.to_owned(),
-        ..Default::default()
+fn normalize_canonical_domain(media: &mut CanonicalMedia, domain: MediaDomain) {
+    media.domain = domain;
+    if domain != MediaDomain::Anime {
+        media.anime_format = None;
+    }
+    for ext in &mut media.external_ids {
+        ext.domain = domain;
     }
 }
 
-pub(super) fn build_reconcile_policy(cfg: Option<&TrackerSyncConfig>) -> SyncReconcilePolicy {
-    let role = match cfg.map(|c| c.sync_role.as_str()) {
-        Some("push_only") => SyncRole::PushOnly,
-        Some("pull_only") => SyncRole::PullOnly,
-        _ => SyncRole::Bidirectional,
-    };
-    let conflict_policy = match cfg.map(|c| c.conflict_policy.as_str()) {
-        Some("prefer_local") => ConflictPolicy::PreferLocal,
-        Some("prefer_remote") => ConflictPolicy::PreferRemote,
-        Some("manual_review") => ConflictPolicy::ManualReview,
-        _ => ConflictPolicy::NonRegressiveMerge,
-    };
-    let unsupported_status_strategy = match cfg.map(|c| c.unsupported_status_strategy.as_str()) {
-        Some("map_to_fallback") => UnsupportedStatusStrategy::MapToFallback,
-        _ => UnsupportedStatusStrategy::SkipStatusPush,
-    };
-    let mut status_fallback_map = BTreeMap::new();
-    if let Some(c) = cfg {
-        for (k, v) in &c.status_fallback_map {
-            if let (Some(from), Some(to)) = (WatchStatus::parse(k), WatchStatus::parse(v)) {
-                status_fallback_map.insert(from, to);
-            }
+fn merge_proto_external_ids(
+    media: &mut CanonicalMedia,
+    all_ext_ids: &[ExternalId],
+    domain: MediaDomain,
+    source_plugin_id: &str,
+) {
+    for ext in all_ext_ids {
+        if !media
+            .external_ids
+            .iter()
+            .any(|e| e.provider.eq_ignore_ascii_case(&ext.provider) && e.value == ext.value)
+        {
+            media.external_ids.push(DomainExternalId {
+                provider: ext.provider.to_ascii_lowercase(),
+                domain,
+                value: ext.value.clone(),
+                confidence: if ext.confidence > 0.0 {
+                    ext.confidence
+                } else {
+                    1.0
+                },
+                source_plugin_id: source_plugin_id.to_owned(),
+            });
         }
     }
-    SyncReconcilePolicy {
-        role,
-        conflict_policy,
-        unsupported_status_strategy,
-        status_fallback_map,
+}
+
+fn merge_stored_external_ids(target: &mut Vec<ExternalId>, media: &CanonicalMedia) {
+    for ext in &media.external_ids {
+        push_unique_ext_id(
+            target,
+            ExternalId {
+                provider: ext.provider.clone(),
+                domain: EnumValue::from(to_proto_domain(ext.domain)),
+                value: ext.value.clone(),
+                confidence: ext.confidence,
+                ..Default::default()
+            },
+        );
+    }
+}
+
+pub(super) fn push_unique_ext_id(list: &mut Vec<ExternalId>, candidate: ExternalId) {
+    if !list
+        .iter()
+        .any(|e| e.provider.eq_ignore_ascii_case(&candidate.provider) && e.value == candidate.value)
+    {
+        list.push(candidate);
+    }
+}
+
+pub(super) fn ensure_ext_id_domain(ext: &ExternalId, domain: MediaDomain) -> ExternalId {
+    let mut cloned = ext.clone();
+    if matches!(
+        cloned.domain.as_known(),
+        None | Some(ProtoMediaDomain::MEDIA_DOMAIN_UNSPECIFIED)
+    ) {
+        cloned.domain = EnumValue::from(to_proto_domain(domain));
+    }
+    cloned
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use suyori_domain::media::{Artwork, LocalizedText};
+
+    fn sample_placeholder(provider: &str, value: &str) -> CanonicalMedia {
+        let primary = ExternalId {
+            provider: provider.into(),
+            domain: EnumValue::from(to_proto_domain(MediaDomain::Anime)),
+            value: value.into(),
+            confidence: 1.0,
+            ..Default::default()
+        };
+        build_placeholder_media(
+            Uuid::now_v7(),
+            MediaDomain::Anime,
+            &primary,
+            std::slice::from_ref(&primary),
+        )
+    }
+
+    #[test]
+    fn placeholder_detection_identifies_minimal_fallback_only() {
+        let placeholder = sample_placeholder("anilist", "154587");
+        assert!(is_placeholder_media(&placeholder, "anilist", "154587"));
+        assert!(is_placeholder_media(&placeholder, "AniList", "154587"));
+
+        let mut with_title = placeholder.clone();
+        with_title.primary_title = "Frieren: Beyond Journey's End".into();
+        assert!(!is_placeholder_media(&with_title, "anilist", "154587"));
+
+        let mut with_artwork = placeholder.clone();
+        with_artwork.artwork.push(Artwork {
+            kind: "poster".into(),
+            url: "https://img.example.invalid/poster.jpg".into(),
+            width: Some(460),
+            height: Some(650),
+            language: "en".into(),
+            source_plugin_id: "metadata_mock".into(),
+        });
+        assert!(!is_placeholder_media(&with_artwork, "anilist", "154587"));
+
+        let mut with_synopsis = placeholder;
+        with_synopsis.synopses.push(LocalizedText {
+            language: "en".into(),
+            value: "A journey after the demon king falls.".into(),
+        });
+        assert!(!is_placeholder_media(&with_synopsis, "anilist", "154587"));
+    }
+
+    #[test]
+    fn synthesize_regular_episodes_generates_deterministic_numbered_entries() {
+        let media_id = Uuid::now_v7();
+        let eps_a = synthesize_regular_episodes(media_id, 3, Some(1440));
+        let eps_b = synthesize_regular_episodes(media_id, 3, Some(1440));
+
+        assert_eq!(eps_a.len(), 3);
+        assert_eq!(eps_a, eps_b);
+        for (idx, ep) in eps_a.iter().enumerate() {
+            let n = (idx + 1) as u32;
+            assert_eq!(ep.canonical_media_id, media_id);
+            assert_eq!(ep.kind, EpisodeKind::Regular);
+            assert_eq!(ep.season_number, Some(1));
+            assert_eq!(ep.episode_number, n);
+            assert_eq!(ep.absolute_number, Some(n));
+            assert_eq!(ep.runtime_seconds, Some(1440));
+        }
     }
 }

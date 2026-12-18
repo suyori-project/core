@@ -1,10 +1,11 @@
 //! Live tracker synchronization runtime (`SyncNow` + 3-way reconciliation).
 
 mod ingest;
+mod ingest_rpc;
+mod tracker_io;
 
-pub use ingest::{
-    delete_single_entry_best_effort, push_single_entry_best_effort, resolve_or_ingest_media,
-};
+pub use ingest::{resolve_or_ingest_media, resolve_or_ingest_media_batch};
+pub use tracker_io::{delete_single_entry_best_effort, push_single_entry_best_effort};
 
 use std::collections::{BTreeSet, HashMap, HashSet};
 
@@ -24,7 +25,7 @@ use crate::registry::{PluginRegistry, chrono_to_proto_ts};
 use crate::state::CoreState;
 use crate::store::{OpenSyncConflict, StoredTrackerLink, SyncSnapshotRecord, TrackerTokenSecret};
 
-use self::ingest::{
+use self::tracker_io::{
     build_reconcile_policy, build_remote_entry_payload, find_provider_external_id,
     remote_entry_to_state,
 };
@@ -223,11 +224,24 @@ async fn sync_single_tracker(
                     latest_cursor = Some(delta.next_cursor);
                 }
 
-                for rem in delta.upserted {
-                    let Some(ext_id) = rem.external_id.as_option().cloned() else {
+                let page_entries: Vec<(ExternalId, RemoteLibraryEntry)> = delta
+                    .upserted
+                    .into_iter()
+                    .filter_map(|rem| {
+                        let ext_id = rem.external_id.as_option().cloned()?;
+                        Some((ext_id, rem))
+                    })
+                    .collect();
+                let page_ext_ids: Vec<ExternalId> =
+                    page_entries.iter().map(|(ext, _)| ext.clone()).collect();
+                let resolved_ids =
+                    resolve_or_ingest_media_batch(state, domain, &page_ext_ids).await?;
+
+                for (ext_id, rem) in page_entries {
+                    let key = (ext_id.provider.to_ascii_lowercase(), ext_id.value.clone());
+                    let Some(&media_id) = resolved_ids.get(&key) else {
                         continue;
                     };
-                    let media_id = resolve_or_ingest_media(state, domain, &ext_id).await?;
                     let rem_state = remote_entry_to_state(&rem, now);
                     remote_by_media.insert(media_id, (ext_id, rem, rem_state));
                 }

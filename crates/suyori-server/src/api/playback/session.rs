@@ -287,25 +287,44 @@ pub(super) async fn stop_playback_session_impl(
     };
 
     if let (Some(pid), Some(src_sess)) = (active.source_plugin_id, active.source_session_id) {
-        let _ = state
-            .plugins
-            .execute_guarded(&pid, |cfg| async move {
-                let http = PluginRegistry::http_client_for(&cfg)?;
-                let client = SourcePluginServiceClient::new(http, cfg);
-                client
-                    .release_source_session(ReleaseSourceSessionRequest {
-                        session_id: src_sess,
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(())
-            })
-            .await;
+        release_source_session_best_effort(state, &pid, src_sess).await;
     }
 
     Ok(Response::new(StopPlaybackSessionResponse {
         released: true,
         ..Default::default()
     }))
+}
+
+/// Best-effort source session cleanup so upstream source slots are never leaked.
+pub(super) async fn release_source_session_best_effort(
+    state: &CoreState,
+    plugin_id: &str,
+    source_session_id: String,
+) {
+    if source_session_id.trim().is_empty() {
+        return;
+    }
+    if let Err(err) = state
+        .plugins
+        .execute_guarded(plugin_id, |cfg| async move {
+            let http = PluginRegistry::http_client_for(&cfg)?;
+            let client = SourcePluginServiceClient::new(http, cfg);
+            client
+                .release_source_session(ReleaseSourceSessionRequest {
+                    session_id: source_session_id,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|e| e.to_string())?;
+            Ok(())
+        })
+        .await
+    {
+        tracing::warn!(
+            plugin_id = %plugin_id,
+            error = %err,
+            "best-effort ReleaseSourceSession failed"
+        );
+    }
 }
