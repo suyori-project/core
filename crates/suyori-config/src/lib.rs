@@ -18,6 +18,6 @@ pub use error::ConfigError;
 pub use server_config::{
     CircuitBreakerConfig, DatabaseConfig, DeliveryPolicyConfig, EffectiveConfig, IdentityConfig,
     InfraBackendKind, InfraBackendRef, InfrastructureConfig, LibrarySyncConfig, MetadataConfig,
-    PluginBindingConfig, PresentationConfig, RankingProfileConfig, RbacConfig, RbacRoleConfig,
-    SecurityConfig, ServerConfig, ServerListenerConfig, TrackerSyncConfig,
+    PluginBindingConfig, PresentationConfig, ProvisioningMode, RankingProfileConfig, RbacConfig,
+    RbacRoleConfig, SecurityConfig, ServerConfig, ServerListenerConfig, TrackerSyncConfig,
 };

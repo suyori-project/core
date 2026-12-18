@@ -64,6 +64,12 @@ pub struct ServerListenerConfig {
     /// Optional OpenTelemetry collector endpoint.
     #[serde(default)]
     pub otel_endpoint: Option<String>,
+    /// Explicitly allowed browser CORS origins for the Public API.
+    #[serde(default)]
+    pub cors_allowed_origins: Vec<String>,
+    /// Set `Secure` attribute on `HttpOnly` session cookies (default `true`).
+    #[serde(default = "default_true")]
+    pub cookie_secure: bool,
 }
 
 /// Database connection wrapper.
@@ -220,8 +226,19 @@ pub struct PluginBindingConfig {
     pub config: BTreeMap<String, serde_json::Value>,
 }
 
+/// How first-time authenticated OIDC principals are provisioned into `users`.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ProvisioningMode {
+    /// Automatically create a user + default profile on first OIDC login.
+    #[default]
+    Jit,
+    /// Require users to exist and be active via inbound SCIM 2.0 before OIDC login.
+    ScimOnly,
+}
+
 /// Identity provider and RBAC declarations.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IdentityConfig {
     /// Default identity plugin ID.
     #[serde(default)]
@@ -229,9 +246,31 @@ pub struct IdentityConfig {
     /// Allow profiles to link external library trackers via self-service OAuth.
     #[serde(default = "default_true")]
     pub self_service_tracker_oauth: bool,
+    /// User provisioning policy (`jit` or `scim_only`).
+    #[serde(default)]
+    pub provisioning_mode: ProvisioningMode,
+    /// Lifetime in seconds for server-issued sessions (default 7 days).
+    #[serde(default = "default_session_ttl")]
+    pub session_ttl_seconds: u64,
+    /// Optional `file://` bearer token authorizing inbound SCIM 2.0 provisioning requests.
+    #[serde(default)]
+    pub scim_bearer_token_file: Option<String>,
     /// Declarative RBAC roles and OIDC/SCIM group mappings.
     #[serde(default)]
     pub rbac: RbacConfig,
+}
+
+impl Default for IdentityConfig {
+    fn default() -> Self {
+        Self {
+            default_provider_plugin_id: None,
+            self_service_tracker_oauth: true,
+            provisioning_mode: ProvisioningMode::Jit,
+            session_ttl_seconds: default_session_ttl(),
+            scim_bearer_token_file: None,
+            rbac: RbacConfig::default(),
+        }
+    }
 }
 
 /// RBAC roles and claim mappings.
@@ -509,6 +548,9 @@ impl ServerConfig {
         if cloned.infrastructure.outbox_queue.auth_file.is_some() {
             cloned.infrastructure.outbox_queue.auth_file = Some("[REDACTED]".into());
         }
+        if cloned.identity.scim_bearer_token_file.is_some() {
+            cloned.identity.scim_bearer_token_file = Some("[REDACTED]".into());
+        }
         for plugin in &mut cloned.plugins {
             for val in plugin.secret_files.values_mut() {
                 *val = "[REDACTED]".into();
@@ -562,4 +604,7 @@ fn default_unsupported_status_strategy() -> String {
 }
 const fn default_max_transforms() -> u32 {
     2
+}
+const fn default_session_ttl() -> u64 {
+    604_800
 }

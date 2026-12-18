@@ -10,5 +10,31 @@ jobs:
   rust:
     uses: suyori-project/.github/.github/workflows/reusable-rust.yml@main
 
+  postgres-integration:
+    name: PostgreSQL Persistence & Auth Integration
+    runs-on: ubuntu-latest
+    services:
+      postgres:
+        image: postgres:17-alpine
+        env:
+          POSTGRES_USER: suyori
+          POSTGRES_PASSWORD: suyori_test_password
+          POSTGRES_DB: suyori_test
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd="pg_isready -U suyori -d suyori_test"
+          --health-interval=5s
+          --health-timeout=5s
+          --health-retries=10
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - name: Run PostgreSQL persistence and multi-user isolation tests
+        env:
+          SUYORI_TEST_DATABASE_URL: postgres://suyori:suyori_test_password@127.0.0.1:5432/suyori_test
+        run: cargo test -p suyori-server --test integration --locked -- --nocapture
+
   hygiene:
     uses: suyori-project/.github/.github/workflows/reusable-public-hygiene.yml@main

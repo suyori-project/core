@@ -1,27 +1,30 @@
 //! Shared runtime state for `suyori-core`, wiring validated declarative config,
-//! presentation bundles, infrastructure backends, plugin registry, and canonical state.
+//! real PostgreSQL HA infrastructure, plugin registry, AEAD cipher, and persistent `DataStore`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::Duration;
 
 use sqlx::PgPool;
 use suyori_config::{
-    CatalogBundle, CatalogDefinition, ConfigError, EffectiveConfig, LayoutDefinition, ShelfBundle,
-    ShelfPolicy, SmartViewBundle, SmartViewDefinition,
+    CatalogBundle, CatalogDefinition, ConfigError, EffectiveConfig, InfraBackendKind,
+    LayoutDefinition, ShelfBundle, ShelfPolicy, SmartViewBundle, SmartViewDefinition,
 };
 use suyori_domain::media::{CanonicalEpisode, CanonicalMedia};
 use suyori_domain::playback::FallbackTraceRecord;
-use suyori_domain::smart_view::InMemoryDataset;
 use suyori_domain::sync::LibraryEntryState;
-use suyori_domain::watch_together::WatchTogetherRoomState;
 use suyori_infra::memory::{
     InMemoryCache, InMemoryClientTransport, InMemoryEventBus, InMemoryLeaseCoordinator,
     InMemoryOutbox, InMemoryPresenceStore,
 };
+use suyori_infra::postgres::{
+    PostgresCache, PostgresEventBus, PostgresLeaseCoordinator, PostgresOutbox,
+    PostgresPresenceStore,
+};
 use suyori_infra::{
-    BackendCapabilities, ClientTransport, DistributedCache, EventBus, LeaseCoordinator,
-    OutboxQueue, PresenceStore, verify_ha_capabilities,
+    BackendCapabilities, ClientTransport, DistributedCache, EventBus, EventEnvelope,
+    LeaseCoordinator, OutboxQueue, PresenceStore, verify_ha_capabilities,
 };
 use time::OffsetDateTime;
 use tokio::sync::RwLock;
@@ -29,68 +32,66 @@ use uuid::Uuid;
 
 use crate::metrics::MetricsRegistry;
 use crate::registry::PluginRegistry;
+use crate::store::{DataStore, SecretCipher};
 
-const MAX_STORED_TRACES: usize = 256;
-
-/// Profile record managed by core (1 User -> 1-to-N Profiles).
-#[derive(Debug, Clone)]
-pub struct ProfileRecord {
-    /// Profile UUIDv7.
-    pub profile_id: Uuid,
-    /// Owning User UUID.
-    pub user_id: Uuid,
-    /// Display name.
-    pub name: String,
-    /// True if default profile for this user.
-    pub is_default: bool,
-    /// RBAC roles resolved from identity provider claims.
-    pub roles: BTreeSet<String>,
-    /// Personal playback preferences (user-configurable).
-    pub preferred_audio_languages: Vec<String>,
-    /// Preferred subtitle languages.
-    pub preferred_subtitle_languages: Vec<String>,
-    /// Auto-skip intro segments when available.
-    pub auto_skip_intro: bool,
-    /// Auto-skip outro segments when available.
-    pub auto_skip_outro: bool,
-    /// Prefer original audio track.
-    pub prefer_original_audio: bool,
-    /// Linked external trackers summary (tokens are never stored in plain text).
-    pub tracker_links: Vec<TrackerLinkInfo>,
+/// Active event bus implementation (real PostgreSQL LISTEN/NOTIFY or single-node in-memory).
+#[derive(Clone)]
+pub enum ActiveEventBus {
+    /// Multi-replica PostgreSQL `LISTEN/NOTIFY`.
+    Postgres(PostgresEventBus),
+    /// Single-node in-memory broadcast channel.
+    Memory(InMemoryEventBus),
 }
 
-/// Summary metadata for a profile's linked external tracker.
-#[derive(Debug, Clone)]
-pub struct TrackerLinkInfo {
-    /// Target `library` plugin ID.
-    pub plugin_id: String,
-    /// Account display handle on remote tracker.
-    pub account_handle: String,
-    /// True if managed via declarative operator config rather than user OAuth.
-    pub declaratively_managed: bool,
-    /// Last successful sync timestamp.
-    pub last_synced_at: Option<OffsetDateTime>,
+impl ActiveEventBus {
+    /// Publish an event envelope to all subscribers / replicas.
+    pub async fn publish(&self, event: EventEnvelope) {
+        let res = match self {
+            Self::Postgres(pg) => pg.publish(event).await,
+            Self::Memory(mem) => mem.publish(event).await,
+        };
+        if let Err(err) = res {
+            tracing::warn!(error = %err, "event bus publish failed");
+        }
+    }
+
+    /// Report genuine backend capabilities from the concrete instantiated implementation.
+    pub fn capabilities(&self) -> BackendCapabilities {
+        match self {
+            Self::Postgres(pg) => pg.capabilities(),
+            Self::Memory(mem) => mem.capabilities(),
+        }
+    }
 }
 
-/// Stored open sync conflict surfaced to both Profile owners and read-only `OpsService`.
+/// Cached reference to a resolved subtitle track so `FetchSubtitle` can retrieve bytes safely.
 #[derive(Debug, Clone)]
-pub struct OpenSyncConflict {
-    /// Conflict UUIDv7.
-    pub conflict_id: Uuid,
-    /// Profile UUID.
+pub struct ResolvedSubtitleRef {
+    /// Track identifier exposed in `ResolvePlaybackResponse`.
+    pub track_id: String,
+    /// Owning profile UUID.
     pub profile_id: Uuid,
-    /// Canonical media UUID.
-    pub canonical_media_id: Uuid,
-    /// Source library plugin ID.
-    pub plugin_id: String,
-    /// Conflicting field name.
-    pub field_name: String,
-    /// Local canonical value.
-    pub local_value: String,
-    /// Remote tracker value.
-    pub remote_value: String,
-    /// Detection timestamp.
-    pub detected_at: OffsetDateTime,
+    /// Subtitle format (`vtt`, `srt`, `ass`).
+    pub format: String,
+    /// Language code (`en`, `ja`, etc.).
+    pub language: String,
+    /// Optional direct HTTP URL (e.g. sidecar file from `plugin-storage-local`).
+    pub direct_url: Option<String>,
+    /// Optional subtitles plugin ID if backed by `SubtitlesPluginService`.
+    pub plugin_id: Option<String>,
+    /// Optional provider-specific subtitle ID passed to `SubtitlesPluginService::fetch_subtitle`.
+    pub provider_subtitle_id: Option<String>,
+}
+
+/// Tracked playback session metadata for clean teardown on `StopPlaybackSession`.
+#[derive(Debug, Clone)]
+pub struct ActivePlaybackSession {
+    /// Profile owning this playback session.
+    pub profile_id: Uuid,
+    /// Source plugin ID if backed by `SourcePluginService`.
+    pub source_plugin_id: Option<String>,
+    /// Upstream source session ID to pass to `ReleaseSourceSession`.
+    pub source_session_id: Option<String>,
 }
 
 /// Loaded presentation bundles (Catalogs, SmartViews, Shelves).
@@ -180,31 +181,25 @@ fn resolve_path(base_dir: &Path, path_str: &str) -> std::path::PathBuf {
     }
 }
 
-/// Mutable runtime data store (authoritative in-memory store for single-node/tests,
-/// paired with PostgreSQL pool when connected).
-#[derive(Debug, Default)]
-pub struct RuntimeStore {
-    /// Canonical media + library dataset evaluated by SmartViews and Shelves.
-    pub dataset: InMemoryDataset,
-    /// Canonical episodes keyed by `canonical_media_id`.
-    pub episodes_by_media: HashMap<Uuid, Vec<CanonicalEpisode>>,
-    /// Watched episode sets keyed by `(profile_id, canonical_media_id)`.
-    pub watched_episodes: HashMap<(Uuid, Uuid), BTreeSet<Uuid>>,
-    /// Profiles keyed by `profile_id`.
-    pub profiles: BTreeMap<Uuid, ProfileRecord>,
-    /// Open sync conflicts keyed by `conflict_id`.
-    pub open_conflicts: BTreeMap<Uuid, OpenSyncConflict>,
-    /// Active Watch Together rooms keyed by `room_id`.
-    pub watch_together_rooms: HashMap<Uuid, WatchTogetherRoomState>,
-    /// Ring buffer of recent playback negotiation fallback traces.
-    pub playback_traces: VecDeque<FallbackTraceRecord>,
-    /// Active playback sessions tracked for diagnostics.
-    pub active_playback_sessions: BTreeSet<String>,
-    /// Processed mutation idempotency keys.
-    pub seen_idempotency_keys: BTreeSet<String>,
+/// Runtime secrets loaded strictly from `file://` URIs at startup.
+#[derive(Clone)]
+pub struct CoreSecrets {
+    /// AES-256-GCM cipher derived from `security.token_encryption_key_file`.
+    pub cipher: SecretCipher,
+    /// Optional inbound SCIM 2.0 bearer token loaded from `identity.scim_bearer_token_file`.
+    pub scim_bearer_token: Option<String>,
 }
 
-/// Shared application state injected into Public API and OpsService handlers.
+impl Default for CoreSecrets {
+    fn default() -> Self {
+        Self {
+            cipher: SecretCipher::from_key_material(b"suyori-unit-test-ephemeral-kek"),
+            scim_bearer_token: None,
+        }
+    }
+}
+
+/// Shared application state injected into Public API, HTTP routes, and OpsService handlers.
 pub struct CoreState {
     /// Active validated declarative configuration and redacted YAML.
     pub effective_config: EffectiveConfig,
@@ -216,96 +211,135 @@ pub struct CoreState {
     pub plugins: PluginRegistry,
     /// Prometheus telemetry registry.
     pub metrics: MetricsRegistry,
-    /// Reported infrastructure backend capabilities for `OpsService.GetInfrastructureStatus`.
+    /// Genuine instantiated infrastructure backend capabilities for `OpsService`.
     pub infra_capabilities: Vec<(&'static str, BackendCapabilities)>,
-    /// Event bus used by Watch Together and library mutation events.
-    pub event_bus: InMemoryEventBus,
-    /// Optional PostgreSQL pool (required when `ha_mode` or postgres backends are active).
-    pub pg_pool: Option<PgPool>,
-    /// Mutable canonical media, profile, library, conflict, and room state.
-    pub store: RwLock<RuntimeStore>,
+    /// Real event bus used by Watch Together and library events.
+    pub event_bus: ActiveEventBus,
+    /// Authoritative persistence store (`Postgres` in production, `Memory` in unit tests).
+    pub store: DataStore,
+    /// Cryptographic keys and inbound SCIM bearer secret.
+    pub secrets: CoreSecrets,
+    /// HTTP client used for fetching sidecar subtitles cleanly.
+    pub http_client: reqwest::Client,
+    /// Active playback sessions keyed by `playback_session_id`.
+    pub active_playback_sessions: RwLock<HashMap<String, ActivePlaybackSession>>,
+    /// Resolved subtitle references keyed by `(profile_id, track_id)`.
+    pub subtitle_refs: RwLock<HashMap<(Uuid, String), ResolvedSubtitleRef>>,
 }
 
 impl CoreState {
-    /// Build a single-node or Postgres-backed [`CoreState`] after verifying HA capabilities.
-    pub fn new(
+    /// Construct a PostgreSQL-backed [`CoreState`] with real HA infrastructure backends.
+    pub async fn connect_postgres(
         effective_config: EffectiveConfig,
         presentation: LoadedPresentation,
-        pg_pool: Option<PgPool>,
+        pg_pool: PgPool,
+        secrets: CoreSecrets,
     ) -> Result<Arc<Self>, String> {
-        let metrics = MetricsRegistry::new();
-        let plugins =
-            PluginRegistry::from_config(&effective_config.config.plugins, metrics.clone());
+        let infra_cfg = &effective_config.config.infrastructure;
+        let mem_bus = InMemoryEventBus::new(256);
 
-        let event_bus = InMemoryEventBus::new(256);
-        let client_transport = InMemoryClientTransport::new(event_bus.clone());
+        let event_bus = if infra_cfg.event_bus.backend == InfraBackendKind::Postgres {
+            ActiveEventBus::Postgres(
+                PostgresEventBus::connect(pg_pool.clone(), 256)
+                    .await
+                    .map_err(|e| format!("failed starting PostgresEventBus: {e}"))?,
+            )
+        } else {
+            ActiveEventBus::Memory(mem_bus.clone())
+        };
+
+        let client_transport = InMemoryClientTransport::new(mem_bus);
+        let cache_caps = if infra_cfg.distributed_cache.backend == InfraBackendKind::Postgres {
+            PostgresCache::new(pg_pool.clone()).capabilities()
+        } else {
+            InMemoryCache::default().capabilities()
+        };
+        let presence_caps = if infra_cfg.presence_store.backend == InfraBackendKind::Postgres {
+            PostgresPresenceStore::new(pg_pool.clone()).capabilities()
+        } else {
+            InMemoryPresenceStore::default().capabilities()
+        };
+        let outbox_caps = if infra_cfg.outbox_queue.backend == "postgres" {
+            PostgresOutbox::new(pg_pool.clone()).capabilities()
+        } else {
+            InMemoryOutbox::default().capabilities()
+        };
+        let lease_caps = if infra_cfg.lease_coordinator.backend == InfraBackendKind::Postgres {
+            PostgresLeaseCoordinator::new(pg_pool.clone()).capabilities()
+        } else {
+            InMemoryLeaseCoordinator::default().capabilities()
+        };
+
+        let infra_capabilities = vec![
+            ("event_bus", event_bus.capabilities()),
+            ("client_transport", client_transport.capabilities()),
+            ("distributed_cache", cache_caps),
+            ("presence_store", presence_caps),
+            ("outbox_queue", outbox_caps),
+            ("lease_coordinator", lease_caps),
+        ];
+
+        Self::assemble(
+            effective_config,
+            presentation,
+            DataStore::postgres(pg_pool),
+            event_bus,
+            infra_capabilities,
+            secrets,
+        )
+    }
+
+    /// Construct an explicit in-memory [`CoreState`] strictly for unit tests (`ha_mode: false`).
+    pub fn new_in_memory(
+        effective_config: EffectiveConfig,
+        presentation: LoadedPresentation,
+        secrets: CoreSecrets,
+    ) -> Result<Arc<Self>, String> {
+        let mem_bus = InMemoryEventBus::new(256);
+        let client_transport = InMemoryClientTransport::new(mem_bus.clone());
         let cache = InMemoryCache::default();
         let presence = InMemoryPresenceStore::default();
         let outbox = InMemoryOutbox::default();
         let lease = InMemoryLeaseCoordinator::default();
+        let event_bus = ActiveEventBus::Memory(mem_bus);
 
-        let infra_capabilities = if pg_pool.is_some() {
-            vec![
-                (
-                    "event_bus",
-                    BackendCapabilities {
-                        implementation: "postgres_listen_notify",
-                        supports_ha: true,
-                        durable: false,
-                        ordered: true,
-                    },
-                ),
-                ("client_transport", client_transport.capabilities()),
-                (
-                    "distributed_cache",
-                    BackendCapabilities {
-                        implementation: "postgres_unlogged_cache",
-                        supports_ha: true,
-                        durable: false,
-                        ordered: false,
-                    },
-                ),
-                (
-                    "presence_store",
-                    BackendCapabilities {
-                        implementation: "postgres_unlogged_presence",
-                        supports_ha: true,
-                        durable: false,
-                        ordered: false,
-                    },
-                ),
-                (
-                    "outbox_queue",
-                    BackendCapabilities {
-                        implementation: "postgres_skip_locked_outbox",
-                        supports_ha: true,
-                        durable: true,
-                        ordered: true,
-                    },
-                ),
-                (
-                    "lease_coordinator",
-                    BackendCapabilities {
-                        implementation: "postgres_row_leases",
-                        supports_ha: true,
-                        durable: true,
-                        ordered: true,
-                    },
-                ),
-            ]
-        } else {
-            vec![
-                ("event_bus", event_bus.capabilities()),
-                ("client_transport", client_transport.capabilities()),
-                ("distributed_cache", cache.capabilities()),
-                ("presence_store", presence.capabilities()),
-                ("outbox_queue", outbox.capabilities()),
-                ("lease_coordinator", lease.capabilities()),
-            ]
-        };
+        let infra_capabilities = vec![
+            ("event_bus", event_bus.capabilities()),
+            ("client_transport", client_transport.capabilities()),
+            ("distributed_cache", cache.capabilities()),
+            ("presence_store", presence.capabilities()),
+            ("outbox_queue", outbox.capabilities()),
+            ("lease_coordinator", lease.capabilities()),
+        ];
 
+        Self::assemble(
+            effective_config,
+            presentation,
+            DataStore::memory(),
+            event_bus,
+            infra_capabilities,
+            secrets,
+        )
+    }
+
+    fn assemble(
+        effective_config: EffectiveConfig,
+        presentation: LoadedPresentation,
+        store: DataStore,
+        event_bus: ActiveEventBus,
+        infra_capabilities: Vec<(&'static str, BackendCapabilities)>,
+        secrets: CoreSecrets,
+    ) -> Result<Arc<Self>, String> {
         verify_ha_capabilities(effective_config.config.server.ha_mode, &infra_capabilities)
             .map_err(|err| err.to_string())?;
+
+        let metrics = MetricsRegistry::new();
+        let plugins =
+            PluginRegistry::from_config(&effective_config.config.plugins, metrics.clone());
+        let http_client = reqwest::Client::builder()
+            .timeout(Duration::from_secs(15))
+            .build()
+            .map_err(|err| format!("failed constructing HTTP client: {err}"))?;
 
         Ok(Arc::new(Self {
             effective_config,
@@ -315,47 +349,66 @@ impl CoreState {
             metrics,
             infra_capabilities,
             event_bus,
-            pg_pool,
-            store: RwLock::new(RuntimeStore::default()),
+            store,
+            secrets,
+            http_client,
+            active_playback_sessions: RwLock::new(HashMap::new()),
+            subtitle_refs: RwLock::new(HashMap::new()),
         }))
     }
 
-    /// Record a playback negotiation trace into the bounded diagnostics ring buffer.
-    pub async fn record_playback_trace(&self, trace: FallbackTraceRecord) {
-        let mut store = self.store.write().await;
-        if store.playback_traces.len() >= MAX_STORED_TRACES {
-            store.playback_traces.pop_front();
+    /// Resolve RBAC roles for a user from external OIDC/SCIM group claims.
+    pub fn resolve_roles_from_groups(&self, groups: &[String]) -> BTreeSet<String> {
+        let mut roles = BTreeSet::new();
+        for group in groups {
+            if let Some(mapped) = self
+                .effective_config
+                .config
+                .identity
+                .rbac
+                .group_mappings
+                .get(group)
+            {
+                roles.extend(mapped.iter().cloned());
+            }
         }
-        store.playback_traces.push_back(trace);
+        roles
     }
 
-    /// Seed or upsert a canonical media item and optional episodes into runtime store.
+    /// Persist a playback negotiation trace into PostgreSQL / store.
+    pub async fn record_playback_trace(
+        &self,
+        profile_id: Option<Uuid>,
+        canonical_media_id: Option<Uuid>,
+        trace: FallbackTraceRecord,
+    ) {
+        if let Err(err) = self
+            .store
+            .record_playback_trace(profile_id, canonical_media_id, trace)
+            .await
+        {
+            tracing::warn!(error = %err, "failed persisting playback trace");
+        }
+    }
+
+    /// Upsert canonical media + episodes into authoritative storage.
     pub async fn upsert_canonical_media(
         &self,
         media: CanonicalMedia,
         episodes: Vec<CanonicalEpisode>,
-    ) {
-        let id = media.canonical_id;
-        let mut store = self.store.write().await;
-        store.dataset.media.insert(id, media);
-        if !episodes.is_empty() {
-            store.episodes_by_media.insert(id, episodes);
-        }
+    ) -> Result<(), String> {
+        self.store.upsert_canonical_media(media, episodes).await
     }
 
-    /// Upsert a profile library entry in the runtime store.
+    /// Upsert a profile library entry into authoritative storage.
     pub async fn upsert_library_entry(
         &self,
         profile_id: Uuid,
         canonical_media_id: Uuid,
         entry: LibraryEntryState,
-    ) {
-        let mut store = self.store.write().await;
-        store
-            .dataset
-            .libraries
-            .entry(profile_id)
-            .or_default()
-            .insert(canonical_media_id, entry);
+    ) -> Result<(), String> {
+        self.store
+            .upsert_library_entry(profile_id, canonical_media_id, entry, None)
+            .await
     }
 }

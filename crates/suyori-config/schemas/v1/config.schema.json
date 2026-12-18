@@ -46,6 +46,19 @@
         "otel_endpoint": {
           "type": "string",
           "format": "uri"
+        },
+        "cors_allowed_origins": {
+          "type": "array",
+          "items": {
+            "type": "string",
+            "format": "uri"
+          },
+          "description": "Explicitly allowed browser CORS origins for the Public API."
+        },
+        "cookie_secure": {
+          "type": "boolean",
+          "default": true,
+          "description": "Set Secure attribute on HttpOnly session cookies (keep true behind HTTPS)."
         }
       }
     },
@@ -229,6 +242,22 @@
         "self_service_tracker_oauth": {
           "type": "boolean",
           "default": true
+        },
+        "provisioning_mode": {
+          "type": "string",
+          "enum": ["jit", "scim_only"],
+          "default": "jit",
+          "description": "Whether first-time OIDC logins auto-provision users (jit) or require prior SCIM provisioning (scim_only)."
+        },
+        "session_ttl_seconds": {
+          "type": "integer",
+          "minimum": 300,
+          "maximum": 2592000,
+          "default": 604800
+        },
+        "scim_bearer_token_file": {
+          "$ref": "#/$defs/secretFileUri",
+          "description": "Optional file:// secret authorizing inbound SCIM 2.0 provisioning calls."
         },
         "rbac": {
           "type": "object",

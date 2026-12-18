@@ -188,6 +188,10 @@ pub struct ReconcileOutcome {
     pub merged_local: LibraryEntryState,
     /// True if canonical PostgreSQL state needs to be written/updated.
     pub should_update_local: bool,
+    /// True if the entry was deleted remotely since `base_snapshot` and should be deleted locally.
+    pub should_delete_local: bool,
+    /// True if the entry was deleted locally since `base_snapshot` and should be deleted remotely.
+    pub should_delete_remote: bool,
     /// Outbound payload to enqueue on `OutboxQueue`, if a remote push is warranted.
     pub remote_push: Option<RemotePushPayload>,
     /// Any unresolved conflicts to persist in `sync_conflicts`.
@@ -290,17 +294,67 @@ pub fn reconcile_entry(
     match (local, remote) {
         (None, None) => None,
         (Some(loc), None) => {
+            if let Some(base) = base_snapshot
+                && policy.role != SyncRole::PushOnly
+                && caps.supports_pull
+            {
+                let local_unchanged = entry_semantically_eq(loc, base);
+                if local_unchanged || policy.conflict_policy == ConflictPolicy::PreferRemote {
+                    return Some(ReconcileOutcome {
+                        merged_local: loc.clone(),
+                        should_update_local: false,
+                        should_delete_local: true,
+                        should_delete_remote: false,
+                        remote_push: None,
+                        conflicts: Vec::new(),
+                        new_snapshot: loc.clone(),
+                    });
+                }
+                if policy.conflict_policy != ConflictPolicy::PreferLocal {
+                    return Some(ReconcileOutcome {
+                        merged_local: loc.clone(),
+                        should_update_local: false,
+                        should_delete_local: false,
+                        should_delete_remote: false,
+                        remote_push: None,
+                        conflicts: vec![SyncConflictRecord {
+                            field_name: "entry".into(),
+                            local_value: "modified".into(),
+                            remote_value: "deleted".into(),
+                        }],
+                        new_snapshot: base.clone(),
+                    });
+                }
+            }
             let push = (policy.role != SyncRole::PullOnly && caps.supports_push)
                 .then(|| prepare_remote_push(loc, caps, policy));
             Some(ReconcileOutcome {
                 merged_local: loc.clone(),
                 should_update_local: false,
+                should_delete_local: false,
+                should_delete_remote: false,
                 remote_push: push,
                 conflicts: Vec::new(),
                 new_snapshot: loc.clone(),
             })
         }
         (None, Some(rem)) => {
+            if let Some(base) = base_snapshot
+                && policy.role != SyncRole::PullOnly
+            {
+                let remote_unchanged = entry_semantically_eq(rem, base);
+                if remote_unchanged || policy.conflict_policy == ConflictPolicy::PreferLocal {
+                    return Some(ReconcileOutcome {
+                        merged_local: rem.clone(),
+                        should_update_local: false,
+                        should_delete_local: false,
+                        should_delete_remote: caps.supports_push,
+                        remote_push: None,
+                        conflicts: Vec::new(),
+                        new_snapshot: rem.clone(),
+                    });
+                }
+            }
             if policy.role == SyncRole::PushOnly || !caps.supports_pull {
                 return None;
             }
@@ -309,6 +363,8 @@ pub fn reconcile_entry(
             Some(ReconcileOutcome {
                 merged_local: adopted.clone(),
                 should_update_local: true,
+                should_delete_local: false,
+                should_delete_remote: false,
                 remote_push: None,
                 conflicts: Vec::new(),
                 new_snapshot: adopted,
@@ -316,6 +372,16 @@ pub fn reconcile_entry(
         }
         (Some(loc), Some(rem)) => Some(reconcile_both(loc, rem, base_snapshot, caps, policy, now)),
     }
+}
+
+fn entry_semantically_eq(a: &LibraryEntryState, b: &LibraryEntryState) -> bool {
+    a.status == b.status
+        && a.progress_count == b.progress_count
+        && a.rewatch_count == b.rewatch_count
+        && a.score_normalized == b.score_normalized
+        && a.notes == b.notes
+        && a.is_private == b.is_private
+        && a.custom_lists == b.custom_lists
 }
 
 fn reconcile_both(
@@ -331,6 +397,8 @@ fn reconcile_both(
         return ReconcileOutcome {
             merged_local: loc.clone(),
             should_update_local: false,
+            should_delete_local: false,
+            should_delete_remote: false,
             remote_push: needs_push.then(|| prepare_remote_push(loc, caps, policy)),
             conflicts: Vec::new(),
             new_snapshot: loc.clone(),
@@ -548,6 +616,8 @@ fn reconcile_both(
     ReconcileOutcome {
         merged_local: merged,
         should_update_local,
+        should_delete_local: false,
+        should_delete_remote: false,
         remote_push,
         conflicts,
         new_snapshot,
