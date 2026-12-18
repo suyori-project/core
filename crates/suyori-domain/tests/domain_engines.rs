@@ -583,3 +583,235 @@ fn export_archive_round_trips_and_rejects_tampering() {
     corrupted[mid] ^= 0xff;
     assert!(read_and_verify_export_archive(&corrupted).is_err());
 }
+
+#[test]
+fn smart_view_supports_schema_fields_in_library_score_and_unwatched() {
+    let now = OffsetDateTime::now_utc();
+    let profile_id = Uuid::now_v7();
+    let high_id = Uuid::now_v7();
+    let low_id = Uuid::now_v7();
+    let outside_id = Uuid::now_v7();
+
+    let mut dataset = InMemoryDataset::default();
+    let make_anime =
+        |id: Uuid, title: &str, total_eps: u32, status: ReleaseStatus| CanonicalMedia {
+            canonical_id: id,
+            domain: MediaDomain::Anime,
+            anime_format: Some(AnimeFormat::Tv),
+            release_status: status,
+            primary_title: title.into(),
+            titles: vec![],
+            synopses: vec![],
+            release_year: Some(2025),
+            started_at: Some(now - Duration::days(30)),
+            ended_at: None,
+            total_episodes: Some(total_eps),
+            runtime_seconds: Some(1440),
+            genres: vec!["Drama".into()],
+            tags: vec![],
+            studios: vec![],
+            community_score: Some(88.0),
+            artwork: vec![],
+            is_adult: false,
+            franchise_root_id: None,
+            external_ids: vec![],
+            relations: vec![],
+            updated_at: now,
+        };
+
+    dataset.media.insert(
+        high_id,
+        make_anime(high_id, "Alpha", 12, ReleaseStatus::Releasing),
+    );
+    dataset.media.insert(
+        low_id,
+        make_anime(low_id, "Beta", 12, ReleaseStatus::Finished),
+    );
+    dataset.media.insert(
+        outside_id,
+        make_anime(outside_id, "Gamma", 24, ReleaseStatus::Releasing),
+    );
+
+    let mut lib = std::collections::HashMap::new();
+    lib.insert(
+        high_id,
+        LibraryEntryState {
+            status: WatchStatus::Watching,
+            progress_count: 5,
+            rewatch_count: 0,
+            score_normalized: Some(95),
+            started_at: Some(now - Duration::days(10)),
+            completed_at: None,
+            notes: String::new(),
+            is_private: false,
+            custom_lists: vec![],
+            updated_at: now - Duration::days(2),
+        },
+    );
+    lib.insert(
+        low_id,
+        LibraryEntryState {
+            status: WatchStatus::Completed,
+            progress_count: 12,
+            rewatch_count: 0,
+            score_normalized: Some(70),
+            started_at: Some(now - Duration::days(20)),
+            completed_at: Some(now - Duration::days(5)),
+            notes: String::new(),
+            is_private: false,
+            custom_lists: vec![],
+            updated_at: now - Duration::days(5),
+        },
+    );
+    dataset.libraries.insert(profile_id, lib);
+
+    let view = SmartViewDefinition {
+        id: "high_rated_active".into(),
+        title: "High Rated Unwatched".into(),
+        domain: "anime".into(),
+        uses: vec!["home".into()],
+        builtin: None,
+        base_catalog_ref: None,
+        base_view_ref: None,
+        filter: Some(Predicate::All {
+            all: vec![
+                Predicate::Field {
+                    field: "library.in_library".into(),
+                    op: "eq".into(),
+                    value: Some(json!(true)),
+                },
+                Predicate::Field {
+                    field: "library.score".into(),
+                    op: "gte".into(),
+                    value: Some(json!(80)),
+                },
+                Predicate::Field {
+                    field: "library.has_unwatched_aired_episodes".into(),
+                    op: "eq".into(),
+                    value: Some(json!(true)),
+                },
+                Predicate::Field {
+                    field: "media.has_unaired_episodes".into(),
+                    op: "eq".into(),
+                    value: Some(json!(true)),
+                },
+            ],
+        }),
+        scoring: vec![],
+        sort: vec![
+            SortRule {
+                by: "library.score".into(),
+                direction: "desc".into(),
+            },
+            SortRule {
+                by: "media.title".into(),
+                direction: "asc".into(),
+            },
+        ],
+        deduplicate_by: suyori_config::DeduplicateBy::CanonicalId,
+        limit: 10,
+    };
+
+    let mut views = BTreeMap::new();
+    views.insert(view.id.clone(), view.clone());
+
+    let compiled = compile_smart_view_sql(&view, profile_id, &views).expect("SQL compiles cleanly");
+    assert!(compiled.sql.contains("l.score_normalized"));
+    assert!(compiled.sql.contains("ORDER BY l.score_normalized DESC"));
+
+    let evaluated = evaluate_smart_view_in_memory(&view, &dataset, profile_id, &views)
+        .expect("in-memory evaluation succeeds");
+    assert_eq!(evaluated.len(), 1);
+    assert_eq!(evaluated[0].canonical_id, high_id);
+}
+
+#[test]
+fn three_way_sync_handles_remote_and_local_deletions_without_resurrection() {
+    let now = OffsetDateTime::now_utc();
+    let caps = TrackerCapabilities {
+        supported_domains: BTreeSet::from([MediaDomain::Anime]),
+        supported_statuses: BTreeSet::from([
+            WatchStatus::Watching,
+            WatchStatus::Paused,
+            WatchStatus::Completed,
+            WatchStatus::PlanToWatch,
+            WatchStatus::Dropped,
+        ]),
+        supports_pull: true,
+        supports_push: true,
+        supports_rewatch_count: true,
+        supports_notes: true,
+        supports_custom_lists: true,
+        supports_private_flag: true,
+        score_max: 100,
+        score_step: 1.0,
+    };
+    let policy = SyncReconcilePolicy {
+        role: SyncRole::Bidirectional,
+        conflict_policy: ConflictPolicy::NonRegressiveMerge,
+        unsupported_status_strategy: UnsupportedStatusStrategy::SkipStatusPush,
+        status_fallback_map: BTreeMap::new(),
+    };
+    let base = LibraryEntryState {
+        status: WatchStatus::Watching,
+        progress_count: 5,
+        rewatch_count: 0,
+        score_normalized: Some(80),
+        started_at: None,
+        completed_at: None,
+        notes: "good".into(),
+        is_private: false,
+        custom_lists: vec![],
+        updated_at: now - Duration::hours(1),
+    };
+
+    // 1. Deleted remotely while local is unchanged since base -> delete locally (no resurrection!).
+    let remote_deleted = reconcile_entry(Some(&base), None, Some(&base), &caps, &policy, now)
+        .expect("reconcile remote delete");
+    assert!(remote_deleted.should_delete_local);
+    assert!(!remote_deleted.should_delete_remote);
+    assert!(remote_deleted.remote_push.is_none());
+
+    // 2. Deleted locally while remote is unchanged since base -> delete remotely.
+    let local_deleted = reconcile_entry(None, Some(&base), Some(&base), &caps, &policy, now)
+        .expect("reconcile local delete");
+    assert!(local_deleted.should_delete_remote);
+    assert!(!local_deleted.should_delete_local);
+
+    // 3. Deleted remotely while local advanced progress -> preserve local & emit explicit conflict.
+    let mut local_advanced = base.clone();
+    local_advanced.progress_count = 8;
+    let concurrent = reconcile_entry(
+        Some(&local_advanced),
+        None,
+        Some(&base),
+        &caps,
+        &policy,
+        now,
+    )
+    .expect("reconcile concurrent edit vs remote delete");
+    assert!(!concurrent.should_delete_local);
+    assert!(concurrent.remote_push.is_none());
+    assert_eq!(concurrent.merged_local.progress_count, 8);
+    assert_eq!(concurrent.conflicts.len(), 1);
+    assert_eq!(concurrent.conflicts[0].field_name, "entry");
+    assert_eq!(concurrent.conflicts[0].remote_value, "deleted");
+
+    // 4. With PreferLocal policy, concurrent edit vs remote delete pushes local back cleanly.
+    let prefer_local_policy = SyncReconcilePolicy {
+        conflict_policy: ConflictPolicy::PreferLocal,
+        ..policy
+    };
+    let prefer_local = reconcile_entry(
+        Some(&local_advanced),
+        None,
+        Some(&base),
+        &caps,
+        &prefer_local_policy,
+        now,
+    )
+    .expect("reconcile prefer-local");
+    assert!(!prefer_local.should_delete_local);
+    assert!(prefer_local.remote_push.is_some());
+    assert!(prefer_local.conflicts.is_empty());
+}

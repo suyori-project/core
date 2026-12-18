@@ -6,7 +6,7 @@ use std::sync::Arc;
 use suyori_contracts::CONTRACT_VERSION;
 use suyori_contracts::buffa::{EnumValue, MessageField};
 use suyori_contracts::connectrpc::{
-    Encodable, RequestContext, Response, Router, ServiceRequest, ServiceResult,
+    ConnectError, Encodable, RequestContext, Response, Router, ServiceRequest, ServiceResult,
 };
 use suyori_contracts::suyori::api::v1::SyncConflict;
 use suyori_contracts::suyori::common::v1::{
@@ -52,8 +52,23 @@ impl OpsService for OpsServiceImpl {
     ) -> ServiceResult<impl Encodable<GetSystemOverviewResponse> + Send + use<'a>> {
         let (plugins_total, plugins_degraded, plugins_unhealthy) =
             self.state.plugins.health_counts().await;
-        let store = self.state.store.read().await;
-        let overall = if plugins_unhealthy > 0 && plugins_unhealthy == plugins_total {
+        let db_ok = self.state.store.ping().await.is_ok();
+        let open_conflicts = self
+            .state
+            .store
+            .list_open_conflicts(None, 1000)
+            .await
+            .map(|v| v.len() as u64)
+            .unwrap_or(0);
+        let active_wt_rooms = self
+            .state
+            .store
+            .count_watch_together_rooms()
+            .await
+            .unwrap_or(0);
+        let active_sessions = self.state.active_playback_sessions.read().await.len() as u64;
+
+        let overall = if !db_ok || (plugins_total > 0 && plugins_unhealthy == plugins_total) {
             HealthState::HEALTH_STATE_UNHEALTHY
         } else if plugins_degraded > 0 || plugins_unhealthy > 0 {
             HealthState::HEALTH_STATE_DEGRADED
@@ -69,9 +84,9 @@ impl OpsService for OpsServiceImpl {
             plugins_total,
             plugins_degraded,
             plugins_unhealthy,
-            open_sync_conflicts: store.open_conflicts.len() as u64,
-            active_playback_sessions: store.active_playback_sessions.len() as u64,
-            active_watch_together_rooms: store.watch_together_rooms.len() as u64,
+            open_sync_conflicts: open_conflicts,
+            active_playback_sessions: active_sessions,
+            active_watch_together_rooms: active_wt_rooms,
             started_at: MessageField::some(chrono_to_proto_ts(self.state.started_at)),
             ..Default::default()
         }))
@@ -94,17 +109,25 @@ impl OpsService for OpsServiceImpl {
         _ctx: RequestContext,
         _request: ServiceRequest<'_, GetInfrastructureStatusRequest>,
     ) -> ServiceResult<impl Encodable<GetInfrastructureStatusResponse> + Send + use<'a>> {
+        let db_ok = self.state.store.ping().await.is_ok();
         let backends = self
             .state
             .infra_capabilities
             .iter()
-            .map(|(subsystem, caps)| InfrastructureBackendStatus {
-                subsystem: (*subsystem).into(),
-                implementation: caps.implementation.into(),
-                supports_ha: caps.supports_ha,
-                state: EnumValue::from(HealthState::HEALTH_STATE_HEALTHY),
-                detail: format!("durable={}, ordered={}", caps.durable, caps.ordered),
-                ..Default::default()
+            .map(|(subsystem, caps)| {
+                let state = if caps.implementation == "postgres" && !db_ok {
+                    HealthState::HEALTH_STATE_UNHEALTHY
+                } else {
+                    HealthState::HEALTH_STATE_HEALTHY
+                };
+                InfrastructureBackendStatus {
+                    subsystem: (*subsystem).into(),
+                    implementation: caps.implementation.into(),
+                    supports_ha: caps.supports_ha,
+                    state: EnumValue::from(state),
+                    detail: format!("durable={}, ordered={}", caps.durable, caps.ordered),
+                    ..Default::default()
+                }
             })
             .collect();
 
@@ -119,30 +142,37 @@ impl OpsService for OpsServiceImpl {
         _ctx: RequestContext,
         _request: ServiceRequest<'_, ListSyncStatusesRequest>,
     ) -> ServiceResult<impl Encodable<ListSyncStatusesResponse> + Send + use<'a>> {
-        let store = self.state.store.read().await;
-        let trackers = self
+        let conflicts = self
             .state
-            .effective_config
-            .config
-            .library_sync
-            .trackers
-            .iter()
-            .map(|tracker| {
-                let open_conflicts = store
-                    .open_conflicts
-                    .values()
-                    .filter(|c| c.plugin_id == tracker.plugin_id)
-                    .count() as u64;
-                SyncQueueSummary {
-                    plugin_id: tracker.plugin_id.clone(),
-                    pending_outbox_items: 0,
-                    failed_outbox_items: 0,
-                    open_conflicts,
-                    last_successful_sync_at: MessageField::none(),
-                    ..Default::default()
-                }
-            })
-            .collect();
+            .store
+            .list_open_conflicts(None, 1000)
+            .await
+            .map_err(|e| ConnectError::internal(format!("failed loading sync conflicts: {e}")))?;
+
+        let mut trackers = Vec::new();
+        for tracker in &self.state.effective_config.config.library_sync.trackers {
+            let open_conflicts = conflicts
+                .iter()
+                .filter(|c| c.plugin_id == tracker.plugin_id)
+                .count() as u64;
+            let last_synced = self
+                .state
+                .store
+                .latest_sync_time_for_plugin(&tracker.plugin_id)
+                .await
+                .unwrap_or(None);
+            trackers.push(SyncQueueSummary {
+                plugin_id: tracker.plugin_id.clone(),
+                pending_outbox_items: 0,
+                failed_outbox_items: 0,
+                open_conflicts,
+                last_successful_sync_at: last_synced
+                    .map(chrono_to_proto_ts)
+                    .map(MessageField::some)
+                    .unwrap_or_default(),
+                ..Default::default()
+            });
+        }
 
         Ok(Response::new(ListSyncStatusesResponse {
             trackers,
@@ -163,36 +193,41 @@ impl OpsService for OpsServiceImpl {
             .filter(|&n| n > 0)
             .unwrap_or(50) as usize;
 
-        let store = self.state.store.read().await;
-        let total = store.open_conflicts.len() as u64;
-        let conflicts = store
-            .open_conflicts
-            .values()
-            .take(page_size)
-            .map(|c| {
-                let domain = store
-                    .dataset
-                    .media
-                    .get(&c.canonical_media_id)
-                    .map(|m| to_proto_domain(m.domain))
-                    .unwrap_or(ProtoMediaDomain::MEDIA_DOMAIN_UNSPECIFIED);
-                SyncConflict {
-                    conflict_id: c.conflict_id.to_string(),
-                    profile_id: c.profile_id.to_string(),
-                    media: MessageField::some(CanonicalRef {
-                        canonical_id: c.canonical_media_id.to_string(),
-                        domain: EnumValue::from(domain),
-                        ..Default::default()
-                    }),
-                    plugin_id: c.plugin_id.clone(),
-                    field_name: c.field_name.clone(),
-                    local_value: c.local_value.clone(),
-                    remote_value: c.remote_value.clone(),
-                    detected_at: MessageField::some(chrono_to_proto_ts(c.detected_at)),
+        let raw = self
+            .state
+            .store
+            .list_open_conflicts(None, page_size)
+            .await
+            .map_err(|e| ConnectError::internal(format!("failed listing sync conflicts: {e}")))?;
+
+        let mut conflicts = Vec::with_capacity(raw.len());
+        for c in raw {
+            let domain = self
+                .state
+                .store
+                .get_media(c.canonical_media_id)
+                .await
+                .ok()
+                .flatten()
+                .map(|m| to_proto_domain(m.domain))
+                .unwrap_or(ProtoMediaDomain::MEDIA_DOMAIN_UNSPECIFIED);
+            conflicts.push(SyncConflict {
+                conflict_id: c.conflict_id.to_string(),
+                profile_id: c.profile_id.to_string(),
+                media: MessageField::some(CanonicalRef {
+                    canonical_id: c.canonical_media_id.to_string(),
+                    domain: EnumValue::from(domain),
                     ..Default::default()
-                }
-            })
-            .collect();
+                }),
+                plugin_id: c.plugin_id,
+                field_name: c.field_name,
+                local_value: c.local_value,
+                remote_value: c.remote_value,
+                detected_at: MessageField::some(chrono_to_proto_ts(c.detected_at)),
+                ..Default::default()
+            });
+        }
+        let total = conflicts.len() as u64;
 
         Ok(Response::new(ListAllSyncConflictsResponse {
             conflicts,
@@ -232,26 +267,29 @@ impl OpsService for OpsServiceImpl {
             .filter(|&n| n > 0)
             .unwrap_or(50) as usize;
 
-        let store = self.state.store.read().await;
-        let total = store.playback_traces.len() as u64;
-        let traces = store
-            .playback_traces
-            .iter()
-            .rev()
-            .take(page_size)
+        let rows = self
+            .state
+            .store
+            .list_playback_traces(page_size)
+            .await
+            .map_err(|e| ConnectError::internal(format!("failed listing playback traces: {e}")))?;
+
+        let total = rows.len() as u64;
+        let traces = rows
+            .into_iter()
             .map(|t| FallbackTrace {
                 trace_id: t.trace_id.to_string(),
                 selected_mode: EnumValue::from(to_proto_delivery_mode(t.selected_mode)),
-                selected_source_plugin_id: t.selected_source_plugin_id.clone(),
-                transform_worker_plugin_id: t.transform_worker_plugin_id.clone(),
+                selected_source_plugin_id: t.selected_source_plugin_id,
+                transform_worker_plugin_id: t.transform_worker_plugin_id,
                 decisions: t
                     .decisions
-                    .iter()
+                    .into_iter()
                     .map(|d| FallbackDecision {
-                        step: d.step.clone(),
-                        candidate_id: d.candidate_id.clone(),
-                        outcome: d.outcome.clone(),
-                        reason: d.reason.clone(),
+                        step: d.step,
+                        candidate_id: d.candidate_id,
+                        outcome: d.outcome,
+                        reason: d.reason,
                         ..Default::default()
                     })
                     .collect(),

@@ -1,9 +1,10 @@
 //! `suyori-core` server entrypoint.
 //!
 //! Reads a declarative `ServerConfig` YAML file (`--config <path>` or `SUYORI_CONFIG`),
-//! validates schemas and HA capability invariants fail-fast, connects PostgreSQL when
-//! configured, probes registered plugins, and serves the Public API and isolated read-only
-//! `OpsService` concurrently with graceful shutdown.
+//! validates schemas and HA capability invariants fail-fast, connects PostgreSQL and runs
+//! embedded SQL migrations unconditionally (zero silent in-memory fallback), probes
+//! registered plugins, and serves the Public API and isolated read-only `OpsService`
+//! concurrently via Axum + ConnectRPC with `/healthz`, `/readyz`, `/metrics`, and `/scim/v2/*`.
 
 #![forbid(unsafe_code)]
 
@@ -12,11 +13,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use sqlx::postgres::PgPoolOptions;
-use suyori_config::{InfraBackendKind, ServerConfig};
-use suyori_contracts::connectrpc::Server;
+use suyori_config::ServerConfig;
 use suyori_infra::postgres::run_migrations;
+use suyori_plugin_sdk::bind_axum;
 use suyori_server::state::LoadedPresentation;
-use suyori_server::{CoreState, build_ops_router, build_public_router};
+use suyori_server::store::SecretCipher;
+use suyori_server::{CoreSecrets, CoreState, build_ops_axum_router, build_public_axum_router};
 use tokio::sync::watch;
 
 #[tokio::main]
@@ -53,26 +55,31 @@ async fn run() -> Result<(), String> {
     )
     .map_err(|e| format!("failed loading presentation bundles: {e}"))?;
 
-    let needs_postgres = effective.config.server.ha_mode
-        || effective.config.infrastructure.event_bus.backend == InfraBackendKind::Postgres
-        || effective.config.infrastructure.distributed_cache.backend == InfraBackendKind::Postgres
-        || effective.config.infrastructure.presence_store.backend == InfraBackendKind::Postgres
-        || effective.config.infrastructure.lease_coordinator.backend == InfraBackendKind::Postgres
-        || effective.config.infrastructure.outbox_queue.backend == "postgres";
+    // Always connect to PostgreSQL and apply migrations fail-fast (zero silent in-memory fallback).
+    let dsn = read_file_uri(&effective.config.database.postgres.dsn_file)?;
+    let pg_pool = PgPoolOptions::new()
+        .max_connections(effective.config.database.postgres.max_connections.max(2))
+        .connect(&dsn)
+        .await
+        .map_err(|e| format!("failed connecting to PostgreSQL: {e}"))?;
+    run_migrations(&pg_pool)
+        .await
+        .map_err(|e| format!("failed running PostgreSQL migrations: {e}"))?;
 
-    let pg_pool = if needs_postgres {
-        let dsn = read_file_uri(&effective.config.database.postgres.dsn_file)?;
-        let pool = PgPoolOptions::new()
-            .max_connections(effective.config.database.postgres.max_connections.max(1))
-            .connect(&dsn)
-            .await
-            .map_err(|e| format!("failed connecting to PostgreSQL: {e}"))?;
-        run_migrations(&pool)
-            .await
-            .map_err(|e| format!("failed running PostgreSQL migrations: {e}"))?;
-        Some(pool)
-    } else {
-        None
+    // Load cryptographic key material and optional inbound SCIM bearer secret strictly from file://.
+    let kek = read_file_uri(&effective.config.security.token_encryption_key_file)?;
+    let _session_key = read_file_uri(&effective.config.security.session_signing_key_file)?;
+    let scim_bearer_token = effective
+        .config
+        .identity
+        .scim_bearer_token_file
+        .as_deref()
+        .map(read_file_uri)
+        .transpose()?;
+
+    let secrets = CoreSecrets {
+        cipher: SecretCipher::from_key_material(kek.as_bytes()),
+        scim_bearer_token,
     };
 
     let public_addr: SocketAddr = effective
@@ -92,35 +99,35 @@ async fn run() -> Result<(), String> {
         })
         .transpose()?;
 
-    let state = CoreState::new(effective, presentation, pg_pool)?;
+    let state = CoreState::connect_postgres(effective, presentation, pg_pool, secrets).await?;
     state.plugins.probe_all().await;
 
     let (shutdown_tx, shutdown_rx) = watch::channel(false);
-    let public_server = Server::bind(public_addr)
+    let public_app = build_public_axum_router(state.clone());
+    let public_server = bind_axum(public_addr, public_app)
         .await
         .map_err(|e| format!("failed binding public listener {public_addr}: {e}"))?;
-    tracing::info!(addr = %public_addr, "suyori-core Public API listening");
+    tracing::info!(addr = %public_server.local_addr(), "suyori-core Public API listening");
 
-    let public_router = build_public_router(state.clone());
     let mut pub_rx = shutdown_rx.clone();
     let pub_task = tokio::spawn(async move {
         let _ = public_server
-            .serve_with_graceful_shutdown(public_router, async move {
+            .serve_until(async move {
                 let _ = pub_rx.changed().await;
             })
             .await;
     });
 
     let ops_task = if let Some(addr) = ops_addr {
-        let ops_server = Server::bind(addr)
+        let ops_app = build_ops_axum_router(state.clone());
+        let ops_server = bind_axum(addr, ops_app)
             .await
             .map_err(|e| format!("failed binding isolated ops listener {addr}: {e}"))?;
-        tracing::info!(addr = %addr, "suyori-core isolated OpsService listening");
-        let ops_router = build_ops_router(state.clone());
+        tracing::info!(addr = %ops_server.local_addr(), "suyori-core isolated OpsService listening");
         let mut ops_rx = shutdown_rx.clone();
         Some(tokio::spawn(async move {
             let _ = ops_server
-                .serve_with_graceful_shutdown(ops_router, async move {
+                .serve_until(async move {
                     let _ = ops_rx.changed().await;
                 })
                 .await;

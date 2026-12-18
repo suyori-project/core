@@ -186,6 +186,20 @@ pub enum EpisodeKind {
     Other,
 }
 
+impl EpisodeKind {
+    /// Stable wire/SQL representation.
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Regular => "regular",
+            Self::Special => "special",
+            Self::Credit => "credit",
+            Self::Trailer => "trailer",
+            Self::Parody => "parody",
+            Self::Other => "other",
+        }
+    }
+}
+
 /// External identifier with full provenance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExternalId {

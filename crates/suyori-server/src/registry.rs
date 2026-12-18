@@ -18,6 +18,7 @@ use suyori_contracts::suyori::plugin::v1::{
     GetManifestRequest, GetRateLimitStatusRequest, HealthCheckRequest, PluginCategory,
     PluginManifest, PluginServiceClient, RateLimitBucket,
 };
+use suyori_plugin_sdk::build_http_client;
 use thiserror::Error;
 use time::OffsetDateTime;
 use tokio::sync::{RwLock, Semaphore};
@@ -216,6 +217,11 @@ impl PluginRegistry {
         Self { entries, metrics }
     }
 
+    /// Build a ConnectRPC [`HttpClient`] matching the scheme (`http://` or `https://`) of `cfg`.
+    pub fn http_client_for(cfg: &ClientConfig) -> Result<HttpClient, String> {
+        build_http_client(cfg.base_uri()).map_err(|e| e.to_string())
+    }
+
     /// Retrieve an enabled plugin handle by ID.
     pub fn get(&self, plugin_id: &str) -> Result<Arc<PluginEntry>, PluginCallError> {
         self.entries
@@ -297,7 +303,8 @@ impl PluginRegistry {
         let entry = self.get(plugin_id)?;
         let (manifest, health_state, health_msg, rate_limits) = self
             .execute_guarded(plugin_id, |cfg| async move {
-                let client = PluginServiceClient::new(HttpClient::plaintext(), cfg);
+                let http = build_http_client(cfg.base_uri()).map_err(|e| e.to_string())?;
+                let client = PluginServiceClient::new(http, cfg);
                 let manifest = client
                     .get_manifest(GetManifestRequest::default())
                     .await

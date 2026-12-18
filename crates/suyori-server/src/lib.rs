@@ -7,13 +7,15 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+pub mod api;
+pub mod auth_ctx;
 pub mod metrics;
 pub mod ops;
-pub mod public_api;
 pub mod registry;
 pub mod state;
+pub mod store;
 
+pub use api::{build_ops_axum_router, build_public_axum_router, build_public_router};
 pub use ops::build_ops_router;
-pub use public_api::build_public_router;
 pub use registry::PluginRegistry;
-pub use state::CoreState;
+pub use state::{CoreSecrets, CoreState};

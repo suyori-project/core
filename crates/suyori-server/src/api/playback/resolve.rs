@@ -1,0 +1,652 @@
+//! Playback candidate discovery, release intelligence, delivery negotiation, and subtitle lookup.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+
+use suyori_contracts::buffa::{EnumValue, MessageField};
+use suyori_contracts::connectrpc::{ConnectError, RequestContext, Response, ServiceResult};
+use suyori_contracts::suyori::api::v1::{
+    RankedStreamOption, ResolvePlaybackRequest, ResolvePlaybackResponse,
+};
+use suyori_contracts::suyori::common::v1::{
+    CanonicalRef, DeliveryMode as ProtoDeliveryMode, EpisodeKind as ProtoEpisodeKind, EpisodeRef,
+    ExternalId, HdrProfile,
+};
+use suyori_contracts::suyori::plugin::v1::{
+    AnalyzeCandidatesRequest, AvailabilityState, CheckAvailabilityRequest,
+    GetPlaybackSegmentsRequest, GetStorageDirectUrlRequest, IndexerPluginServiceClient,
+    ListStorageItemsRequest, MediaStreamDescriptor, PlaybackEnrichmentPluginServiceClient,
+    ReleaseCandidate, ReleaseIntelligencePluginServiceClient, ResolveStreamRequest,
+    SearchByIdsRequest, SearchSubtitlesRequest, SourcePluginServiceClient,
+    StoragePluginServiceClient, SubtitleTrack, SubtitlesPluginServiceClient,
+};
+use suyori_domain::media::EpisodeKind;
+use suyori_domain::playback::{
+    CandidateAvailabilityState, CandidateInput, ClientProfile, IntelSignal, StreamSpec,
+    negotiate_delivery, parse_release_title, rank_candidates,
+};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::auth_ctx::{require_caller, require_owned_profile};
+use crate::ops::{to_proto_delivery_mode, to_proto_domain};
+use crate::registry::PluginRegistry;
+use crate::state::{ActivePlaybackSession, CoreState, ResolvedSubtitleRef};
+
+use super::super::conversions::trace_to_proto;
+use super::helpers::{
+    file_extension, infer_subtitle_lang, match_sidecar_subtitles, match_storage_videos,
+    normalize_container, parse_uuid, protocol_name, resolve_target_episode,
+};
+
+struct StorageMatch {
+    plugin_id: String,
+    path: String,
+    size_bytes: u64,
+    direct_url: String,
+    headers: HashMap<String, String>,
+    sidecar_subtitles: Vec<(String, String, String, String)>, // (track_id, path, format, direct_url)
+}
+
+pub(super) async fn resolve_playback_impl(
+    state: &Arc<CoreState>,
+    ctx: RequestContext,
+    req: ResolvePlaybackRequest,
+) -> ServiceResult<ResolvePlaybackResponse> {
+    let caller = require_caller(state, &ctx).await?;
+    let profile = require_owned_profile(state, &caller, &req.profile_id).await?;
+    let media_id = parse_uuid(&req.canonical_media_id, "canonical_media_id")?;
+    let media = state
+        .store
+        .get_media(media_id)
+        .await
+        .map_err(|e| ConnectError::internal(format!("get_media failed: {e}")))?
+        .ok_or_else(|| ConnectError::not_found("canonical media not found"))?;
+
+    let episodes = state
+        .store
+        .list_episodes(media_id)
+        .await
+        .unwrap_or_default();
+    let episode = resolve_target_episode(&req.canonical_episode_id, &episodes)?;
+
+    let client_proto = req.client.into_option().unwrap_or_default();
+    let client_profile = ClientProfile {
+        direct_containers: if client_proto.direct_containers.is_empty() {
+            vec!["mp4".into(), "webm".into(), "mkv".into()]
+        } else {
+            client_proto.direct_containers.clone()
+        },
+        video_codecs: if client_proto.video_codecs.is_empty() {
+            vec!["h264".into(), "hevc".into(), "av1".into(), "vp9".into()]
+        } else {
+            client_proto.video_codecs.clone()
+        },
+        audio_codecs: if client_proto.audio_codecs.is_empty() {
+            vec!["aac".into(), "opus".into(), "eac3".into(), "flac".into()]
+        } else {
+            client_proto.audio_codecs.clone()
+        },
+        subtitle_formats: client_proto.subtitle_formats.clone(),
+        hdr_profiles: vec!["sdr".into(), "hdr10".into(), "hlg".into()],
+        max_height: client_proto.max_height,
+        supports_direct_redirect: client_proto.supports_direct_redirect,
+    };
+
+    let ranking_profile = state
+        .effective_config
+        .config
+        .ranking_profiles
+        .values()
+        .next()
+        .cloned()
+        .unwrap_or_default();
+    let delivery_policy = state
+        .effective_config
+        .config
+        .delivery_policies
+        .values()
+        .next()
+        .cloned()
+        .unwrap_or_default();
+
+    state.metrics.playback_resolutions_total.inc();
+
+    let mut candidates: Vec<CandidateInput> = Vec::new();
+    let mut storage_matches: HashMap<String, StorageMatch> = HashMap::new();
+    let mut release_candidates: HashMap<String, (String, ReleaseCandidate)> = HashMap::new();
+
+    // 1. Probe `storage` plugins for local/mounted files and sidecar subtitles.
+    for storage_plugin in state.plugins.by_category("storage") {
+        let pid = storage_plugin.config.id.clone();
+        if let Ok(items) = state
+            .plugins
+            .execute_guarded(&pid, |cfg| async move {
+                let http = PluginRegistry::http_client_for(&cfg)?;
+                let client = StoragePluginServiceClient::new(http, cfg);
+                let resp = client
+                    .list_storage_items(ListStorageItemsRequest::default())
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(resp.into_view().to_owned_message().items)
+            })
+            .await
+        {
+            let matched_videos = match_storage_videos(&items, &media, episode.as_ref());
+            for video in matched_videos {
+                let item_id = video.item_id.clone();
+                let Ok(direct) = state
+                    .plugins
+                    .execute_guarded(&pid, |cfg| async move {
+                        let http = PluginRegistry::http_client_for(&cfg)?;
+                        let client = StoragePluginServiceClient::new(http, cfg);
+                        let resp = client
+                            .get_storage_direct_url(GetStorageDirectUrlRequest {
+                                item_id,
+                                ttl_seconds: 3600,
+                                ..Default::default()
+                            })
+                            .await
+                            .map_err(|e| e.to_string())?;
+                        Ok(resp.into_view().to_owned_message())
+                    })
+                    .await
+                else {
+                    continue;
+                };
+
+                // Discover sidecar `.vtt`/`.ass`/`.srt` files in the same directory or matching stem.
+                let mut sidecars = Vec::new();
+                for sub_item in match_sidecar_subtitles(&items, &video.path) {
+                    let sub_id = sub_item.item_id.clone();
+                    if let Ok(sub_url) = state
+                        .plugins
+                        .execute_guarded(&pid, |cfg| async move {
+                            let http = PluginRegistry::http_client_for(&cfg)?;
+                            let client = StoragePluginServiceClient::new(http, cfg);
+                            let resp = client
+                                .get_storage_direct_url(GetStorageDirectUrlRequest {
+                                    item_id: sub_id,
+                                    ttl_seconds: 3600,
+                                    ..Default::default()
+                                })
+                                .await
+                                .map_err(|e| e.to_string())?;
+                            Ok(resp.into_view().to_owned_message().url)
+                        })
+                        .await
+                    {
+                        let fmt = file_extension(&sub_item.path).unwrap_or("vtt").to_owned();
+                        sidecars.push((
+                            format!("sidecar:{}:{}", pid, sub_item.item_id),
+                            sub_item.path.clone(),
+                            fmt,
+                            sub_url,
+                        ));
+                    }
+                }
+
+                let cand_id = format!("storage:{}:{}", pid, video.item_id);
+                candidates.push(CandidateInput {
+                    candidate_id: cand_id.clone(),
+                    title: video.path.clone(),
+                    protocol: "storage_path".into(),
+                    size_bytes: video.size_bytes,
+                    availability: CandidateAvailabilityState::InstantCached,
+                    source_plugin_id: pid.clone(),
+                });
+                storage_matches.insert(
+                    cand_id,
+                    StorageMatch {
+                        plugin_id: pid.clone(),
+                        path: video.path,
+                        size_bytes: video.size_bytes,
+                        direct_url: direct.url,
+                        headers: direct.headers.into_iter().collect(),
+                        sidecar_subtitles: sidecars,
+                    },
+                );
+            }
+        }
+    }
+
+    // 2. Probe `indexer` + `source` plugins for remote candidates.
+    let ext_ids_proto: Vec<ExternalId> = media
+        .external_ids
+        .iter()
+        .map(|e| ExternalId {
+            provider: e.provider.clone(),
+            domain: EnumValue::from(to_proto_domain(e.domain)),
+            value: e.value.clone(),
+            confidence: e.confidence,
+            ..Default::default()
+        })
+        .collect();
+    let canonical_ref_proto = CanonicalRef {
+        canonical_id: media.canonical_id.to_string(),
+        domain: EnumValue::from(to_proto_domain(media.domain)),
+        external_ids: ext_ids_proto.clone(),
+        ..Default::default()
+    };
+    let ep_ref_proto = episode.as_ref().map(|e| EpisodeRef {
+        canonical_episode_id: e.canonical_episode_id.to_string(),
+        canonical_media_id: e.canonical_media_id.to_string(),
+        kind: EnumValue::from(match e.kind {
+            EpisodeKind::Special => ProtoEpisodeKind::EPISODE_KIND_SPECIAL,
+            EpisodeKind::Credit => ProtoEpisodeKind::EPISODE_KIND_CREDIT,
+            EpisodeKind::Trailer => ProtoEpisodeKind::EPISODE_KIND_TRAILER,
+            EpisodeKind::Parody => ProtoEpisodeKind::EPISODE_KIND_PARODY,
+            EpisodeKind::Other => ProtoEpisodeKind::EPISODE_KIND_OTHER,
+            EpisodeKind::Regular => ProtoEpisodeKind::EPISODE_KIND_REGULAR,
+        }),
+        season_number: e.season_number,
+        episode_number: e.episode_number,
+        absolute_number: e.absolute_number,
+        ..Default::default()
+    });
+
+    let mut indexed_candidates: Vec<ReleaseCandidate> = Vec::new();
+    for indexer in state.plugins.by_category("indexer") {
+        let pid = indexer.config.id.clone();
+        let media_ref = canonical_ref_proto.clone();
+        let ep_clone = ep_ref_proto.clone();
+        if let Ok(found) = state
+            .plugins
+            .execute_guarded(&pid, |cfg| async move {
+                let http = PluginRegistry::http_client_for(&cfg)?;
+                let client = IndexerPluginServiceClient::new(http, cfg);
+                let resp = client
+                    .search_by_ids(SearchByIdsRequest {
+                        media: MessageField::some(media_ref),
+                        episode: ep_clone.map(MessageField::some).unwrap_or_default(),
+                        include_season_packs: true,
+                        max_results: 50,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(resp.into_view().to_owned_message().candidates)
+            })
+            .await
+        {
+            indexed_candidates.extend(found);
+        }
+    }
+
+    if !indexed_candidates.is_empty() {
+        for source_plugin in state.plugins.by_category("source") {
+            let spid = source_plugin.config.id.clone();
+            let cands_clone = indexed_candidates.clone();
+            let ep_clone = ep_ref_proto.clone();
+            if let Ok(avails) = state
+                .plugins
+                .execute_guarded(&spid, |cfg| async move {
+                    let http = PluginRegistry::http_client_for(&cfg)?;
+                    let client = SourcePluginServiceClient::new(http, cfg);
+                    let resp = client
+                        .check_availability(CheckAvailabilityRequest {
+                            candidates: cands_clone,
+                            episode: ep_clone.map(MessageField::some).unwrap_or_default(),
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(resp.into_view().to_owned_message().items)
+                })
+                .await
+            {
+                let avail_map: HashMap<String, AvailabilityState> = avails
+                    .into_iter()
+                    .map(|a| {
+                        (
+                            a.candidate_id,
+                            a.state
+                                .as_known()
+                                .unwrap_or(AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE),
+                        )
+                    })
+                    .collect();
+                for cand in &indexed_candidates {
+                    let state_enum = avail_map
+                        .get(&cand.candidate_id)
+                        .copied()
+                        .unwrap_or(AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE);
+                    let mapped_avail = match state_enum {
+                        AvailabilityState::AVAILABILITY_STATE_INSTANT_CACHED => {
+                            CandidateAvailabilityState::InstantCached
+                        }
+                        AvailabilityState::AVAILABILITY_STATE_ON_DEMAND_STREAMABLE => {
+                            CandidateAvailabilityState::OnDemandStreamable
+                        }
+                        AvailabilityState::AVAILABILITY_STATE_UNCACHED_DOWNLOAD_REQUIRED => {
+                            CandidateAvailabilityState::UncachedDownloadRequired
+                        }
+                        _ => CandidateAvailabilityState::Unavailable,
+                    };
+                    let key = format!("source:{spid}:{}", cand.candidate_id);
+                    candidates.push(CandidateInput {
+                        candidate_id: key.clone(),
+                        title: cand.title.clone(),
+                        protocol: protocol_name(cand.protocol).into(),
+                        size_bytes: cand.size_bytes,
+                        availability: mapped_avail,
+                        source_plugin_id: spid.clone(),
+                    });
+                    release_candidates.insert(key, (spid.clone(), cand.clone()));
+                }
+            }
+        }
+    }
+
+    // 3. Collect release intelligence signals (best-effort).
+    let mut intel_signals: Vec<IntelSignal> = Vec::new();
+    if !indexed_candidates.is_empty() {
+        for intel in state.plugins.by_category("release_intelligence") {
+            let ipid = intel.config.id.clone();
+            let cands_clone = indexed_candidates.clone();
+            let media_ref = canonical_ref_proto.clone();
+            let ep_clone = ep_ref_proto.clone();
+            if let Ok(sigs) = state
+                .plugins
+                .execute_guarded(&ipid, |cfg| async move {
+                    let http = PluginRegistry::http_client_for(&cfg)?;
+                    let client = ReleaseIntelligencePluginServiceClient::new(http, cfg);
+                    let resp = client
+                        .analyze_candidates(AnalyzeCandidatesRequest {
+                            media: MessageField::some(media_ref),
+                            episode: ep_clone.map(MessageField::some).unwrap_or_default(),
+                            candidates: cands_clone,
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|e| e.to_string())?;
+                    Ok(resp.into_view().to_owned_message().signals)
+                })
+                .await
+            {
+                for s in sigs {
+                    for key in release_candidates.keys() {
+                        if key.ends_with(&format!(":{}", s.candidate_id)) {
+                            intel_signals.push(IntelSignal {
+                                candidate_id: key.clone(),
+                                signal_key: s.signal_key.clone(),
+                                score_delta_hint: s.score_delta_hint,
+                                badges: s.badges.clone(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    let (ranked, prior_decisions) = rank_candidates(
+        &candidates,
+        &intel_signals,
+        &ranking_profile,
+        &client_profile,
+        &delivery_policy,
+    );
+
+    if ranked.is_empty() {
+        return Err(ConnectError::not_found(
+            "no playable media candidates matched ranking guardrails for this title/episode",
+        ));
+    }
+
+    let preferred_idx = req
+        .preferred_option_id
+        .as_deref()
+        .and_then(|pref| ranked.iter().position(|r| r.candidate.candidate_id == pref))
+        .unwrap_or(0);
+    let chosen = &ranked[preferred_idx];
+
+    // 4. Resolve chosen candidate into a concrete stream descriptor + sidecar subtitles.
+    let mut subtitle_tracks: Vec<SubtitleTrack> = Vec::new();
+    let (mut primary_stream, source_plugin_for_session, source_session_id) = if let Some(sm) =
+        storage_matches.get(&chosen.candidate.candidate_id)
+    {
+        let parsed = parse_release_title(&sm.path);
+        let container = parsed
+            .container
+            .or_else(|| file_extension(&sm.path).map(normalize_container))
+            .unwrap_or_else(|| "mp4".into());
+        let session_id = format!("sess_{}", Uuid::now_v7());
+
+        for (tid, path, fmt, url) in &sm.sidecar_subtitles {
+            let lang = infer_subtitle_lang(path);
+            subtitle_tracks.push(SubtitleTrack {
+                track_id: tid.clone(),
+                language: lang.clone(),
+                label: format!("Sidecar ({})", lang.to_uppercase()),
+                format: fmt.clone(),
+                hearing_impaired: false,
+                forced: false,
+                source_plugin_id: sm.plugin_id.clone(),
+                match_confidence: Some(1.0),
+                ..Default::default()
+            });
+            state.subtitle_refs.write().await.insert(
+                (profile.profile_id, tid.clone()),
+                ResolvedSubtitleRef {
+                    track_id: tid.clone(),
+                    profile_id: profile.profile_id,
+                    format: fmt.clone(),
+                    language: lang,
+                    direct_url: Some(url.clone()),
+                    plugin_id: None,
+                    provider_subtitle_id: None,
+                },
+            );
+        }
+
+        let stream = MediaStreamDescriptor {
+            session_id: session_id.clone(),
+            delivery_mode: EnumValue::from(ProtoDeliveryMode::DELIVERY_MODE_DIRECT_STREAM),
+            stream_url: sm.direct_url.clone(),
+            required_headers: sm.headers.clone().into_iter().collect(),
+            container,
+            video_codec: parsed.video_codec.unwrap_or_else(|| "h264".into()),
+            audio_codec: parsed.audio_codec.unwrap_or_else(|| "aac".into()),
+            hdr_profile: EnumValue::from(HdrProfile::HDR_PROFILE_SDR),
+            width: 1920,
+            height: parsed.height.unwrap_or(1080),
+            size_bytes: sm.size_bytes,
+            supports_byte_range: true,
+            expires_at: MessageField::none(),
+            ..Default::default()
+        };
+        (stream, None, None)
+    } else if let Some((spid, cand)) = release_candidates.get(&chosen.candidate.candidate_id) {
+        let cand_clone = cand.clone();
+        let ep_clone = ep_ref_proto.clone();
+        let allow_uncached = !ranking_profile.cached_only;
+        let prefer_redirect = delivery_policy.prefer_direct_redirect;
+        let stream = state
+            .plugins
+            .execute_guarded(spid, |cfg| async move {
+                let http = PluginRegistry::http_client_for(&cfg)?;
+                let client = SourcePluginServiceClient::new(http, cfg);
+                let resp = client
+                    .resolve_stream(ResolveStreamRequest {
+                        candidate: MessageField::some(cand_clone),
+                        episode: ep_clone.map(MessageField::some).unwrap_or_default(),
+                        allow_uncached,
+                        prefer_direct_redirect: prefer_redirect,
+                        raw_payload: Vec::new(),
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                resp.into_view()
+                    .to_owned_message()
+                    .stream
+                    .into_option()
+                    .ok_or_else(|| "source plugin returned empty stream".into())
+            })
+            .await
+            .map_err(|e| ConnectError::unavailable(format!("source ResolveStream failed: {e}")))?;
+        let src_sess = stream.session_id.clone();
+        (stream, Some(spid.clone()), Some(src_sess))
+    } else {
+        return Err(ConnectError::internal("selected candidate vanished"));
+    };
+
+    let spec = StreamSpec {
+        source_plugin_id: chosen.candidate.source_plugin_id.clone(),
+        container: normalize_container(&primary_stream.container),
+        video_codec: if primary_stream.video_codec.is_empty() {
+            "h264".into()
+        } else {
+            primary_stream.video_codec.to_ascii_lowercase()
+        },
+        audio_codec: if primary_stream.audio_codec.is_empty() {
+            "aac".into()
+        } else {
+            primary_stream.audio_codec.to_ascii_lowercase()
+        },
+        hdr_profile: "sdr".into(),
+        height: primary_stream.height,
+        supports_direct_redirect: primary_stream.delivery_mode
+            == EnumValue::from(ProtoDeliveryMode::DELIVERY_MODE_DIRECT_REDIRECT),
+    };
+
+    let trace = negotiate_delivery(
+        &spec,
+        &client_profile,
+        &delivery_policy,
+        None,
+        prior_decisions,
+        OffsetDateTime::now_utc(),
+    )
+    .map_err(|e| ConnectError::failed_precondition(e.to_string()))?;
+
+    primary_stream.delivery_mode = EnumValue::from(to_proto_delivery_mode(trace.selected_mode));
+
+    // 5. Optional subtitles & skip-segment enrichment plugins (best-effort).
+    let canonical_ref = CanonicalRef {
+        canonical_id: media.canonical_id.to_string(),
+        domain: EnumValue::from(to_proto_domain(media.domain)),
+        external_ids: ext_ids_proto.clone(),
+        ..Default::default()
+    };
+    for sub_plugin in state.plugins.by_category("subtitles") {
+        let pid = sub_plugin.config.id.clone();
+        let cref = canonical_ref.clone();
+        let ep_clone = ep_ref_proto.clone();
+        let langs = profile.preferred_subtitle_languages.clone();
+        let title = chosen.candidate.title.clone();
+        if let Ok(tracks) = state
+            .plugins
+            .execute_guarded(&pid, |cfg| async move {
+                let http = PluginRegistry::http_client_for(&cfg)?;
+                let client = SubtitlesPluginServiceClient::new(http, cfg);
+                let resp = client
+                    .search_subtitles(SearchSubtitlesRequest {
+                        media: MessageField::some(cref),
+                        episode: ep_clone.map(MessageField::some).unwrap_or_default(),
+                        languages: langs,
+                        release_title: title,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(resp.into_view().to_owned_message().tracks)
+            })
+            .await
+        {
+            for mut t in tracks {
+                t.source_plugin_id = pid.clone();
+                state.subtitle_refs.write().await.insert(
+                    (profile.profile_id, t.track_id.clone()),
+                    ResolvedSubtitleRef {
+                        track_id: t.track_id.clone(),
+                        profile_id: profile.profile_id,
+                        format: t.format.clone(),
+                        language: t.language.clone(),
+                        direct_url: None,
+                        plugin_id: Some(pid.clone()),
+                        provider_subtitle_id: Some(t.track_id.clone()),
+                    },
+                );
+                subtitle_tracks.push(t);
+            }
+        }
+    }
+
+    let mut segments = Vec::new();
+    for enrich in state.plugins.by_category("playback_enrichment") {
+        let pid = enrich.config.id.clone();
+        let cref = canonical_ref.clone();
+        let ep_clone = ep_ref_proto.clone();
+        if let Ok(segs) = state
+            .plugins
+            .execute_guarded(&pid, |cfg| async move {
+                let http = PluginRegistry::http_client_for(&cfg)?;
+                let client = PlaybackEnrichmentPluginServiceClient::new(http, cfg);
+                let resp = client
+                    .get_playback_segments(GetPlaybackSegmentsRequest {
+                        media: MessageField::some(cref),
+                        episode: ep_clone.map(MessageField::some).unwrap_or_default(),
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|e| e.to_string())?;
+                Ok(resp.into_view().to_owned_message().segments)
+            })
+            .await
+        {
+            segments.extend(segs);
+        }
+    }
+
+    state.active_playback_sessions.write().await.insert(
+        primary_stream.session_id.clone(),
+        ActivePlaybackSession {
+            profile_id: profile.profile_id,
+            source_plugin_id: source_plugin_for_session,
+            source_session_id,
+        },
+    );
+    state
+        .record_playback_trace(Some(profile.profile_id), Some(media_id), trace.clone())
+        .await;
+
+    let fallback_options: Vec<RankedStreamOption> = ranked
+        .iter()
+        .map(|r| RankedStreamOption {
+            option_id: r.candidate.candidate_id.clone(),
+            release_title: r.candidate.title.clone(),
+            total_score: r.total_score,
+            badges: r.badges.clone(),
+            availability: EnumValue::from(match r.candidate.availability {
+                CandidateAvailabilityState::InstantCached => {
+                    AvailabilityState::AVAILABILITY_STATE_INSTANT_CACHED
+                }
+                CandidateAvailabilityState::OnDemandStreamable => {
+                    AvailabilityState::AVAILABILITY_STATE_ON_DEMAND_STREAMABLE
+                }
+                CandidateAvailabilityState::UncachedDownloadRequired => {
+                    AvailabilityState::AVAILABILITY_STATE_UNCACHED_DOWNLOAD_REQUIRED
+                }
+                CandidateAvailabilityState::Unavailable => {
+                    AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE
+                }
+            }),
+            predicted_mode: EnumValue::from(to_proto_delivery_mode(r.predicted_mode)),
+            size_bytes: r.candidate.size_bytes,
+            ..Default::default()
+        })
+        .collect();
+
+    Ok(Response::new(ResolvePlaybackResponse {
+        primary_stream: MessageField::some(primary_stream),
+        fallback_options,
+        subtitles: subtitle_tracks,
+        segments,
+        chapters: Vec::new(),
+        trickplay: MessageField::none(),
+        trace: MessageField::some(trace_to_proto(&trace)),
+        ..Default::default()
+    }))
+}
