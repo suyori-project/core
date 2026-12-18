@@ -336,6 +336,7 @@ impl CoreState {
         let metrics = MetricsRegistry::new();
         let plugins =
             PluginRegistry::from_config(&effective_config.config.plugins, metrics.clone());
+        let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
             .build()

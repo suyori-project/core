@@ -19,3 +19,21 @@ pub use api::{build_ops_axum_router, build_public_axum_router, build_public_rout
 pub use ops::build_ops_router;
 pub use registry::PluginRegistry;
 pub use state::{CoreSecrets, CoreState};
+
+#[cfg(test)]
+mod tests {
+    #[test]
+    fn default_tls_provider_prefers_x25519_mlkem768() {
+        let provider = rustls::crypto::aws_lc_rs::default_provider();
+        let groups: Vec<_> = provider.kx_groups.iter().map(|g| g.name()).collect();
+        assert!(
+            groups.contains(&rustls::NamedGroup::X25519MLKEM768),
+            "expected X25519MLKEM768 in aws-lc-rs kx_groups, got {groups:?}"
+        );
+        assert_eq!(
+            groups.first(),
+            Some(&rustls::NamedGroup::X25519MLKEM768),
+            "expected X25519MLKEM768 to be the preferred key exchange group, got {groups:?}"
+        );
+    }
+}

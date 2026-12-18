@@ -312,7 +312,7 @@ impl AuthService for AuthServiceImpl {
                         state: state_copy,
                         code_challenge,
                         code_challenge_method,
-                        scopes: vec!["openid".into(), "profile".into(), "email".into()],
+                        scopes: Vec::new(),
                         nonce,
                         ..Default::default()
                     })
