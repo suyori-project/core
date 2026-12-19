@@ -1,0 +1,182 @@
+//! Track provider handles from the moment a stream opens through teardown.
+
+use std::sync::Arc;
+
+use suyori_contracts::connectrpc::{ConnectError, RequestContext, Response, ServiceResult};
+use suyori_contracts::suyori::api::v1::{StopPlaybackSessionRequest, StopPlaybackSessionResponse};
+use suyori_contracts::suyori::plugin::v1::{
+    PlaybackTransformPluginServiceClient, ReleaseSourceSessionRequest, SourcePluginServiceClient,
+    StopTransformSessionRequest,
+};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use crate::auth_ctx::{require_caller, require_owned_profile};
+use crate::registry::PluginRegistry;
+use crate::state::CoreState;
+use crate::store::playback_pg::{Handle, PlaybackId, Resources};
+
+pub(super) struct PendingPlayback {
+    state: Arc<CoreState>,
+    pub id: PlaybackId,
+    pub resources: Resources,
+}
+
+impl PendingPlayback {
+    pub fn new(state: &Arc<CoreState>, user: Uuid, profile: Uuid) -> Self {
+        Self {
+            state: state.clone(),
+            id: PlaybackId {
+                id: Uuid::now_v7(),
+                profile,
+                user,
+            },
+            resources: Resources::default(),
+        }
+    }
+
+    pub async fn register(&mut self, expires: OffsetDateTime) -> Result<(), ConnectError> {
+        self.state
+            .store
+            .register_playback(
+                self.id,
+                &self.state.secrets.cipher,
+                &self.resources,
+                expires,
+            )
+            .await
+            .map_err(|_| ConnectError::internal("failed to store playback session"))?;
+        self.resources = Resources::default();
+        Ok(())
+    }
+
+    pub async fn rollback(&mut self) {
+        self.state
+            .release_uncommitted(self.id, &mut self.resources)
+            .await;
+        self.resources = Resources::default();
+    }
+}
+
+impl Drop for PendingPlayback {
+    fn drop(&mut self) {
+        if self.resources.source.is_none() && self.resources.transform.is_none() {
+            return;
+        }
+        // The Connect request can be cancelled after opening a provider session.
+        let state = self.state.clone();
+        let id = self.id;
+        let mut handles = std::mem::take(&mut self.resources);
+        tokio::spawn(async move {
+            state.release_uncommitted(id, &mut handles).await;
+        });
+    }
+}
+
+impl CoreState {
+    async fn release_uncommitted(&self, id: PlaybackId, handles: &mut Resources) {
+        if !release(self, handles).await
+            && self
+                .store
+                .register_playback(id, &self.secrets.cipher, handles, OffsetDateTime::now_utc())
+                .await
+                .is_err()
+        {
+            tracing::warn!("could not persist unreleased playback handles");
+        }
+    }
+}
+
+pub(super) async fn stop_playback_session_impl(
+    state: &Arc<CoreState>,
+    ctx: RequestContext,
+    req: StopPlaybackSessionRequest,
+) -> ServiceResult<StopPlaybackSessionResponse> {
+    let caller = require_caller(state, &ctx).await?;
+    let profile = require_owned_profile(state, &caller, &req.profile_id).await?;
+    let id = super::helpers::parse_uuid(&req.playback_session_id, "playback_session_id")?;
+    let released = stop(
+        state,
+        PlaybackId {
+            user: caller.user_id,
+            profile: profile.profile_id,
+            id,
+        },
+    )
+    .await?;
+    Ok(Response::new(StopPlaybackSessionResponse {
+        released,
+        ..Default::default()
+    }))
+}
+
+pub(crate) async fn stop(state: &CoreState, id: PlaybackId) -> Result<bool, ConnectError> {
+    let cipher = &state.secrets.cipher;
+    let Some(mut handles) = state
+        .store
+        .playback_resources(id, cipher, true)
+        .await
+        .map_err(|_| ConnectError::internal("failed to claim playback session"))?
+    else {
+        return Ok(false);
+    };
+    let released = release(state, &mut handles).await;
+    state
+        .store
+        .finish_playback(id, cipher, (!released).then_some(&handles))
+        .await
+        .map_err(|_| ConnectError::internal("failed to finish playback session"))?;
+    if !released {
+        return Err(ConnectError::unavailable(
+            "upstream session release pending, retry stop",
+        ));
+    }
+    Ok(true)
+}
+
+async fn release(state: &CoreState, handles: &mut Resources) -> bool {
+    if let Some(handle) = &handles.transform
+        && release_one(state, handle, true).await
+    {
+        handles.transform = None;
+    }
+    if let Some(handle) = &handles.source
+        && release_one(state, handle, false).await
+    {
+        handles.source = None;
+    }
+    handles.subtitles.clear();
+    handles.transform.is_none() && handles.source.is_none()
+}
+
+async fn release_one(state: &CoreState, handle: &Handle, transform: bool) -> bool {
+    let id = handle.id.clone();
+    let result = state
+        .plugins
+        .execute_guarded(&handle.plugin, |config| async move {
+            let http = PluginRegistry::http_client_for(&config)?;
+            if transform {
+                PlaybackTransformPluginServiceClient::new(http, config)
+                    .stop_transform_session(StopTransformSessionRequest {
+                        transform_session_id: id,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|_| "transform stop failed".to_string())?;
+            } else {
+                SourcePluginServiceClient::new(http, config)
+                    .release_source_session(ReleaseSourceSessionRequest {
+                        session_id: id,
+                        ..Default::default()
+                    })
+                    .await
+                    .map_err(|_| "source release failed".to_string())?;
+            }
+            Ok(())
+        })
+        .await;
+    if result.is_err() {
+        tracing::warn!(plugin_id = %handle.plugin, "playback release failed");
+    }
+    result.is_ok()
+}

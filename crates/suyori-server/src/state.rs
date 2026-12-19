@@ -1,7 +1,10 @@
 //! Shared runtime state for `suyori-core`, wiring validated declarative config,
 //! real PostgreSQL HA infrastructure, plugin registry, AEAD cipher, and persistent `DataStore`.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap};
+mod realtime;
+pub use realtime::{ActiveEventBus, ActivePresence};
+
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::Duration;
@@ -15,16 +18,15 @@ use suyori_domain::media::{CanonicalEpisode, CanonicalMedia};
 use suyori_domain::playback::FallbackTraceRecord;
 use suyori_domain::sync::LibraryEntryState;
 use suyori_infra::memory::{
-    InMemoryCache, InMemoryClientTransport, InMemoryEventBus, InMemoryLeaseCoordinator,
-    InMemoryOutbox, InMemoryPresenceStore,
+    InMemoryCache, InMemoryEventBus, InMemoryLeaseCoordinator, InMemoryPresenceStore,
 };
 use suyori_infra::postgres::{
     PostgresCache, PostgresEventBus, PostgresLeaseCoordinator, PostgresOutbox,
     PostgresPresenceStore,
 };
 use suyori_infra::{
-    BackendCapabilities, ClientTransport, DistributedCache, EventBus, EventEnvelope,
-    LeaseCoordinator, OutboxQueue, PresenceStore, verify_ha_capabilities,
+    BackendCapabilities, ClientTransport, DistributedCache, LeaseCoordinator, OutboxQueue,
+    PresenceStore, verify_ha_capabilities,
 };
 use time::OffsetDateTime;
 use tokio::sync::RwLock;
@@ -33,66 +35,6 @@ use uuid::Uuid;
 use crate::metrics::MetricsRegistry;
 use crate::registry::PluginRegistry;
 use crate::store::{DataStore, SecretCipher};
-
-/// Active event bus implementation (real PostgreSQL LISTEN/NOTIFY or single-node in-memory).
-#[derive(Clone)]
-pub enum ActiveEventBus {
-    /// Multi-replica PostgreSQL `LISTEN/NOTIFY`.
-    Postgres(PostgresEventBus),
-    /// Single-node in-memory broadcast channel.
-    Memory(InMemoryEventBus),
-}
-
-impl ActiveEventBus {
-    /// Publish an event envelope to all subscribers / replicas.
-    pub async fn publish(&self, event: EventEnvelope) {
-        let res = match self {
-            Self::Postgres(pg) => pg.publish(event).await,
-            Self::Memory(mem) => mem.publish(event).await,
-        };
-        if let Err(err) = res {
-            tracing::warn!(error = %err, "event bus publish failed");
-        }
-    }
-
-    /// Report genuine backend capabilities from the concrete instantiated implementation.
-    pub fn capabilities(&self) -> BackendCapabilities {
-        match self {
-            Self::Postgres(pg) => pg.capabilities(),
-            Self::Memory(mem) => mem.capabilities(),
-        }
-    }
-}
-
-/// Cached reference to a resolved subtitle track so `FetchSubtitle` can retrieve bytes safely.
-#[derive(Debug, Clone)]
-pub struct ResolvedSubtitleRef {
-    /// Track identifier exposed in `ResolvePlaybackResponse`.
-    pub track_id: String,
-    /// Owning profile UUID.
-    pub profile_id: Uuid,
-    /// Subtitle format (`vtt`, `srt`, `ass`).
-    pub format: String,
-    /// Language code (`en`, `ja`, etc.).
-    pub language: String,
-    /// Optional direct HTTP URL (e.g. sidecar file from `plugin-storage-local`).
-    pub direct_url: Option<String>,
-    /// Optional subtitles plugin ID if backed by `SubtitlesPluginService`.
-    pub plugin_id: Option<String>,
-    /// Optional provider-specific subtitle ID passed to `SubtitlesPluginService::fetch_subtitle`.
-    pub provider_subtitle_id: Option<String>,
-}
-
-/// Tracked playback session metadata for clean teardown on `StopPlaybackSession`.
-#[derive(Debug, Clone)]
-pub struct ActivePlaybackSession {
-    /// Profile owning this playback session.
-    pub profile_id: Uuid,
-    /// Source plugin ID if backed by `SourcePluginService`.
-    pub source_plugin_id: Option<String>,
-    /// Upstream source session ID to pass to `ReleaseSourceSession`.
-    pub source_session_id: Option<String>,
-}
 
 /// Loaded presentation bundles (Catalogs, SmartViews, Shelves).
 #[derive(Debug, Clone)]
@@ -190,6 +132,7 @@ pub struct CoreSecrets {
     pub scim_bearer_token: Option<String>,
 }
 
+#[cfg(test)]
 impl Default for CoreSecrets {
     fn default() -> Self {
         Self {
@@ -215,16 +158,14 @@ pub struct CoreState {
     pub infra_capabilities: Vec<(&'static str, BackendCapabilities)>,
     /// Real event bus used by Watch Together and library events.
     pub event_bus: ActiveEventBus,
+    /// Live viewer presence, refreshed by authenticated WebSockets.
+    pub presence: ActivePresence,
     /// Authoritative persistence store (`Postgres` in production, `Memory` in unit tests).
     pub store: DataStore,
     /// Cryptographic keys and inbound SCIM bearer secret.
     pub secrets: CoreSecrets,
     /// HTTP client used for fetching sidecar subtitles cleanly.
     pub http_client: reqwest::Client,
-    /// Active playback sessions keyed by `playback_session_id`.
-    pub active_playback_sessions: RwLock<HashMap<String, ActivePlaybackSession>>,
-    /// Resolved subtitle references keyed by `(profile_id, track_id)`.
-    pub subtitle_refs: RwLock<HashMap<(Uuid, String), ResolvedSubtitleRef>>,
 }
 
 impl CoreState {
@@ -236,34 +177,38 @@ impl CoreState {
         secrets: CoreSecrets,
     ) -> Result<Arc<Self>, String> {
         let infra_cfg = &effective_config.config.infrastructure;
-        let mem_bus = InMemoryEventBus::new(256);
-
-        let event_bus = if infra_cfg.event_bus.backend == InfraBackendKind::Postgres {
-            ActiveEventBus::Postgres(
+        if !matches!(
+            infra_cfg.distributed_cache.backend,
+            InfraBackendKind::Postgres | InfraBackendKind::InMemory
+        ) || !matches!(
+            infra_cfg.lease_coordinator.backend,
+            InfraBackendKind::Postgres | InfraBackendKind::InMemory
+        ) || infra_cfg.outbox_queue.backend != "postgres"
+        {
+            return Err("configured infrastructure adapter is unavailable in this server".into());
+        }
+        let event_bus = match infra_cfg.event_bus.backend {
+            InfraBackendKind::Postgres => ActiveEventBus::Postgres(
                 PostgresEventBus::connect(pg_pool.clone(), 256)
                     .await
                     .map_err(|e| format!("failed starting PostgresEventBus: {e}"))?,
-            )
-        } else {
-            ActiveEventBus::Memory(mem_bus.clone())
+            ),
+            InfraBackendKind::InMemory => ActiveEventBus::Memory(InMemoryEventBus::new(256)),
+            _ => return Err("unsupported event bus backend".into()),
         };
-
-        let client_transport = InMemoryClientTransport::new(mem_bus);
+        let presence = match infra_cfg.presence_store.backend {
+            InfraBackendKind::Postgres => {
+                ActivePresence::Postgres(PostgresPresenceStore::new(pg_pool.clone()))
+            }
+            InfraBackendKind::InMemory => ActivePresence::Memory(InMemoryPresenceStore::default()),
+            _ => return Err("unsupported presence backend".into()),
+        };
         let cache_caps = if infra_cfg.distributed_cache.backend == InfraBackendKind::Postgres {
             PostgresCache::new(pg_pool.clone()).capabilities()
         } else {
             InMemoryCache::default().capabilities()
         };
-        let presence_caps = if infra_cfg.presence_store.backend == InfraBackendKind::Postgres {
-            PostgresPresenceStore::new(pg_pool.clone()).capabilities()
-        } else {
-            InMemoryPresenceStore::default().capabilities()
-        };
-        let outbox_caps = if infra_cfg.outbox_queue.backend == "postgres" {
-            PostgresOutbox::new(pg_pool.clone()).capabilities()
-        } else {
-            InMemoryOutbox::default().capabilities()
-        };
+        let outbox_caps = PostgresOutbox::new(pg_pool.clone()).capabilities();
         let lease_caps = if infra_cfg.lease_coordinator.backend == InfraBackendKind::Postgres {
             PostgresLeaseCoordinator::new(pg_pool.clone()).capabilities()
         } else {
@@ -272,9 +217,12 @@ impl CoreState {
 
         let infra_capabilities = vec![
             ("event_bus", event_bus.capabilities()),
-            ("client_transport", client_transport.capabilities()),
+            (
+                "client_transport",
+                ClientTransport::capabilities(&event_bus),
+            ),
             ("distributed_cache", cache_caps),
-            ("presence_store", presence_caps),
+            ("presence_store", presence.capabilities()),
             ("outbox_queue", outbox_caps),
             ("lease_coordinator", lease_caps),
         ];
@@ -284,11 +232,13 @@ impl CoreState {
             presentation,
             DataStore::postgres(pg_pool),
             event_bus,
+            presence,
             infra_capabilities,
             secrets,
         )
     }
 
+    #[cfg(test)]
     /// Construct an explicit in-memory [`CoreState`] strictly for unit tests (`ha_mode: false`).
     pub fn new_in_memory(
         effective_config: EffectiveConfig,
@@ -296,16 +246,18 @@ impl CoreState {
         secrets: CoreSecrets,
     ) -> Result<Arc<Self>, String> {
         let mem_bus = InMemoryEventBus::new(256);
-        let client_transport = InMemoryClientTransport::new(mem_bus.clone());
         let cache = InMemoryCache::default();
-        let presence = InMemoryPresenceStore::default();
-        let outbox = InMemoryOutbox::default();
+        let presence = ActivePresence::Memory(InMemoryPresenceStore::default());
+        let outbox = suyori_infra::memory::InMemoryOutbox::default();
         let lease = InMemoryLeaseCoordinator::default();
         let event_bus = ActiveEventBus::Memory(mem_bus);
 
         let infra_capabilities = vec![
             ("event_bus", event_bus.capabilities()),
-            ("client_transport", client_transport.capabilities()),
+            (
+                "client_transport",
+                ClientTransport::capabilities(&event_bus),
+            ),
             ("distributed_cache", cache.capabilities()),
             ("presence_store", presence.capabilities()),
             ("outbox_queue", outbox.capabilities()),
@@ -317,6 +269,7 @@ impl CoreState {
             presentation,
             DataStore::memory(),
             event_bus,
+            presence,
             infra_capabilities,
             secrets,
         )
@@ -327,6 +280,7 @@ impl CoreState {
         presentation: LoadedPresentation,
         store: DataStore,
         event_bus: ActiveEventBus,
+        presence: ActivePresence,
         infra_capabilities: Vec<(&'static str, BackendCapabilities)>,
         secrets: CoreSecrets,
     ) -> Result<Arc<Self>, String> {
@@ -339,6 +293,7 @@ impl CoreState {
         let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
         let http_client = reqwest::Client::builder()
             .timeout(Duration::from_secs(15))
+            .redirect(reqwest::redirect::Policy::none())
             .build()
             .map_err(|err| format!("failed constructing HTTP client: {err}"))?;
 
@@ -350,11 +305,10 @@ impl CoreState {
             metrics,
             infra_capabilities,
             event_bus,
+            presence,
             store,
             secrets,
             http_client,
-            active_playback_sessions: RwLock::new(HashMap::new()),
-            subtitle_refs: RwLock::new(HashMap::new()),
         }))
     }
 

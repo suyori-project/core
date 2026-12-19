@@ -5,22 +5,32 @@ pub mod crypto;
 pub mod library_pg;
 pub mod media_pg;
 pub mod oauth_state_pg;
+pub(crate) mod playback_pg;
 pub mod profiles_pg;
+mod rooms_pg;
 pub mod runtime_pg;
 pub mod sync_pg;
 pub mod users_pg;
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::BTreeSet;
+#[cfg(test)]
+use std::collections::{BTreeMap, HashMap, VecDeque};
+#[cfg(test)]
 use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
+#[cfg(test)]
 use suyori_domain::media::CanonicalEpisode;
+#[cfg(test)]
 use suyori_domain::playback::FallbackTraceRecord;
+#[cfg(test)]
 use suyori_domain::smart_view::InMemoryDataset;
 use suyori_domain::sync::LibraryEntryState;
+#[cfg(test)]
 use suyori_domain::watch_together::WatchTogetherRoomState;
 use time::OffsetDateTime;
+#[cfg(test)]
 use tokio::sync::RwLock;
 use uuid::Uuid;
 
@@ -252,6 +262,7 @@ pub(crate) struct PlaybackPrefsJson {
     pub prefer_original_audio: bool,
 }
 
+#[cfg(test)]
 /// Unit-test-only in-memory store (never silently used when PostgreSQL is configured).
 #[derive(Debug, Default)]
 pub struct RuntimeStore {
@@ -279,6 +290,7 @@ pub struct RuntimeStore {
     pub open_conflicts: BTreeMap<Uuid, OpenSyncConflict>,
     /// Active Watch Together rooms keyed by `room_id`.
     pub watch_together_rooms: HashMap<Uuid, WatchTogetherRoomState>,
+    pub(crate) playback_sessions: HashMap<Uuid, playback_pg::MemorySession>,
     /// Recent playback negotiation fallback traces.
     pub playback_traces: VecDeque<FallbackTraceRecord>,
     /// Processed mutation idempotency keys.
@@ -290,6 +302,7 @@ pub struct RuntimeStore {
 pub enum DataStore {
     /// Authoritative PostgreSQL persistence.
     Postgres(PgPool),
+    #[cfg(test)]
     /// In-memory store strictly for unit tests with `ha_mode: false`.
     Memory(Arc<RwLock<RuntimeStore>>),
 }
@@ -300,8 +313,10 @@ impl DataStore {
         Self::Postgres(pool)
     }
 
+    #[cfg(test)]
     /// Construct an in-memory unit-test store.
     pub fn memory() -> Self {
+        #[cfg(test)]
         Self::Memory(Arc::new(RwLock::new(RuntimeStore::default())))
     }
 
@@ -309,6 +324,7 @@ impl DataStore {
     pub fn pg_pool(&self) -> Option<&PgPool> {
         match self {
             Self::Postgres(pool) => Some(pool),
+            #[cfg(test)]
             Self::Memory(_) => None,
         }
     }
@@ -321,6 +337,7 @@ impl DataStore {
                 .await
                 .map(|_| ())
                 .map_err(|err| format!("PostgreSQL readiness check failed: {err}")),
+            #[cfg(test)]
             Self::Memory(_) => Ok(()),
         }
     }

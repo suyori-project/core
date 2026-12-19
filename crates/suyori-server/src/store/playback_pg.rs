@@ -1,0 +1,204 @@
+//! Per-profile playback leases shared by all replicas. Upstream session IDs and
+//! provider track references are sealed with the server key and never logged.
+
+use serde::{Deserialize, Serialize};
+use time::OffsetDateTime;
+use uuid::Uuid;
+
+use super::{DataStore, SecretCipher};
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct Handle {
+    pub plugin: String,
+    pub id: String,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) enum SubtitleRef {
+    Storage { item: Handle, format: String },
+    Provider(Handle),
+}
+
+#[derive(Clone, Default, Serialize, Deserialize)]
+pub(crate) struct Resources {
+    pub source: Option<Handle>,
+    pub transform: Option<Handle>,
+    pub subtitles: Vec<SubtitleRef>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PlaybackId {
+    pub user: Uuid,
+    pub profile: Uuid,
+    pub id: Uuid,
+}
+
+impl PlaybackId {
+    fn aad(&self) -> Vec<u8> {
+        format!("playback:{}:{}:{}", self.user, self.profile, self.id).into_bytes()
+    }
+}
+
+#[cfg(test)]
+#[derive(Debug)]
+pub(crate) struct MemorySession {
+    profile: Uuid,
+    data: (Vec<u8>, Vec<u8>),
+    expires_at: OffsetDateTime,
+    stopping: bool,
+}
+
+fn seal(
+    id: PlaybackId,
+    cipher: &SecretCipher,
+    handles: &Resources,
+) -> Result<(Vec<u8>, Vec<u8>), String> {
+    let bytes = serde_json::to_vec(handles).map_err(|_| "session serialization failed")?;
+    cipher.encrypt(&bytes, &id.aad())
+}
+
+impl DataStore {
+    pub(crate) async fn active_playback_count(&self) -> Result<u64, String> {
+        match self {
+            Self::Postgres(pool) => sqlx::query_scalar::<_,i64>(
+                "SELECT COUNT(*) FROM playback_sessions WHERE expires_at>NOW() AND stopping_until IS NULL"
+            ).fetch_one(pool).await.map(|n|n as u64).map_err(|_| "playback count failed".into()),
+            #[cfg(test)]
+            Self::Memory(lock) => Ok(lock.read().await.playback_sessions.values()
+                .filter(|s|!s.stopping && s.expires_at>OffsetDateTime::now_utc()).count() as u64),
+        }
+    }
+
+    pub(crate) async fn register_playback(
+        &self,
+        id: PlaybackId,
+        cipher: &SecretCipher,
+        handles: &Resources,
+        expires: OffsetDateTime,
+    ) -> Result<(), String> {
+        let (payload, nonce) = seal(id, cipher, handles)?;
+        match self {
+            Self::Postgres(pool) => {
+                let result = sqlx::query(
+                    "INSERT INTO playback_sessions (session_id, profile_id, resources_aead, nonce, expires_at)
+                     SELECT $1, profile_id, $2, $3, $4 FROM profiles WHERE profile_id=$5 AND user_id=$6",
+                ).bind(id.id).bind(payload).bind(nonce).bind(expires).bind(id.profile).bind(id.user)
+                    .execute(pool).await.map_err(|_| "playback session registration failed")?;
+                if result.rows_affected() != 1 {
+                    return Err("profile no longer owned".into());
+                }
+            }
+            #[cfg(test)]
+            Self::Memory(lock) => {
+                lock.write().await.playback_sessions.insert(
+                    id.id,
+                    MemorySession {
+                        profile: id.profile,
+                        data: (payload, nonce),
+                        expires_at: expires,
+                        stopping: false,
+                    },
+                );
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) async fn playback_resources(
+        &self,
+        id: PlaybackId,
+        cipher: &SecretCipher,
+        stop: bool,
+    ) -> Result<Option<Resources>, String> {
+        let data: Option<(Vec<u8>, Vec<u8>)> = match self {
+            Self::Postgres(pool) => {
+                let query = if stop {
+                    // Only one replica owns cleanup. If it exits, the next attempt can reclaim.
+                    "UPDATE playback_sessions s SET stopping_until=NOW()+INTERVAL '5 minutes'
+                     FROM profiles p WHERE s.session_id=$1 AND s.profile_id=$2
+                     AND p.profile_id=s.profile_id AND p.user_id=$3
+                     AND (s.stopping_until IS NULL OR s.stopping_until<=NOW())
+                     RETURNING s.resources_aead,s.nonce"
+                } else {
+                    "SELECT s.resources_aead,s.nonce FROM playback_sessions s
+                     JOIN profiles p ON p.profile_id=s.profile_id
+                     WHERE s.session_id=$1 AND s.profile_id=$2 AND p.user_id=$3
+                     AND s.expires_at>NOW() AND s.stopping_until IS NULL"
+                };
+                sqlx::query_as(query)
+                    .bind(id.id)
+                    .bind(id.profile)
+                    .bind(id.user)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|_| "playback session lookup failed")?
+            }
+            #[cfg(test)]
+            Self::Memory(lock) => lock
+                .write()
+                .await
+                .playback_sessions
+                .get_mut(&id.id)
+                .filter(|s| {
+                    !s.stopping
+                        && s.profile == id.profile
+                        && (stop || s.expires_at > OffsetDateTime::now_utc())
+                })
+                .map(|s| {
+                    s.stopping = stop;
+                    s.data.clone()
+                }),
+        };
+        let Some((payload, nonce)) = data else {
+            return Ok(None);
+        };
+        let bytes = cipher.decrypt(&payload, &nonce, &id.aad())?;
+        serde_json::from_slice(&bytes)
+            .map(Some)
+            .map_err(|_| "invalid session data".into())
+    }
+
+    pub(crate) async fn finish_playback(
+        &self,
+        id: PlaybackId,
+        cipher: &SecretCipher,
+        pending: Option<&Resources>,
+    ) -> Result<(), String> {
+        let retry = pending
+            .map(|handles| seal(id, cipher, handles))
+            .transpose()?;
+        match self {
+            Self::Postgres(pool) => {
+                let result = if let Some((payload, nonce)) = retry {
+                    sqlx::query(
+                        "UPDATE playback_sessions s SET resources_aead=$4, nonce=$5, stopping_until=NOW(),
+                           expires_at=NOW()
+                         FROM profiles p WHERE s.session_id=$1 AND s.profile_id=$2
+                         AND p.profile_id=s.profile_id AND p.user_id=$3",
+                    ).bind(id.id).bind(id.profile).bind(id.user).bind(payload).bind(nonce)
+                        .execute(pool).await
+                } else {
+                    sqlx::query(
+                        "DELETE FROM playback_sessions s USING profiles p
+                         WHERE s.session_id=$1 AND s.profile_id=$2 AND p.profile_id=s.profile_id AND p.user_id=$3",
+                    ).bind(id.id).bind(id.profile).bind(id.user).execute(pool).await
+                };
+                result.map_err(|_| "playback session cleanup failed")?;
+            }
+            #[cfg(test)]
+            Self::Memory(lock) => {
+                let mut store = lock.write().await;
+                if let Some(data) = retry {
+                    if let Some(row) = store.playback_sessions.get_mut(&id.id) {
+                        row.data = data;
+                        row.stopping = false;
+                        row.expires_at = OffsetDateTime::now_utc();
+                    }
+                } else {
+                    store.playback_sessions.remove(&id.id);
+                }
+            }
+        }
+        Ok(())
+    }
+}

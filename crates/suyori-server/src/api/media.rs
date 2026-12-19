@@ -1,6 +1,8 @@
 //! `suyori.api.v1.MediaService` — PostgreSQL canonical media lookup with live
 //! `MetadataPluginService` search & episode ingestion.
 
+mod episodes;
+
 use std::sync::Arc;
 
 use suyori_contracts::buffa::{EnumValue, MessageField};
@@ -12,7 +14,7 @@ use suyori_contracts::suyori::api::v1::{
 };
 use suyori_contracts::suyori::common::v1::{ExternalId, PageResponse};
 use suyori_contracts::suyori::plugin::v1::{
-    GetEpisodesMetadataRequest, MetadataPluginServiceClient, SearchMediaMetadataRequest,
+    MetadataPluginServiceClient, SearchMediaMetadataRequest,
 };
 use suyori_domain::media::MediaDomain;
 use uuid::Uuid;
@@ -23,8 +25,7 @@ use crate::registry::PluginRegistry;
 use crate::state::CoreState;
 
 use super::conversions::{
-    episode_to_proto, media_to_proto, proto_domain_to_domain, proto_episode_to_canonical,
-    proto_metadata_to_canonical,
+    episode_to_proto, media_to_proto, proto_domain_to_domain, proto_metadata_to_canonical,
 };
 
 /// ConnectRPC `MediaService` handler.
@@ -66,52 +67,7 @@ impl MediaService for MediaServiceImpl {
             .await
             .map_err(|e| ConnectError::internal(format!("list_episodes failed: {e}")))?;
 
-        // Best-effort live episode ingestion from configured metadata plugins if none stored yet.
-        if episodes.is_empty() && !media.external_ids.is_empty() {
-            'meta_ep: for plugin in self.state.plugins.by_category("metadata") {
-                let pid = plugin.config.id.clone();
-                for ext in &media.external_ids {
-                    let proto_ext = ExternalId {
-                        provider: ext.provider.clone(),
-                        domain: EnumValue::from(to_proto_domain(ext.domain)),
-                        value: ext.value.clone(),
-                        confidence: ext.confidence,
-                        ..Default::default()
-                    };
-                    if let Ok(fetched) = self
-                        .state
-                        .plugins
-                        .execute_guarded(&pid, |cfg| async move {
-                            let http = PluginRegistry::http_client_for(&cfg)?;
-                            let client = MetadataPluginServiceClient::new(http, cfg);
-                            let resp = client
-                                .get_episodes_metadata(GetEpisodesMetadataRequest {
-                                    external_id: MessageField::some(proto_ext),
-                                    preferred_languages: vec!["en".into(), "ja".into()],
-                                    ..Default::default()
-                                })
-                                .await
-                                .map_err(|e| e.to_string())?;
-                            Ok(resp.into_view().to_owned_message().episodes)
-                        })
-                        .await
-                        && !fetched.is_empty()
-                    {
-                        let canonical_eps: Vec<_> = fetched
-                            .iter()
-                            .map(|ep| proto_episode_to_canonical(media_id, ep))
-                            .collect();
-                        let _ = self
-                            .state
-                            .store
-                            .upsert_canonical_media(media.clone(), canonical_eps.clone())
-                            .await;
-                        episodes = canonical_eps;
-                        break 'meta_ep;
-                    }
-                }
-            }
-        }
+        episodes::enrich(&self.state, &media, &mut episodes).await;
 
         let entry = self
             .state

@@ -9,10 +9,11 @@ use suyori_contracts::connectrpc::{
 };
 use suyori_contracts::suyori::api::v1::{
     CompleteProfileTrackerOAuthRequest, CompleteProfileTrackerOAuthResponse, CreateProfileRequest,
-    CreateProfileResponse, ListProfilesRequest, ListProfilesResponse, ProfileService,
-    StartProfileTrackerOAuthRequest, StartProfileTrackerOAuthResponse, UnlinkProfileTrackerRequest,
-    UnlinkProfileTrackerResponse, UpdatePlaybackPreferencesRequest,
-    UpdatePlaybackPreferencesResponse,
+    CreateProfileResponse, DeleteProfileRequest, DeleteProfileResponse, ListProfilesRequest,
+    ListProfilesResponse, ProfileService, StartProfileTrackerOAuthRequest,
+    StartProfileTrackerOAuthResponse, UnlinkProfileTrackerRequest, UnlinkProfileTrackerResponse,
+    UpdatePlaybackPreferencesRequest, UpdatePlaybackPreferencesResponse, UpdateProfileRequest,
+    UpdateProfileResponse,
 };
 use suyori_contracts::suyori::plugin::v1::{
     ExchangeTrackerOAuthRequest, LibraryPluginServiceClient, StartTrackerOAuthRequest,
@@ -41,6 +42,28 @@ impl ProfileServiceImpl {
 }
 
 impl ProfileService for ProfileServiceImpl {
+    async fn update_profile<'a>(
+        &'a self,
+        ctx: RequestContext,
+        _request: ServiceRequest<'_, UpdateProfileRequest>,
+    ) -> ServiceResult<impl Encodable<UpdateProfileResponse> + Send + use<'a>> {
+        require_caller(&self.state, &ctx).await?;
+        Err::<Response<UpdateProfileResponse>, _>(ConnectError::unimplemented(
+            "profile updates unavailable",
+        ))
+    }
+
+    async fn delete_profile<'a>(
+        &'a self,
+        ctx: RequestContext,
+        _request: ServiceRequest<'_, DeleteProfileRequest>,
+    ) -> ServiceResult<impl Encodable<DeleteProfileResponse> + Send + use<'a>> {
+        require_caller(&self.state, &ctx).await?;
+        Err::<Response<DeleteProfileResponse>, _>(ConnectError::unimplemented(
+            "profile deletion unavailable",
+        ))
+    }
+
     async fn list_profiles<'a>(
         &'a self,
         ctx: RequestContext,
@@ -343,7 +366,7 @@ impl ProfileService for ProfileServiceImpl {
         let updated_profile = self
             .state
             .store
-            .get_profile(profile.profile_id)
+            .get_owned_profile(profile.profile_id, caller.user_id)
             .await
             .map_err(|e| ConnectError::internal(format!("failed reloading profile: {e}")))?
             .ok_or_else(|| ConnectError::not_found("profile not found"))?;

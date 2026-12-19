@@ -12,7 +12,7 @@ use std::net::SocketAddr;
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
-use sqlx::postgres::PgPoolOptions;
+use sqlx::postgres::{PgConnectOptions, PgPoolOptions, PgSslMode};
 use suyori_config::ServerConfig;
 use suyori_infra::postgres::run_migrations;
 use suyori_plugin_sdk::bind_axum;
@@ -59,9 +59,18 @@ async fn run() -> Result<(), String> {
 
     // Always connect to PostgreSQL and apply migrations fail-fast (zero silent in-memory fallback).
     let dsn = read_file_uri(&effective.config.database.postgres.dsn_file)?;
+    let tls = match effective.config.database.postgres.tls_mode.as_str() {
+        "require" => PgSslMode::Require,
+        "verify-ca" => PgSslMode::VerifyCa,
+        "verify-full" => PgSslMode::VerifyFull,
+        _ => return Err("invalid PostgreSQL TLS mode".into()),
+    };
+    let options = dsn
+        .parse::<PgConnectOptions>()
+        .map_err(|_| "invalid PostgreSQL connection settings")?;
     let pg_pool = PgPoolOptions::new()
         .max_connections(effective.config.database.postgres.max_connections.max(2))
-        .connect(&dsn)
+        .connect_with(options.ssl_mode(tls))
         .await
         .map_err(|e| format!("failed connecting to PostgreSQL: {e}"))?;
     run_migrations(&pg_pool)

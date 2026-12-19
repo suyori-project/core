@@ -66,7 +66,12 @@ impl OpsService for OpsServiceImpl {
             .count_watch_together_rooms()
             .await
             .unwrap_or(0);
-        let active_sessions = self.state.active_playback_sessions.read().await.len() as u64;
+        let active_sessions = self
+            .state
+            .store
+            .active_playback_count()
+            .await
+            .map_err(suyori_contracts::connectrpc::ConnectError::internal)?;
 
         let overall = if !db_ok || (plugins_total > 0 && plugins_unhealthy == plugins_total) {
             HealthState::HEALTH_STATE_UNHEALTHY

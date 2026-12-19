@@ -121,17 +121,12 @@ pub async fn require_owned_profile(
         .map_err(|_| ConnectError::invalid_argument("profile_id must be a valid UUID"))?;
     let profile = state
         .store
-        .get_profile(profile_id)
+        .get_owned_profile(profile_id, caller.user_id)
         .await
         .map_err(|err| ConnectError::internal(format!("profile lookup failed: {err}")))?
-        .ok_or_else(|| ConnectError::not_found("profile not found"))?;
-
-    if profile.user_id != caller.user_id {
-        return Err(ConnectError::permission_denied(
-            "profile does not belong to the authenticated user",
-        ));
-    }
-
+        .ok_or_else(|| {
+            ConnectError::permission_denied("profile does not belong to the authenticated user")
+        })?;
     Ok(profile)
 }
 

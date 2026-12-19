@@ -1,0 +1,134 @@
+//! Open one source URL and retain its upstream handle for cleanup.
+
+use suyori_config::{DeliveryPolicyConfig, RankingProfileConfig};
+use suyori_contracts::suyori::common::v1::{DeliveryMode, HdrProfile};
+use suyori_contracts::suyori::plugin::v1::{
+    GetStorageDirectUrlRequest, GetStorageDirectUrlResponse, MediaStreamDescriptor,
+    ResolveStreamRequest, SourcePluginServiceClient, StoragePluginServiceClient,
+};
+use suyori_domain::playback::RankedCandidate;
+
+use crate::registry::PluginRegistry;
+use crate::state::CoreState;
+use crate::store::playback_pg::{Handle, Resources};
+
+use super::discovery::{Candidates, Refs};
+use super::helpers::{file_extension, normalize_container, valid_url};
+
+pub(super) async fn storage_url(
+    state: &CoreState,
+    item: Handle,
+) -> Result<GetStorageDirectUrlResponse, ()> {
+    let id = item.id;
+    let direct = state
+        .plugins
+        .execute_guarded(&item.plugin, |cfg| async move {
+            let client =
+                StoragePluginServiceClient::new(PluginRegistry::http_client_for(&cfg)?, cfg);
+            let resp = client
+                .get_storage_direct_url(GetStorageDirectUrlRequest {
+                    item_id: id,
+                    ttl_seconds: 3600,
+                    ..Default::default()
+                })
+                .await
+                .map_err(|_| "storage signing failed".to_string())?;
+            Ok(resp.into_view().to_owned_message())
+        })
+        .await
+        .map_err(|_| ())?;
+    if !valid_url(&direct.url) {
+        return Err(());
+    }
+    Ok(direct)
+}
+
+pub(super) async fn open(
+    state: &CoreState,
+    candidates: &Candidates,
+    refs: &Refs,
+    chosen: &RankedCandidate,
+    ranking: &RankingProfileConfig,
+    delivery: &DeliveryPolicyConfig,
+    resources: &mut Resources,
+) -> Result<MediaStreamDescriptor, ()> {
+    let key = &chosen.candidate.candidate_id;
+    if let Some(sm) = candidates.storage.get(key) {
+        let direct = storage_url(
+            state,
+            Handle {
+                plugin: chosen.candidate.source_plugin_id.clone(),
+                id: sm.video.item_id.clone(),
+            },
+        )
+        .await?;
+        let parsed = &chosen.parsed;
+        let container = file_extension(&sm.video.path)
+            .map(normalize_container)
+            .ok_or(())?;
+        return Ok(MediaStreamDescriptor {
+            delivery_mode: DeliveryMode::DELIVERY_MODE_DIRECT_STREAM.into(),
+            stream_url: direct.url,
+            required_headers: direct.headers,
+            container,
+            video_codec: parsed.video_codec.clone().unwrap_or_default(),
+            audio_codec: parsed.audio_codec.clone().unwrap_or_default(),
+            hdr_profile: hdr_profile(&parsed.hdr_profile).into(),
+            height: parsed.height.unwrap_or_default(),
+            size_bytes: sm.video.size_bytes,
+            supports_byte_range: sm.supports_range,
+            expires_at: direct.expires_at,
+            ..Default::default()
+        });
+    }
+    let (plugin, candidate) = candidates.releases.get(key).ok_or(())?;
+    let request = ResolveStreamRequest {
+        candidate: Some(candidate.clone()).into(),
+        episode: refs.episode.clone().into(),
+        allow_uncached: !ranking.cached_only,
+        prefer_direct_redirect: delivery.prefer_direct_redirect,
+        ..Default::default()
+    };
+    let stream = state
+        .plugins
+        .execute_guarded(plugin, |cfg| async move {
+            let client =
+                SourcePluginServiceClient::new(PluginRegistry::http_client_for(&cfg)?, cfg);
+            client
+                .resolve_stream(request)
+                .await
+                .map_err(|_| "source ResolveStream failed".to_string())?
+                .into_view()
+                .to_owned_message()
+                .stream
+                .into_option()
+                .ok_or_else(|| "empty stream".into())
+        })
+        .await
+        .map_err(|_| ())?;
+    if !stream.session_id.trim().is_empty() {
+        resources.source = Some(Handle {
+            plugin: plugin.clone(),
+            id: stream.session_id.clone(),
+        });
+    }
+    if !valid_url(&stream.stream_url)
+        || ranking
+            .max_size_bytes
+            .is_some_and(|limit| stream.size_bytes > limit)
+    {
+        return Err(());
+    }
+    Ok(stream)
+}
+
+pub(super) fn hdr_profile(name: &str) -> HdrProfile {
+    match name {
+        "hdr10" => HdrProfile::HDR_PROFILE_HDR10,
+        "hdr10_plus" => HdrProfile::HDR_PROFILE_HDR10_PLUS,
+        "dolby_vision" => HdrProfile::HDR_PROFILE_DOLBY_VISION,
+        "hlg" => HdrProfile::HDR_PROFILE_HLG,
+        "sdr" => HdrProfile::HDR_PROFILE_SDR,
+        _ => HdrProfile::HDR_PROFILE_UNSPECIFIED,
+    }
+}
