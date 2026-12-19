@@ -3,10 +3,12 @@
 
 mod delivery;
 mod parse;
+mod policy;
 mod rank;
 
 pub use delivery::negotiate_delivery;
 pub use parse::{ParsedRelease, parse_release_title};
+pub use policy::{PlaybackPolicy, effective_policy, matching_variant};
 pub use rank::rank_candidates;
 
 use serde::{Deserialize, Serialize};
@@ -60,6 +62,8 @@ pub struct IntelSignal {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum DeliveryMode {
+    /// No candidate could be delivered. Used only on an unsuccessful trace.
+    Unavailable,
     /// Direct HTTP 307 / CDN URL redirect with zero server media proxying.
     DirectRedirect,
     /// Direct unmodified byte-range stream.

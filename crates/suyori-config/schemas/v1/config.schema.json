@@ -493,6 +493,59 @@
         }
       }
     },
+    "profile_policy_overrides": {
+      "type": "object",
+      "description": "Operator bindings by profile UUID. Each specified policy replaces the corresponding role default. Servers must reject unknown policy references.",
+      "propertyNames": {
+        "format": "uuid",
+        "pattern": "^[0-9a-f-]+$"
+      },
+      "additionalProperties": {
+        "type": "object",
+        "additionalProperties": false,
+        "minProperties": 1,
+        "properties": {
+          "ranking_profile": { "$ref": "#/$defs/identifier" },
+          "delivery_policy": { "$ref": "#/$defs/identifier" }
+        }
+      }
+    },
+    "client_variants": {
+      "type": "array",
+      "description": "Apply the first matching variant after profile bindings. Client traits are untrusted. Variants must preserve cached-only restrictions, allowed protocols, size and transform limits of the effective profile. Reject duplicate IDs and unknown policy references at config load.",
+      "uniqueItems": true,
+      "items": {
+        "type": "object",
+        "additionalProperties": false,
+        "required": ["id", "match"],
+        "anyOf": [
+          { "required": ["ranking_profile"] },
+          { "required": ["delivery_policy"] }
+        ],
+        "properties": {
+          "id": { "$ref": "#/$defs/identifier" },
+          "match": {
+            "type": "object",
+            "description": "All supplied tests must match. Compare platform and player_engine to ClientCapabilities exactly and user_agent_contains as a literal substring of HTTP User-Agent. All comparisons ignore ASCII case.",
+            "additionalProperties": false,
+            "minProperties": 1,
+            "properties": {
+              "platform": { "$ref": "#/$defs/clientTrait" },
+              "player_engine": { "$ref": "#/$defs/clientTrait" },
+              "user_agent_contains": { "$ref": "#/$defs/clientTrait" }
+            }
+          },
+          "ranking_profile": { "$ref": "#/$defs/identifier" },
+          "delivery_policy": { "$ref": "#/$defs/identifier" }
+        }
+      }
+    },
+    "prewarm_threshold_percent": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 100,
+      "description": "Hint the next episode once progress crosses this percentage. Omit to disable. Respect source capabilities and the effective ranking policy."
+    },
     "presentation": {
       "type": "object",
       "additionalProperties": false,
@@ -519,6 +572,11 @@
     }
   },
   "$defs": {
+    "clientTrait": {
+      "type": "string",
+      "maxLength": 256,
+      "pattern": "\\S"
+    },
     "identifier": {
       "type": "string",
       "pattern": "^[a-z][a-z0-9_-]{1,62}$"

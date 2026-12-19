@@ -5,6 +5,7 @@ mod cleanup;
 mod discovery;
 mod enrichment;
 mod helpers;
+mod prewarm;
 mod resolve;
 mod session;
 mod source;

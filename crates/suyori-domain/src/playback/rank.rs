@@ -72,14 +72,14 @@ pub fn rank_candidates(
 
         // Hard guardrail 3: max_size_bytes
         if let Some(max_bytes) = profile.max_size_bytes
-            && cand.size_bytes > max_bytes
+            && (cand.size_bytes == 0 || cand.size_bytes > max_bytes)
         {
             decisions.push(FallbackDecisionRecord {
                 step: "guardrail".into(),
                 candidate_id: cand.candidate_id.clone(),
                 outcome: "rejected".into(),
                 reason: format!(
-                    "size {} bytes exceeds max_size_bytes {}",
+                    "size {} bytes is unknown or exceeds max_size_bytes {}",
                     cand.size_bytes, max_bytes
                 ),
             });
@@ -136,12 +136,13 @@ pub fn rank_candidates(
         // Capability-aware direct-play compatibility prediction bonus.
         let predicted_spec = StreamSpec {
             source_plugin_id: cand.source_plugin_id.clone(),
-            container: parsed.container.clone().unwrap_or_else(|| "mkv".into()),
-            video_codec: parsed.video_codec.clone().unwrap_or_else(|| "h264".into()),
-            audio_codec: parsed.audio_codec.clone().unwrap_or_else(|| "aac".into()),
+            container: parsed.container.clone().unwrap_or_default(),
+            video_codec: parsed.video_codec.clone().unwrap_or_default(),
+            audio_codec: parsed.audio_codec.clone().unwrap_or_default(),
             hdr_profile: parsed.hdr_profile.clone(),
-            height: parsed.height.unwrap_or(1080),
-            supports_direct_redirect: delivery_policy.prefer_direct_redirect,
+            height: parsed.height.unwrap_or_default(),
+            supports_direct_redirect: cand.protocol != "storage_path"
+                && delivery_policy.prefer_direct_redirect,
         };
         let predicted_mode = predict_delivery_mode(&predicted_spec, client, delivery_policy);
         score = score.saturating_add(match predicted_mode {
@@ -149,7 +150,7 @@ pub fn rank_candidates(
             DeliveryMode::DirectStream => 120,
             DeliveryMode::LosslessRemux => 40,
             DeliveryMode::AudioTranscode => 10,
-            DeliveryMode::VideoTranscode => -100,
+            DeliveryMode::VideoTranscode | DeliveryMode::Unavailable => -100,
         });
 
         decisions.push(FallbackDecisionRecord {

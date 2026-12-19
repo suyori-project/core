@@ -50,17 +50,22 @@ impl PendingPlayback {
         Ok(())
     }
 
-    pub async fn rollback(&mut self) {
-        self.state
+    pub async fn rollback(&mut self) -> bool {
+        let released = self
+            .state
             .release_uncommitted(self.id, &mut self.resources)
             .await;
         self.resources = Resources::default();
+        released
     }
 }
 
 impl Drop for PendingPlayback {
     fn drop(&mut self) {
-        if self.resources.source.is_none() && self.resources.transform.is_none() {
+        if self.resources.source.is_none()
+            && self.resources.transform.is_none()
+            && self.resources.prewarm.is_none()
+        {
             return;
         }
         // The Connect request can be cancelled after opening a provider session.
@@ -74,16 +79,19 @@ impl Drop for PendingPlayback {
 }
 
 impl CoreState {
-    async fn release_uncommitted(&self, id: PlaybackId, handles: &mut Resources) {
-        if !release(self, handles).await
-            && self
-                .store
-                .register_playback(id, &self.secrets.cipher, handles, OffsetDateTime::now_utc())
-                .await
-                .is_err()
+    async fn release_uncommitted(&self, id: PlaybackId, handles: &mut Resources) -> bool {
+        if release(self, handles).await {
+            return true;
+        }
+        if self
+            .store
+            .register_playback(id, &self.secrets.cipher, handles, OffsetDateTime::now_utc())
+            .await
+            .is_err()
         {
             tracing::warn!("could not persist unreleased playback handles");
         }
+        false
     }
 }
 
@@ -145,8 +153,14 @@ async fn release(state: &CoreState, handles: &mut Resources) -> bool {
     {
         handles.source = None;
     }
+    if let Some(handle) = &handles.prewarm
+        && release_one(state, handle, false).await
+    {
+        handles.prewarm = None;
+    }
     handles.subtitles.clear();
-    handles.transform.is_none() && handles.source.is_none()
+    handles.context = None;
+    handles.transform.is_none() && handles.source.is_none() && handles.prewarm.is_none()
 }
 
 async fn release_one(state: &CoreState, handle: &Handle, transform: bool) -> bool {

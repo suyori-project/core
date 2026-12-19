@@ -1,0 +1,80 @@
+//! Normalize client playback hints and return the ranked, opaque selection list.
+use super::super::helpers::normalize_container;
+use super::super::source::hdr_profile;
+use super::super::transform::{canonical_codec, hdr_name};
+use crate::ops::to_proto_delivery_mode;
+use suyori_contracts::buffa::EnumValue;
+use suyori_contracts::suyori::api::v1::RankedStreamOption;
+use suyori_contracts::suyori::common::v1::ClientCapabilities;
+use suyori_contracts::suyori::plugin::v1::AvailabilityState;
+use suyori_domain::playback::{CandidateAvailabilityState, ClientProfile, RankedCandidate};
+
+pub(super) fn profile(client_proto: &ClientCapabilities) -> ClientProfile {
+    ClientProfile {
+        direct_containers: client_proto
+            .direct_containers
+            .iter()
+            .map(|c| normalize_container(c))
+            .collect(),
+        video_codecs: client_proto
+            .video_codecs
+            .iter()
+            .map(|name| canonical_codec(name))
+            .collect(),
+        audio_codecs: client_proto
+            .audio_codecs
+            .iter()
+            .map(|name| canonical_codec(name))
+            .collect(),
+        subtitle_formats: client_proto.subtitle_formats.clone(),
+        hdr_profiles: if client_proto.hdr_profiles.is_empty() {
+            vec!["sdr".into()]
+        } else {
+            client_proto
+                .hdr_profiles
+                .iter()
+                .filter_map(|p| p.as_known())
+                .map(|hdr| hdr_name(hdr).to_string())
+                .collect()
+        },
+        max_height: client_proto.max_height,
+        supports_direct_redirect: client_proto.supports_direct_redirect,
+    }
+}
+
+pub(super) fn choices(ranked: &[RankedCandidate]) -> Vec<RankedStreamOption> {
+    ranked
+        .iter()
+        .map(|r| RankedStreamOption {
+            option_id: r.candidate.candidate_id.clone(),
+            release_title: r.candidate.title.clone(),
+            total_score: r.total_score,
+            badges: r.badges.clone(),
+            availability: EnumValue::from(match r.candidate.availability {
+                CandidateAvailabilityState::InstantCached => {
+                    AvailabilityState::AVAILABILITY_STATE_INSTANT_CACHED
+                }
+                CandidateAvailabilityState::OnDemandStreamable => {
+                    AvailabilityState::AVAILABILITY_STATE_ON_DEMAND_STREAMABLE
+                }
+                CandidateAvailabilityState::UncachedDownloadRequired => {
+                    AvailabilityState::AVAILABILITY_STATE_UNCACHED_DOWNLOAD_REQUIRED
+                }
+                CandidateAvailabilityState::Unavailable => {
+                    AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE
+                }
+            }),
+            predicted_mode: EnumValue::from(to_proto_delivery_mode(r.predicted_mode)),
+            size_bytes: r.candidate.size_bytes,
+            height: r.parsed.height,
+            video_codec: r.parsed.video_codec.clone(),
+            audio_codec: r.parsed.audio_codec.clone(),
+            hdr_profile: (r.parsed.hdr_profile != "sdr"
+                || r.candidate.title.to_ascii_lowercase().contains("sdr"))
+            .then(|| hdr_profile(&r.parsed.hdr_profile).into()),
+            audio_channels: r.parsed.audio_channels,
+            dual_audio: r.parsed.is_dual_audio.then_some(true),
+            ..Default::default()
+        })
+        .collect()
+}

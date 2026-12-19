@@ -37,7 +37,12 @@ pub(super) async fn storage_url(
         })
         .await
         .map_err(|_| ())?;
-    if !valid_url(&direct.url) {
+    if !valid_url(&direct.url)
+        || direct
+            .expires_at
+            .as_option()
+            .is_some_and(|t| t.seconds <= time::OffsetDateTime::now_utc().unix_timestamp())
+    {
         return Err(());
     }
     Ok(direct)
@@ -113,6 +118,10 @@ pub(super) async fn open(
         });
     }
     if !valid_url(&stream.stream_url)
+        || stream
+            .expires_at
+            .as_option()
+            .is_some_and(|t| t.seconds <= time::OffsetDateTime::now_utc().unix_timestamp())
         || ranking
             .max_size_bytes
             .is_some_and(|limit| stream.size_bytes > limit)

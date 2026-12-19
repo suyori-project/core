@@ -1,23 +1,24 @@
 //! Storage and source discovery. Signed URLs are requested only for the selected item.
-use std::collections::HashMap;
+mod remote;
+pub(super) use remote::remote;
+use std::collections::{HashMap, HashSet};
+use suyori_config::RankingProfileConfig;
 
-use super::helpers::{
-    match_sidecar_subtitles, match_storage_videos, option_id, protocol_name, safe_label,
-};
+use super::helpers::{match_sidecar_subtitles, match_storage_videos, option_id, safe_label};
 use crate::api::conversions::episode_to_proto;
 use crate::ops::to_proto_domain;
 use crate::registry::PluginRegistry;
 use crate::state::CoreState;
-use suyori_contracts::buffa::{EnumValue, MessageField};
+use suyori_contracts::buffa::EnumValue;
 use suyori_contracts::suyori::common::v1::{CanonicalRef, EpisodeRef, ExternalId, PageRequest};
 use suyori_contracts::suyori::plugin::v1::{
-    AnalyzeCandidatesRequest, AvailabilityState, CheckAvailabilityRequest,
-    GetStorageCapabilitiesRequest, IndexerPluginServiceClient, ListStorageItemsRequest,
-    ReleaseCandidate, ReleaseIntelligencePluginServiceClient, SearchByIdsRequest,
-    SourcePluginServiceClient, StorageItem, StoragePluginServiceClient,
+    GetStorageCapabilitiesRequest, ListStorageItemsRequest, ReleaseCandidate, StorageItem,
+    StoragePluginServiceClient,
 };
 use suyori_domain::media::{CanonicalEpisode, CanonicalMedia};
-use suyori_domain::playback::{CandidateAvailabilityState, CandidateInput, IntelSignal};
+use suyori_domain::playback::{
+    CandidateAvailabilityState, CandidateInput, FallbackDecisionRecord, IntelSignal,
+};
 
 pub(super) struct Refs {
     pub media: CanonicalRef,
@@ -63,6 +64,8 @@ pub(super) struct StorageMatch {
 pub(super) struct Candidates {
     pub inputs: Vec<CandidateInput>,
     pub signals: Vec<IntelSignal>,
+    pub diagnostics: Vec<FallbackDecisionRecord>,
+    pub acquisition_sources: HashSet<String>,
     pub storage: HashMap<String, StorageMatch>,
     pub releases: HashMap<String, (String, ReleaseCandidate)>,
 }
@@ -72,8 +75,12 @@ pub(super) async fn discover(
     media: &CanonicalMedia,
     episode: Option<&CanonicalEpisode>,
     refs: &Refs,
+    ranking: &RankingProfileConfig,
 ) -> Candidates {
-    let mut results = remote(state, refs).await;
+    let mut results = remote(state, refs, ranking, false).await;
+    if !allows(ranking, "storage_path") {
+        return results;
+    }
     for storage in state.plugins.by_category("storage") {
         let pid = &storage.config.id;
         let items = state
@@ -118,6 +125,7 @@ pub(super) async fn discover(
             })
             .await;
         let Ok((supports_range, items)) = items else {
+            results.reject("storage_listing", pid, "storage listing unavailable");
             continue;
         };
         for video in match_storage_videos(&items, media, episode) {
@@ -144,155 +152,13 @@ pub(super) async fn discover(
     results
 }
 
-pub(super) async fn remote(state: &CoreState, refs: &Refs) -> Candidates {
-    let mut candidates = Vec::new();
-    let mut release_candidates = HashMap::new();
-    let mut indexed_candidates: Vec<ReleaseCandidate> = Vec::new();
-    for indexer in state.plugins.by_category("indexer") {
-        let pid = indexer.config.id.clone();
-        let media_ref = refs.indexer.clone();
-        let ep_clone = refs.episode.clone();
-        if let Ok(found) = state
-            .plugins
-            .execute_guarded(&pid, |cfg| async move {
-                let http = PluginRegistry::http_client_for(&cfg)?;
-                let client = IndexerPluginServiceClient::new(http, cfg);
-                let resp = client
-                    .search_by_ids(SearchByIdsRequest {
-                        media: MessageField::some(media_ref),
-                        episode: ep_clone.map(MessageField::some).unwrap_or_default(),
-                        include_season_packs: true,
-                        max_results: 50,
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|_| "indexer search failed".to_string())?;
-                Ok(resp.into_view().to_owned_message().candidates)
-            })
-            .await
-        {
-            indexed_candidates.extend(found);
-        }
-    }
-
-    if !indexed_candidates.is_empty() {
-        for source_plugin in state.plugins.by_category("source") {
-            let spid = source_plugin.config.id.clone();
-            let cands_clone = indexed_candidates.clone();
-            let ep_clone = refs.episode.clone();
-            if let Ok(avails) = state
-                .plugins
-                .execute_guarded(&spid, |cfg| async move {
-                    let http = PluginRegistry::http_client_for(&cfg)?;
-                    let client = SourcePluginServiceClient::new(http, cfg);
-                    let resp = client
-                        .check_availability(CheckAvailabilityRequest {
-                            candidates: cands_clone,
-                            episode: ep_clone.map(MessageField::some).unwrap_or_default(),
-                            ..Default::default()
-                        })
-                        .await
-                        .map_err(|_| "source availability failed".to_string())?;
-                    Ok(resp.into_view().to_owned_message().items)
-                })
-                .await
-            {
-                let avail_map: HashMap<String, AvailabilityState> = avails
-                    .into_iter()
-                    .map(|a| {
-                        (
-                            a.candidate_id,
-                            a.state
-                                .as_known()
-                                .unwrap_or(AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE),
-                        )
-                    })
-                    .collect();
-                for cand in &indexed_candidates {
-                    let state_enum = avail_map
-                        .get(&cand.candidate_id)
-                        .copied()
-                        .unwrap_or(AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE);
-                    let mapped_avail = match state_enum {
-                        AvailabilityState::AVAILABILITY_STATE_INSTANT_CACHED => {
-                            CandidateAvailabilityState::InstantCached
-                        }
-                        AvailabilityState::AVAILABILITY_STATE_ON_DEMAND_STREAMABLE => {
-                            CandidateAvailabilityState::OnDemandStreamable
-                        }
-                        AvailabilityState::AVAILABILITY_STATE_UNCACHED_DOWNLOAD_REQUIRED => {
-                            CandidateAvailabilityState::UncachedDownloadRequired
-                        }
-                        _ => CandidateAvailabilityState::Unavailable,
-                    };
-                    let key = option_id("source", &spid, &cand.candidate_id);
-                    candidates.push(CandidateInput {
-                        candidate_id: key.clone(),
-                        title: safe_label(&cand.title),
-                        protocol: protocol_name(cand.protocol).into(),
-                        size_bytes: cand.size_bytes,
-                        availability: mapped_avail,
-                        source_plugin_id: spid.clone(),
-                    });
-                    release_candidates.insert(key, (spid.clone(), cand.clone()));
-                }
-            }
-        }
-    }
-
-    // 3. Collect release intelligence signals (best-effort).
-    let mut intel_signals: Vec<IntelSignal> = Vec::new();
-    if !indexed_candidates.is_empty() {
-        for intel in state.plugins.by_category("release_intelligence") {
-            let ipid = intel.config.id.clone();
-            let cands_clone = indexed_candidates.clone();
-            let media_ref = refs.media.clone();
-            let ep_clone = refs.episode.clone();
-            if let Ok(sigs) = state
-                .plugins
-                .execute_guarded(&ipid, |cfg| async move {
-                    let http = PluginRegistry::http_client_for(&cfg)?;
-                    let client = ReleaseIntelligencePluginServiceClient::new(http, cfg);
-                    let resp = client
-                        .analyze_candidates(AnalyzeCandidatesRequest {
-                            media: MessageField::some(media_ref),
-                            episode: ep_clone.map(MessageField::some).unwrap_or_default(),
-                            candidates: cands_clone,
-                            ..Default::default()
-                        })
-                        .await
-                        .map_err(|_| "release intelligence failed".to_string())?;
-                    Ok(resp.into_view().to_owned_message().signals)
-                })
-                .await
-            {
-                for s in sigs {
-                    for (key, (_, candidate)) in &release_candidates {
-                        if candidate.candidate_id == s.candidate_id {
-                            intel_signals.push(IntelSignal {
-                                candidate_id: key.clone(),
-                                signal_key: s.signal_key.clone(),
-                                score_delta_hint: s.score_delta_hint,
-                                badges: s
-                                    .badges
-                                    .iter()
-                                    .map(|b| safe_label(b))
-                                    .filter(|b| !b.is_empty())
-                                    .collect(),
-                            });
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    Candidates {
-        inputs: candidates,
-        signals: intel_signals,
-        releases: release_candidates,
-        ..Default::default()
-    }
+fn allows(ranking: &RankingProfileConfig, protocol: &str) -> bool {
+    protocol != "unknown"
+        && (ranking.allowed_protocols.is_empty()
+            || ranking
+                .allowed_protocols
+                .iter()
+                .any(|name| name == protocol))
 }
 
 pub(super) fn build_indexer_canonical_ref(
@@ -315,5 +181,16 @@ pub(super) fn build_indexer_canonical_ref(
         domain: EnumValue::from(to_proto_domain(media.domain)),
         external_ids,
         ..Default::default()
+    }
+}
+
+impl Candidates {
+    fn reject(&mut self, step: &str, id: &str, reason: &str) {
+        self.diagnostics.push(FallbackDecisionRecord {
+            step: step.into(),
+            candidate_id: id.to_owned(),
+            outcome: "rejected".into(),
+            reason: reason.into(),
+        });
     }
 }

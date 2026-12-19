@@ -151,6 +151,7 @@ impl DataStore {
 
 fn delivery_mode_str(mode: DeliveryMode) -> &'static str {
     match mode {
+        DeliveryMode::Unavailable => "unavailable",
         DeliveryMode::DirectRedirect => "direct_redirect",
         DeliveryMode::DirectStream => "direct_stream",
         DeliveryMode::LosslessRemux => "lossless_remux",
@@ -165,6 +166,7 @@ fn parse_delivery_mode(raw: &str) -> DeliveryMode {
         "lossless_remux" => DeliveryMode::LosslessRemux,
         "audio_transcode" => DeliveryMode::AudioTranscode,
         "video_transcode" => DeliveryMode::VideoTranscode,
-        _ => DeliveryMode::DirectStream,
+        "direct_stream" => DeliveryMode::DirectStream,
+        _ => DeliveryMode::Unavailable,
     }
 }

@@ -1,6 +1,9 @@
 //! Choose direct delivery or open a real transform on a compatible worker.
 
+mod assets;
+use assets::assets;
 use suyori_config::DeliveryPolicyConfig;
+use suyori_contracts::suyori::api::v1::ResolvePlaybackResponse;
 use suyori_contracts::suyori::common::v1::{
     ClientCapabilities, DeliveryMode as WireMode, HardwareAccelKind as Accel, HdrProfile,
 };
@@ -44,7 +47,14 @@ impl Delivery<'_> {
         source: &MediaStreamDescriptor,
         resources: &mut Resources,
         decisions: &mut Vec<FallbackDecisionRecord>,
-    ) -> Result<(MediaStreamDescriptor, FallbackTraceRecord), String> {
+    ) -> Result<
+        (
+            MediaStreamDescriptor,
+            FallbackTraceRecord,
+            ResolvePlaybackResponse,
+        ),
+        String,
+    > {
         let spec = self.spec(source);
         let err = match negotiate_delivery(
             &spec,
@@ -57,7 +67,7 @@ impl Delivery<'_> {
             Ok(trace) => {
                 let mut direct = source.clone();
                 direct.delivery_mode = to_proto_delivery_mode(trace.selected_mode).into();
-                return Ok((direct, trace));
+                return Ok((direct, trace, ResolvePlaybackResponse::default()));
             }
             Err(e) => e,
         };
@@ -141,7 +151,12 @@ impl Delivery<'_> {
                 outcome: "selected".into(),
                 reason: format!("worker opened {mode:?} output"),
             });
-            return Ok((stream, trace));
+            let Some(assets) = assets(response, plugin, &stream.stream_url, &source.stream_url)
+            else {
+                decisions.push(reject("invalid worker assets"));
+                return Err("worker returned invalid media assets".into());
+            };
+            return Ok((stream, trace, assets));
         }
         Err("no configured worker could deliver this stream under the current policy".into())
     }
@@ -246,7 +261,18 @@ fn validated(
         _ => false,
     };
     let output = response.output_stream.as_option()?;
-    if !allowed
+    let loses_hdr = limits.preserve_hdr_metadata
+        && source
+            .hdr_profile
+            .as_known()
+            .is_some_and(|h| hdr_name(h) != "sdr")
+        && source.hdr_profile != output.hdr_profile;
+    if loses_hdr
+        || !allowed
+        || output
+            .expires_at
+            .as_option()
+            .is_some_and(|t| t.seconds <= OffsetDateTime::now_utc().unix_timestamp())
         || response.transform_session_id.trim().is_empty()
         || output.session_id != response.transform_session_id
         || output.delivery_mode != response.active_mode
@@ -314,7 +340,7 @@ pub(super) fn hdr_name(hdr: HdrProfile) -> &'static str {
         HdrProfile::HDR_PROFILE_HDR10_PLUS => "hdr10_plus",
         HdrProfile::HDR_PROFILE_DOLBY_VISION => "dolby_vision",
         HdrProfile::HDR_PROFILE_HLG => "hlg",
-        _ => "sdr",
+        HdrProfile::HDR_PROFILE_SDR | HdrProfile::HDR_PROFILE_UNSPECIFIED => "sdr",
     }
 }
 

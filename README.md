@@ -14,6 +14,12 @@ Core server for [Suyori](https://github.com/suyori-project), licensed under `AGP
 
 Core tries direct playback first. For incompatible streams, configure a [worker](https://github.com/suyori-project/worker-ffmpeg) in `plugins` with `categories: [playback_transform]`. Its `timeout_ms` must cover probing and startup. Allow the source origin on the worker and set a worker public base URL the player can reach. A delivery policy can permit remuxing, audio conversion and video conversion independently. A worker must advertise each required preservation capability. Clients must call `StopPlaybackSession` when finished to release the source and worker.
 
+The [configuration example](https://github.com/suyori-project/contracts/blob/main/examples/v1/config.example.yaml) shows role defaults, `profile_policy_overrides` keyed by profile UUID, and ordered `client_variants`. An explicit profile binding replaces the corresponding role default. Multiple assigned roles share the strictest limits. Unbound profiles use the policy named `default`, a single configured policy, or the shared limits of all policies if there is no default. The first matching client variant may narrow those limits. A disjoint protocol selection denies playback.
+
+`ResolvePlayback` returns ranked `alternative_options`, including the active `selected_option_id`. Pass an opaque `preferred_option_id` to try that choice first. Core releases unsuccessful sessions before trying the next ranked option. A transformed stream may include chapters, a preview sheet and signed subtitle and font URLs on the worker origin. For tracks without a URL, call `FetchSubtitle`.
+
+Setting `prewarm_threshold_percent` enables one best-effort hint for the next regular episode. Include the active playback session ID, profile, media and episode in progress reports. A source must advertise prewarming for the selected protocol. The current profile and client restrictions still apply, and stopping playback releases temporary reservations.
+
 For Watch Together, create or join a room through `WatchTogetherService` before connecting to `/ws/watch-together/{room_id}?profile_id={profile_id}`. Set `server.cors_allowed_origins` to the exact browser origins. Browser connections use the session cookie. Native clients can send a bearer header. Send one ProtoJSON `WatchTogetherEnvelope` per text frame. The server sends an initial snapshot, then revisioned events. The host sends sync requests using the last observed revision. Multiple replicas require shared PostgreSQL event and presence backends.
 
 ## Building and Testing
@@ -24,11 +30,12 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-The Linux integration suite runs two Core containers, PostgreSQL with TLS, a plugin runner and a transform worker. It uses loopback host networking and needs Docker, Python 3.11+ with `websockets` 15+, OpenSSL, FFmpeg with libass, and a system font. Run it from the repository root with the Rust toolchain available.
+The Linux integration suite runs two Core containers, PostgreSQL with TLS, a plugin runner and a transform worker. It uses loopback host networking and needs Docker, Python 3.11+ with `websockets` 15+, OpenSSL, FFmpeg with libass, x264 and x265, Fontconfig, and DejaVu Sans. Run it from the repository root with the Rust toolchain available.
 
 ```bash
 docker build -t suyori-core:test .
 python3 tests/container/run.py
+python3 tests/container/features.py
 ```
 
 For Podman, set `CONTAINER_ENGINE=podman` and `CORE_IMAGE` to the local image name.

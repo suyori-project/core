@@ -69,10 +69,7 @@ pub fn negotiate_delivery(
             step: "direct_play".into(),
             candidate_id: stream.source_plugin_id.clone(),
             outcome: "selected".into(),
-            reason: format!(
-                "client direct-plays {}/{}/{} ({})",
-                stream.container, stream.video_codec, stream.audio_codec, stream.hdr_profile
-            ),
+            reason: "client supports container, codecs, resolution and HDR profile".into(),
         });
         return Ok(FallbackTraceRecord {
             trace_id: Uuid::now_v7(),
@@ -130,7 +127,7 @@ pub fn negotiate_delivery(
                 step: "remux".into(),
                 candidate_id: w.plugin_id.clone(),
                 outcome: "selected".into(),
-                reason: format!("lossless container remux from `{}`", stream.container),
+                reason: "lossless container remux".into(),
             });
             return Ok(FallbackTraceRecord {
                 trace_id: Uuid::now_v7(),

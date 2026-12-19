@@ -24,13 +24,15 @@ jobs:
       - name: Install media and WebSocket test clients
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg openssl fonts-dejavu-core python3-venv
+          sudo apt-get install -y ffmpeg openssl fontconfig fonts-dejavu-core python3-venv
           python3 -m venv "$RUNNER_TEMP/core-tests"
           "$RUNNER_TEMP/core-tests/bin/pip" install websockets==15.0.1
       - name: Build the Core release image
         run: docker build -t suyori-core:test .
       - name: Test PostgreSQL TLS persistence, auth, media delivery and multi-replica sync
-        run: '"$RUNNER_TEMP/core-tests/bin/python" tests/container/run.py'
+        run: |
+          "$RUNNER_TEMP/core-tests/bin/python" tests/container/run.py
+          "$RUNNER_TEMP/core-tests/bin/python" tests/container/features.py
 
   hygiene:
     uses: suyori-project/.github/.github/workflows/reusable-public-hygiene.yml@main

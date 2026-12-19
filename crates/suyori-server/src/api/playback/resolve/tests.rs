@@ -1,10 +1,15 @@
+use super::failover::record_negotiation_failure;
 use super::*;
 use crate::api::playback::discovery::build_indexer_canonical_ref;
 use crate::ops::to_proto_domain;
+use suyori_contracts::buffa::EnumValue;
 use suyori_contracts::suyori::common::v1::ExternalId;
 use suyori_domain::media::CanonicalMedia;
 use suyori_domain::media::{AnimeFormat, MediaDomain, ReleaseStatus};
 use suyori_domain::playback::CandidateInput;
+use suyori_domain::playback::{
+    CandidateAvailabilityState, ClientProfile, RankedCandidate, StreamSpec,
+};
 
 fn sample_media(primary_title: &str) -> CanonicalMedia {
     CanonicalMedia {
@@ -145,33 +150,27 @@ fn negotiation_failure_trace_preserves_prior_decisions_and_mismatch_without_urls
         max_height: 1080,
         supports_direct_redirect: true,
     };
-    let prior = vec![FallbackDecisionRecord {
+    let mut decisions = vec![FallbackDecisionRecord {
         step: "ranking".into(),
         candidate_id: "cand-1".into(),
         outcome: "accepted".into(),
         reason: "scored 440 (predicted LosslessRemux)".into(),
     }];
 
-    let trace = build_negotiation_failure_trace(
+    record_negotiation_failure(
         &spec,
         &client,
-        DeliveryMode::LosslessRemux,
-        prior,
+        &mut decisions,
         "stream requires remux/transcode but no playback_transform worker is configured",
-        OffsetDateTime::now_utc(),
     );
 
-    assert_eq!(trace.selected_source_plugin_id, "source_mock");
-    assert_eq!(trace.decisions.len(), 3);
-    assert_eq!(trace.decisions[0].step, "ranking");
-    assert_eq!(trace.decisions[1].step, "direct_play");
-    assert!(trace.decisions[1].reason.contains("container_ok=false"));
-    assert!(trace.decisions[1].reason.contains("video_ok=true"));
-    assert_eq!(trace.decisions[2].step, "negotiation");
-    assert_eq!(trace.decisions[2].outcome, "rejected");
-    assert!(
-        trace.decisions[2]
-            .reason
-            .contains("no playback_transform worker")
-    );
+    assert_eq!(decisions[1].candidate_id, "source_mock");
+    assert_eq!(decisions.len(), 3);
+    assert_eq!(decisions[0].step, "ranking");
+    assert_eq!(decisions[1].step, "direct_play");
+    assert!(decisions[1].reason.contains("container_ok=false"));
+    assert!(decisions[1].reason.contains("video_ok=true"));
+    assert_eq!(decisions[2].step, "negotiation");
+    assert_eq!(decisions[2].outcome, "rejected");
+    assert!(decisions[2].reason.contains("no playback_transform worker"));
 }
