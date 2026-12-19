@@ -14,8 +14,8 @@ use crate::state::CoreState;
 use crate::store::WatchedEpisodeRecord;
 
 use super::super::conversions::proto_ts_to_offset;
-use super::super::sync_runtime::push_single_entry_best_effort;
 use super::helpers::parse_uuid;
+use crate::store::library_write::{Clears, LibraryEdit};
 
 const AUTO_WATCH_COMPLETION_RATIO: f64 = 0.85;
 
@@ -37,24 +37,6 @@ pub(super) async fn report_playback_progress_impl(
             "invalid position or duration",
         ));
     }
-    let key = req.idempotency_key.trim();
-    if !key.is_empty()
-        && !state
-            .store
-            .claim_idempotency_key(&format!(
-                "playback:{}:{}",
-                profile.profile_id,
-                hex::encode(crate::store::hash_token(key))
-            ))
-            .await
-            .map_err(|e| ConnectError::internal(format!("idempotency check failed: {e}")))?
-    {
-        return Ok(Response::new(ReportPlaybackProgressResponse {
-            auto_marked_watched: false,
-            ..Default::default()
-        }));
-    }
-
     let media = state
         .store
         .get_media(media_id)
@@ -72,6 +54,7 @@ pub(super) async fn report_playback_progress_impl(
         && (req.position_seconds / req.duration_seconds) >= AUTO_WATCH_COMPLETION_RATIO;
 
     let mut episode_number_watched: Option<u32> = None;
+    let mut event = None;
     if let Some(raw_ep) = req
         .canonical_episode_id
         .as_deref()
@@ -90,45 +73,56 @@ pub(super) async fn report_playback_progress_impl(
                 ConnectError::invalid_argument("episode does not belong to this media")
             })?;
         episode_number_watched = Some(ep.episode_number);
-        state
-            .store
-            .upsert_watched_episode(WatchedEpisodeRecord {
-                profile_id: profile.profile_id,
-                canonical_media_id: media_id,
-                canonical_episode_id: ep_id,
-                position_seconds: req.position_seconds,
-                duration_seconds: req.duration_seconds,
-                completed,
-                watched_at: now,
-            })
+        event = Some(WatchedEpisodeRecord {
+            profile_id: profile.profile_id,
+            canonical_media_id: media_id,
+            canonical_episode_id: ep_id,
+            position_seconds: req.position_seconds,
+            duration_seconds: req.duration_seconds,
+            completed,
+            watched_at: now,
+        });
+    }
+
+    let mut edit = LibraryEdit::begin(
+        state,
+        caller.user_id,
+        profile.profile_id,
+        &media,
+        "playback",
+        &req.idempotency_key,
+    )
+    .await
+    .map_err(|_| ConnectError::internal("progress edit failed"))?;
+    if edit.replayed {
+        return Ok(Response::new(ReportPlaybackProgressResponse {
+            auto_marked_watched: false,
+            ..Default::default()
+        }));
+    }
+    if let Some(rec) = event {
+        edit.watched(rec)
             .await
             .map_err(|_| ConnectError::internal("episode progress write failed"))?;
     }
-
-    let mut entry = state
-        .store
-        .get_library_entry(profile.profile_id, media_id)
-        .await
-        .map_err(|e| ConnectError::internal(format!("get_library_entry failed: {e}")))?
-        .unwrap_or(LibraryEntryState {
-            status: WatchStatus::Watching,
-            progress_count: 0,
-            rewatch_count: 0,
-            score_normalized: None,
-            started_at: Some(now),
-            completed_at: None,
-            notes: String::new(),
-            is_private: false,
-            custom_lists: Vec::new(),
-            updated_at: now,
-        });
+    let mut entry = edit.current.clone().unwrap_or(LibraryEntryState {
+        status: WatchStatus::Watching,
+        progress_count: 0,
+        rewatch_count: 0,
+        score_normalized: None,
+        started_at: Some(now),
+        completed_at: None,
+        notes: String::new(),
+        is_private: false,
+        custom_lists: Vec::new(),
+        updated_at: now,
+    });
 
     if completed {
-        let completed_count = state
-            .store
-            .count_completed_episodes(profile.profile_id, media_id)
+        let completed_count = edit
+            .completed_count()
             .await
-            .unwrap_or(1);
+            .map_err(|_| ConnectError::internal("watch count failed"))?;
         let next_progress = episode_number_watched
             .unwrap_or(completed_count.max(1))
             .max(completed_count);
@@ -146,27 +140,11 @@ pub(super) async fn report_playback_progress_impl(
         entry.status = WatchStatus::Watching;
         entry.started_at.get_or_insert(now);
     }
-    entry.updated_at = now;
-
-    state
-        .store
-        .upsert_library_entry(profile.profile_id, media_id, entry.clone(), Some(now))
+    entry.updated_at = entry.updated_at.max(now);
+    edit.save(Some(&entry), Some(now), completed.then(Clears::default))
         .await
-        .map_err(|e| ConnectError::internal(format!("upsert_library_entry failed: {e}")))?;
-
+        .map_err(|_| ConnectError::internal("progress write failed"))?;
     super::prewarm::on_progress(state, caller.user_id, profile.profile_id, media_id, &req);
-    if completed {
-        push_single_entry_best_effort(
-            state,
-            profile.profile_id,
-            &media,
-            &entry,
-            false,
-            false,
-            false,
-        )
-        .await;
-    }
 
     Ok(Response::new(ReportPlaybackProgressResponse {
         auto_marked_watched: completed,

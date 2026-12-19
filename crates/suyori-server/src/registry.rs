@@ -1,6 +1,8 @@
 //! Resilient out-of-process ConnectRPC plugin registry with per-plugin circuit breakers,
 //! concurrency bulkheads, deadline enforcement, and health/rate-limit tracking (ADR-0001).
 
+mod probe;
+
 use std::collections::BTreeMap;
 use std::future::Future;
 use std::sync::Arc;
@@ -14,10 +16,7 @@ use suyori_contracts::connectrpc::Protocol;
 use suyori_contracts::connectrpc::client::{ClientConfig, HttpClient};
 use suyori_contracts::suyori::common::v1::{CircuitBreakerState, HealthState};
 use suyori_contracts::suyori::ops::v1::PluginStatusRecord;
-use suyori_contracts::suyori::plugin::v1::{
-    GetManifestRequest, GetRateLimitStatusRequest, HealthCheckRequest, PluginCategory,
-    PluginManifest, PluginServiceClient, RateLimitBucket,
-};
+use suyori_contracts::suyori::plugin::v1::{PluginCategory, PluginManifest, RateLimitBucket};
 use suyori_plugin_sdk::build_http_client;
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -254,6 +253,18 @@ impl PluginRegistry {
     where
         F: Future<Output = Result<T, String>>,
     {
+        self.recorded_call(plugin_id, op, |_, _| true).await
+    }
+
+    async fn recorded_call<F, T>(
+        &self,
+        plugin_id: &str,
+        op: impl FnOnce(ClientConfig) -> F,
+        record: impl FnOnce(&T, &mut PluginRuntimeState) -> bool,
+    ) -> Result<T, PluginCallError>
+    where
+        F: Future<Output = Result<T, String>>,
+    {
         let entry = self.get(plugin_id)?;
         let now_inst = Instant::now();
         {
@@ -281,84 +292,25 @@ impl PluginRegistry {
 
         let mut rt = entry.runtime.write().await;
         rt.total_requests = rt.total_requests.saturating_add(1);
-        match &result {
-            Ok(_) => {
-                rt.breaker.record_success();
+        let accepted = match &result {
+            Ok(value) => record(value, &mut rt),
+            Err(_) => {
+                rt.last_error = "plugin operation failed".to_owned();
+                rt.health = HealthState::HEALTH_STATE_UNHEALTHY;
+                false
+            }
+        };
+        if accepted {
+            rt.breaker.record_success();
+            if rt.health == HealthState::HEALTH_STATE_HEALTHY {
                 rt.last_error.clear();
             }
-            Err(err) => {
-                self.metrics.plugin_errors_total.inc();
-                rt.total_errors = rt.total_errors.saturating_add(1);
-                rt.breaker.record_failure(Instant::now());
-                rt.last_error = err.to_string();
-                rt.health = HealthState::HEALTH_STATE_UNHEALTHY;
-            }
+        } else {
+            self.metrics.plugin_errors_total.inc();
+            rt.total_errors = rt.total_errors.saturating_add(1);
+            rt.breaker.record_failure(Instant::now());
         }
-
         result
-    }
-
-    /// Probe one plugin's `PluginService` (`GetManifest`, `HealthCheck`, `GetRateLimitStatus`).
-    pub async fn probe_plugin(&self, plugin_id: &str) -> Result<(), PluginCallError> {
-        let entry = self.get(plugin_id)?;
-        let (manifest, health_state, health_msg, rate_limits) = self
-            .execute_guarded(plugin_id, |cfg| async move {
-                let http = build_http_client(cfg.base_uri()).map_err(|e| e.to_string())?;
-                let client = PluginServiceClient::new(http, cfg);
-                let manifest = client
-                    .get_manifest(GetManifestRequest::default())
-                    .await
-                    .map_err(|e| format!("GetManifest: {e}"))?
-                    .into_view()
-                    .to_owned_message()
-                    .manifest
-                    .into_option();
-                let health = client
-                    .health_check(HealthCheckRequest::default())
-                    .await
-                    .map_err(|e| format!("HealthCheck: {e}"))?
-                    .into_view()
-                    .to_owned_message();
-                let limits = client
-                    .get_rate_limit_status(GetRateLimitStatusRequest::default())
-                    .await
-                    .map_err(|e| format!("GetRateLimitStatus: {e}"))?
-                    .into_view()
-                    .to_owned_message()
-                    .buckets;
-                Ok((
-                    manifest,
-                    health
-                        .state
-                        .as_known()
-                        .unwrap_or(HealthState::HEALTH_STATE_DEGRADED),
-                    health.message,
-                    limits,
-                ))
-            })
-            .await?;
-
-        let mut rt = entry.runtime.write().await;
-        if let Some(m) = manifest {
-            rt.manifest = Some(m);
-        }
-        rt.health = health_state;
-        rt.rate_limits = rate_limits;
-        rt.last_checked_at = Some(OffsetDateTime::now_utc());
-        if health_state != HealthState::HEALTH_STATE_HEALTHY {
-            rt.last_error = health_msg;
-        }
-        Ok(())
-    }
-
-    /// Probe all registered enabled plugins sequentially/best-effort without aborting startup.
-    pub async fn probe_all(&self) {
-        let ids: Vec<String> = self.entries.keys().cloned().collect();
-        for id in ids {
-            if let Err(err) = self.probe_plugin(&id).await {
-                tracing::warn!(plugin_id = %id, error = %err, "plugin health probe failed");
-            }
-        }
     }
 
     /// Collect all plugin statuses for `OpsService.ListPluginStatuses`.

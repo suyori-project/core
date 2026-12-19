@@ -21,7 +21,7 @@ RUNNER = os.environ.get(
 )
 WORKER = os.environ.get(
     "WORKER_IMAGE",
-    "ghcr.io/suyori-project/worker-ffmpeg@sha256:dbe65412de7c15e3e3fd26039141e7b0f580328490cdbc377d52d9b6106213b3",
+    "ghcr.io/suyori-project/worker-ffmpeg@sha256:592db43579d73785a0d9d1e0db641c5bd0ca39cb7ce3a3ca420c7a99cd88d71c",
 )
 ORIGIN = "https://player.example.org"
 

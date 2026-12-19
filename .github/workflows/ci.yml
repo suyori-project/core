@@ -33,6 +33,7 @@ jobs:
         run: |
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/run.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/features.py
+          "$RUNNER_TEMP/core-tests/bin/python" tests/container/runtime.py
 
   hygiene:
     uses: suyori-project/.github/.github/workflows/reusable-public-hygiene.yml@main

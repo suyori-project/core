@@ -1,35 +1,32 @@
 //! Live tracker synchronization runtime (`SyncNow` + 3-way reconciliation).
 
+mod delivery;
+pub(crate) use delivery::deliver_one;
 mod ingest;
 mod ingest_rpc;
 mod tracker_io;
 
 pub use ingest::{resolve_or_ingest_media, resolve_or_ingest_media_batch};
-pub use tracker_io::{delete_single_entry_best_effort, push_single_entry_best_effort};
 
-use std::collections::{BTreeSet, HashMap, HashSet};
-
-use suyori_contracts::buffa::{EnumValue, MessageField};
-use suyori_contracts::suyori::common::v1::ExternalId;
+mod delta;
+use std::collections::{BTreeSet, HashMap};
+use suyori_config::TrackerSyncConfig;
+use suyori_contracts::buffa::MessageField;
 use suyori_contracts::suyori::plugin::v1::{
-    DeleteRemoteEntriesRequest, GetLibraryCapabilitiesRequest, LibraryPluginServiceClient,
-    ListRemoteDeltaRequest, RemoteLibraryEntry, TrackerAuthContext, UpsertRemoteEntriesRequest,
+    GetLibraryCapabilitiesRequest, LibraryPluginServiceClient, TrackerAuthContext,
 };
-use suyori_domain::media::{CanonicalMedia, MediaDomain};
-use suyori_domain::sync::{LibraryEntryState, TrackerCapabilities, reconcile_entry};
+use suyori_domain::media::MediaDomain;
+use suyori_domain::sync::{entry_semantically_eq, reconcile_entry};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::ops::to_proto_domain;
 use crate::registry::{PluginRegistry, chrono_to_proto_ts};
+use crate::runtime::with_tracker;
 use crate::state::CoreState;
+use crate::store::reconcile_pg::{Applied, Baseline, LocalChange, Reconciliation};
 use crate::store::{OpenSyncConflict, StoredTrackerLink, SyncSnapshotRecord, TrackerTokenSecret};
 
-use self::tracker_io::{
-    build_reconcile_policy, build_remote_entry_payload, find_provider_external_id,
-    remote_entry_to_state,
-};
-use super::conversions::{proto_domain_to_domain, proto_watch_status_to_domain};
+use self::tracker_io::{build_reconcile_policy, find_provider_external_id};
 
 /// Outcome counters from executing a live tracker sync pass.
 #[derive(Debug, Default, Clone)]
@@ -81,395 +78,233 @@ pub async fn sync_profile_trackers(
     pull_remote: bool,
     push_local: bool,
 ) -> Result<SyncRunSummary, String> {
-    let links = state.store.list_stored_tracker_links(profile_id).await?;
     let mut summary = SyncRunSummary::default();
-
-    for link in links {
-        if let Some(filter) = target_plugin_id
-            && !filter.trim().is_empty()
-            && link.plugin_id != filter.trim()
-        {
+    for binding in &state.effective_config.config.library_sync.trackers {
+        let plugin = &binding.plugin_id;
+        if target_plugin_id.is_some_and(|p| !p.trim().is_empty() && p.trim() != plugin) {
             continue;
         }
-        let sub = sync_single_tracker(state, &link, pull_remote, push_local).await?;
+        let sub = with_tracker(state, profile_id, plugin, async {
+            let Some(link) = state
+                .store
+                .list_stored_tracker_links(profile_id)
+                .await?
+                .into_iter()
+                .find(|l| l.plugin_id == *plugin)
+            else {
+                return Ok(SyncRunSummary::default());
+            };
+            sync_single_tracker(state, &link, binding, pull_remote, push_local).await
+        })
+        .await?;
         summary.imported += sub.imported;
         summary.updated += sub.updated;
         summary.deleted += sub.deleted;
         summary.pushed += sub.pushed;
         summary.conflicts += sub.conflicts;
     }
-
     Ok(summary)
 }
 
 async fn sync_single_tracker(
     state: &CoreState,
     link: &StoredTrackerLink,
+    binding: &TrackerSyncConfig,
     pull_remote: bool,
     push_local: bool,
 ) -> Result<SyncRunSummary, String> {
     let auth = decrypt_tracker_auth(state, link)?;
-    let plugin_id = link.plugin_id.clone();
-
-    let cfg_binding = state
-        .effective_config
-        .config
-        .library_sync
-        .trackers
+    let plugin_id = &link.plugin_id;
+    let policy = build_reconcile_policy(Some(binding));
+    let domains = binding
+        .domains
         .iter()
-        .find(|t| t.plugin_id == plugin_id);
-    let policy = build_reconcile_policy(cfg_binding);
-    let domains: Vec<MediaDomain> = cfg_binding
-        .map(|t| {
-            t.domains
-                .iter()
-                .filter_map(|d| MediaDomain::parse(d).ok())
-                .collect()
-        })
-        .filter(|v: &Vec<MediaDomain>| !v.is_empty())
-        .unwrap_or_else(|| vec![MediaDomain::Anime]);
-
+        .map(|d| MediaDomain::parse(d).map_err(|_| "invalid tracker domain"))
+        .collect::<Result<BTreeSet<_>, _>>()?;
     let caps_proto = state
         .plugins
-        .execute_guarded(&plugin_id, |cfg| async move {
+        .execute_guarded(plugin_id, |cfg| async move {
             let http = PluginRegistry::http_client_for(&cfg)?;
             let client = LibraryPluginServiceClient::new(http, cfg);
-            let resp = client
+            client
                 .get_library_capabilities(GetLibraryCapabilitiesRequest::default())
                 .await
-                .map_err(|e| e.to_string())?;
-            Ok(resp
+                .map_err(|_| "tracker capabilities unavailable")?
                 .into_view()
                 .to_owned_message()
                 .capabilities
-                .into_option())
+                .into_option()
+                .ok_or_else(|| "missing tracker capabilities".into())
         })
         .await
-        .map_err(|e| format!("GetLibraryCapabilities failed: {e}"))?
-        .unwrap_or_default();
-
-    let caps = TrackerCapabilities {
-        supported_domains: caps_proto
-            .supported_domains
-            .iter()
-            .filter_map(|d| proto_domain_to_domain(*d))
-            .collect(),
-        supported_statuses: caps_proto
-            .supported_statuses
-            .iter()
-            .filter_map(|s| proto_watch_status_to_domain(*s))
-            .collect(),
-        supports_pull: caps_proto.supports_pull,
-        supports_push: caps_proto.supports_push,
-        supports_rewatch_count: caps_proto.supports_rewatch_count,
-        supports_notes: caps_proto.supports_notes,
-        supports_custom_lists: caps_proto.supports_custom_lists,
-        supports_private_flag: caps_proto.supports_private_flag,
-        score_max: caps_proto.score_max,
-        score_step: caps_proto.score_step,
-    };
-
+        .map_err(|_| "tracker capabilities unavailable")?;
+    let caps = tracker_io::tracker_capabilities(&caps_proto);
+    let pull = pull_remote && binding.sync_role != "push_only" && caps.supports_pull;
+    let push = push_local && binding.sync_role != "pull_only" && caps.supports_push;
     let now = OffsetDateTime::now_utc();
     let mut summary = SyncRunSummary::default();
-    let mut latest_cursor = link.last_watermark.clone();
-    let existing_snaps = state
+    let mut cursor = None;
+    let single_domain = domains.len() == 1;
+    let snapshots = state
         .store
-        .list_sync_snapshots(link.profile_id, &plugin_id)
+        .list_sync_snapshots(link.profile_id, plugin_id)
         .await?;
 
     for domain in domains {
-        if !caps.supported_domains.is_empty() && !caps.supported_domains.contains(&domain) {
+        if !caps.supported_domains.contains(&domain) {
             continue;
         }
-
-        let mut remote_by_media: HashMap<
-            Uuid,
-            (ExternalId, RemoteLibraryEntry, LibraryEntryState),
-        > = HashMap::new();
-        let mut explicit_deleted: HashSet<Uuid> = HashSet::new();
-        let mut is_full_snapshot = false;
-
-        if pull_remote && caps.supports_pull {
-            let mut page_token = String::new();
-            for _page in 0..64 {
-                let auth_clone = auth.clone();
-                let since_cursor = link.last_watermark.clone().unwrap_or_default();
-                let dom_proto = to_proto_domain(domain);
-                let token_clone = page_token.clone();
-
-                let delta = state
-                    .plugins
-                    .execute_guarded(&plugin_id, |cfg| async move {
-                        let http = PluginRegistry::http_client_for(&cfg)?;
-                        let client = LibraryPluginServiceClient::new(http, cfg);
-                        let resp = client
-                            .list_remote_delta(ListRemoteDeltaRequest {
-                                auth: MessageField::some(auth_clone),
-                                domain: EnumValue::from(dom_proto),
-                                since_cursor,
-                                page_token: token_clone,
-                                ..Default::default()
-                            })
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        Ok(resp.into_view().to_owned_message())
-                    })
-                    .await
-                    .map_err(|e| format!("ListRemoteDelta failed: {e}"))?;
-
-                if delta.is_full_snapshot {
-                    is_full_snapshot = true;
-                }
-                if !delta.next_cursor.trim().is_empty() {
-                    latest_cursor = Some(delta.next_cursor);
-                }
-
-                let page_entries: Vec<(ExternalId, RemoteLibraryEntry)> = delta
-                    .upserted
-                    .into_iter()
-                    .filter_map(|rem| {
-                        let ext_id = rem.external_id.as_option().cloned()?;
-                        Some((ext_id, rem))
-                    })
-                    .collect();
-                let page_ext_ids: Vec<ExternalId> =
-                    page_entries.iter().map(|(ext, _)| ext.clone()).collect();
-                let resolved_ids =
-                    resolve_or_ingest_media_batch(state, domain, &page_ext_ids).await?;
-
-                for (ext_id, rem) in page_entries {
-                    let key = (ext_id.provider.to_ascii_lowercase(), ext_id.value.clone());
-                    let Some(&media_id) = resolved_ids.get(&key) else {
-                        continue;
-                    };
-                    let rem_state = remote_entry_to_state(&rem, now);
-                    remote_by_media.insert(media_id, (ext_id, rem, rem_state));
-                }
-
-                for del_ext in delta.deleted {
-                    if let Ok(Some(mid)) = state
-                        .store
-                        .find_media_by_external_id(
-                            &del_ext.provider.to_ascii_lowercase(),
-                            domain,
-                            &del_ext.value,
-                        )
-                        .await
-                    {
-                        explicit_deleted.insert(mid);
-                    }
-                }
-
-                if delta.next_page_token.trim().is_empty() {
-                    break;
-                }
-                page_token = delta.next_page_token;
+        // A per-link watermark cannot safely be shared across multiple domains.
+        let delta = if pull {
+            let since = if single_domain {
+                link.last_watermark.as_deref()
+            } else {
+                None
+            };
+            let delta = delta::pull(state, plugin_id, &auth, domain, since, now).await?;
+            if single_domain {
+                cursor = delta.cursor.clone();
             }
-        }
-
-        let local_entries = state
+            delta
+        } else {
+            delta::Delta::default()
+        };
+        let local: HashMap<_, _> = state
             .store
             .list_library_entries(link.profile_id, Some(domain), &[])
-            .await?;
-        let local_map: HashMap<Uuid, (CanonicalMedia, LibraryEntryState)> = local_entries
+            .await?
             .into_iter()
             .map(|(m, e)| (m.canonical_id, (m, e)))
             .collect();
-
-        let mut all_media_ids: BTreeSet<Uuid> = BTreeSet::new();
-        all_media_ids.extend(remote_by_media.keys().copied());
-        all_media_ids.extend(explicit_deleted.iter().copied());
-        if is_full_snapshot || push_local {
-            all_media_ids.extend(local_map.keys().copied());
-            all_media_ids.extend(existing_snaps.keys().copied());
+        let mut media_ids = BTreeSet::new();
+        media_ids.extend(delta.entries.keys().copied());
+        media_ids.extend(delta.deleted.iter().copied());
+        if delta.full || push {
+            media_ids.extend(local.keys().copied());
         }
-
-        let mut outbound_upserts = Vec::new();
-        let mut outbound_deletes = Vec::new();
-
-        for media_id in all_media_ids {
-            let local_opt = local_map.get(&media_id).map(|(_, e)| e);
-            let snap_opt = existing_snaps.get(&media_id);
-            let base_opt = snap_opt.map(|s| &s.state);
-            let remote_tuple = remote_by_media.get(&media_id);
-            let remote_opt = if explicit_deleted.contains(&media_id) {
+        for media in media_ids {
+            let expected = local.get(&media).map(|(_, e)| e);
+            let snapshot = snapshots.get(&media);
+            let base = snapshot.map(|s| &s.state);
+            let remote = delta.entries.get(&media);
+            let deleted = delta.deleted.contains(&media);
+            let observed = if deleted {
                 None
             } else {
-                remote_tuple.map(|(_, _, st)| st)
+                remote.map(|(_, e)| e)
             };
-
-            // If delta was NOT a full snapshot and media wasn't in delta or explicit_deleted,
-            // only evaluate push_local when local changed since base_snapshot.
-            if !is_full_snapshot && remote_opt.is_none() && !explicit_deleted.contains(&media_id) {
-                if push_local
-                    && let Some(loc) = local_opt
-                    && base_opt.is_none_or(|b| b != loc)
-                    && let Some(ext) = find_provider_external_id(
-                        local_map.get(&media_id).map(|(m, _)| m),
-                        &plugin_id,
-                    )
+            let unknown = !delta.full && observed.is_none() && !deleted;
+            let can_push = push
+                && (remote.is_some()
+                    || find_provider_external_id(local.get(&media).map(|(m, _)| m), plugin_id)
+                        .is_some());
+            let change = if unknown {
+                // Absence from an incremental page is never a remote deletion.
+                if !can_push
+                    || expected
+                        .is_none_or(|e| base.is_some_and(|old| entry_semantically_eq(old, e)))
                 {
-                    outbound_upserts.push(build_remote_entry_payload(
-                        ext,
-                        loc,
-                        snap_opt.map(|s| s.remote_entry_id.as_str()).unwrap_or(""),
-                    ));
+                    continue;
                 }
-                continue;
-            }
-
-            let Some(outcome) =
-                reconcile_entry(local_opt, remote_opt, base_opt, &caps, &policy, now)
-            else {
-                continue;
-            };
-
-            for conflict in outcome.conflicts {
-                let _ = state
-                    .store
-                    .insert_sync_conflict(OpenSyncConflict {
+                Reconciliation {
+                    media,
+                    expected,
+                    local: LocalChange::Keep,
+                    baseline: Baseline::Queue,
+                    conflicts: Vec::new(),
+                }
+            } else {
+                let Some(outcome) = reconcile_entry(expected, observed, base, &caps, &policy, now)
+                else {
+                    continue;
+                };
+                let local = if outcome.should_delete_local {
+                    LocalChange::Remove
+                } else if outcome.should_update_local {
+                    LocalChange::Save(outcome.merged_local)
+                } else {
+                    LocalChange::Keep
+                };
+                let baseline = if outcome.should_delete_local {
+                    Baseline::Remove
+                } else if can_push
+                    && (outcome.remote_push.is_some()
+                        || (caps_proto.supports_delete && outcome.should_delete_remote))
+                {
+                    Baseline::Queue
+                } else if outcome.should_delete_remote {
+                    continue;
+                } else {
+                    Baseline::Save(Box::new(SyncSnapshotRecord {
+                        profile_id: link.profile_id,
+                        plugin_id: plugin_id.clone(),
+                        canonical_media_id: media,
+                        remote_entry_id: remote
+                            .map(|(id, _)| id.clone())
+                            .or_else(|| snapshot.map(|s| s.remote_entry_id.clone()))
+                            .unwrap_or_default(),
+                        state: outcome.new_snapshot,
+                        synced_at: now,
+                    }))
+                };
+                let conflicts = outcome
+                    .conflicts
+                    .into_iter()
+                    .map(|conflict| OpenSyncConflict {
                         conflict_id: Uuid::now_v7(),
                         profile_id: link.profile_id,
-                        canonical_media_id: media_id,
+                        canonical_media_id: media,
                         plugin_id: plugin_id.clone(),
                         field_name: conflict.field_name,
                         local_value: conflict.local_value,
                         remote_value: conflict.remote_value,
                         detected_at: now,
                     })
-                    .await;
-                summary.conflicts += 1;
-            }
-
-            if outcome.should_delete_local {
-                if state
-                    .store
-                    .delete_library_entry(link.profile_id, media_id)
-                    .await?
-                {
-                    summary.deleted += 1;
+                    .collect();
+                Reconciliation {
+                    media,
+                    expected,
+                    local,
+                    baseline,
+                    conflicts,
                 }
-                state
-                    .store
-                    .delete_sync_snapshot(link.profile_id, &plugin_id, media_id)
-                    .await?;
-                continue;
-            }
-
-            if outcome.should_delete_remote && push_local {
-                if let Some((ext, _, _)) = remote_tuple {
-                    outbound_deletes.push(ext.clone());
+            };
+            let deleted = matches!(change.local, LocalChange::Remove);
+            let saved = matches!(change.local, LocalChange::Save(_));
+            let conflicts = change.conflicts.len() as u32;
+            match state.reconcile(link, change).await? {
+                Applied::Superseded => continue,
+                Applied::Saved => {}
+                Applied::Queued(event) => {
+                    if delivery::deliver_change(state, binding, event).await? {
+                        summary.pushed += 1;
+                    }
                 }
-                state
-                    .store
-                    .delete_sync_snapshot(link.profile_id, &plugin_id, media_id)
-                    .await?;
-                continue;
             }
-
-            if outcome.should_update_local {
-                let was_new = local_opt.is_none();
-                state
-                    .store
-                    .upsert_library_entry(
-                        link.profile_id,
-                        media_id,
-                        outcome.merged_local.clone(),
-                        None,
-                    )
-                    .await?;
-                if was_new {
+            summary.conflicts += conflicts;
+            if deleted {
+                summary.deleted += 1;
+            }
+            if saved {
+                if expected.is_none() {
                     summary.imported += 1;
                 } else {
                     summary.updated += 1;
                 }
             }
-
-            if push_local && outcome.remote_push.is_some() {
-                let ext = remote_tuple.map(|(e, _, _)| e.clone()).or_else(|| {
-                    find_provider_external_id(local_map.get(&media_id).map(|(m, _)| m), &plugin_id)
-                });
-                if let Some(ext) = ext {
-                    outbound_upserts.push(build_remote_entry_payload(
-                        ext,
-                        &outcome.merged_local,
-                        remote_tuple
-                            .map(|(_, r, _)| r.remote_entry_id.as_str())
-                            .or_else(|| snap_opt.map(|s| s.remote_entry_id.as_str()))
-                            .unwrap_or(""),
-                    ));
-                }
-            }
-
-            state
-                .store
-                .upsert_sync_snapshot(SyncSnapshotRecord {
-                    profile_id: link.profile_id,
-                    plugin_id: plugin_id.clone(),
-                    canonical_media_id: media_id,
-                    remote_entry_id: remote_tuple
-                        .map(|(_, r, _)| r.remote_entry_id.clone())
-                        .or_else(|| snap_opt.map(|s| s.remote_entry_id.clone()))
-                        .unwrap_or_default(),
-                    state: outcome.new_snapshot,
-                    synced_at: now,
-                })
-                .await?;
-        }
-
-        if !outbound_upserts.is_empty() && caps.supports_push {
-            let auth_clone = auth.clone();
-            let count = outbound_upserts.len() as u32;
-            let res = state
-                .plugins
-                .execute_guarded(&plugin_id, |cfg| async move {
-                    let http = PluginRegistry::http_client_for(&cfg)?;
-                    let client = LibraryPluginServiceClient::new(http, cfg);
-                    client
-                        .upsert_remote_entries(UpsertRemoteEntriesRequest {
-                            auth: MessageField::some(auth_clone),
-                            entries: outbound_upserts,
-                            ..Default::default()
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    Ok(())
-                })
-                .await;
-            if res.is_ok() {
-                summary.pushed += count;
-            }
-        }
-
-        if !outbound_deletes.is_empty() && caps_proto.supports_delete {
-            let auth_clone = auth.clone();
-            let count = outbound_deletes.len() as u32;
-            let res = state
-                .plugins
-                .execute_guarded(&plugin_id, |cfg| async move {
-                    let http = PluginRegistry::http_client_for(&cfg)?;
-                    let client = LibraryPluginServiceClient::new(http, cfg);
-                    client
-                        .delete_remote_entries(DeleteRemoteEntriesRequest {
-                            auth: MessageField::some(auth_clone),
-                            external_ids: outbound_deletes,
-                            ..Default::default()
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    Ok(())
-                })
-                .await;
-            if res.is_ok() {
-                summary.pushed += count;
-            }
         }
     }
 
-    state
-        .store
-        .update_tracker_sync_cursor(link.profile_id, &plugin_id, latest_cursor, now)
-        .await?;
-
+    if pull {
+        state
+            .store
+            .update_tracker_sync_cursor(
+                link.profile_id,
+                plugin_id,
+                cursor,
+                OffsetDateTime::now_utc(),
+            )
+            .await?;
+    }
     Ok(summary)
 }

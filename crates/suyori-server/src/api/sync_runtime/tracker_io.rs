@@ -1,161 +1,35 @@
-//! Best-effort single-entry tracker pushes/deletes and sync reconciliation payload helpers.
+//! Tracker reconciliation policy and protocol payload helpers.
 
 use std::collections::BTreeMap;
 
 use suyori_config::TrackerSyncConfig;
 use suyori_contracts::buffa::{EnumValue, MessageField};
 use suyori_contracts::suyori::common::v1::ExternalId;
-use suyori_contracts::suyori::plugin::v1::{
-    DeleteRemoteEntriesRequest, LibraryPluginServiceClient, RemoteLibraryEntry,
-    UpsertRemoteEntriesRequest,
-};
+use suyori_contracts::suyori::plugin::v1::{LibraryCapabilities, RemoteLibraryEntry};
 use suyori_domain::media::CanonicalMedia;
 use suyori_domain::sync::{
-    ConflictPolicy, LibraryEntryState, SyncReconcilePolicy, SyncRole, UnsupportedStatusStrategy,
-    WatchStatus,
+    ConflictPolicy, LibraryEntryState, SyncReconcilePolicy, SyncRole, TrackerCapabilities,
+    UnsupportedStatusStrategy, WatchStatus,
 };
 use time::OffsetDateTime;
-use uuid::Uuid;
 
 use crate::ops::to_proto_domain;
-use crate::registry::{PluginRegistry, chrono_to_proto_ts};
-use crate::state::CoreState;
-use crate::store::SyncSnapshotRecord;
+use crate::registry::chrono_to_proto_ts;
 
 use super::super::conversions::{
-    proto_ts_to_offset, proto_watch_status_to_domain, watch_status_to_proto,
+    proto_domain_to_domain, proto_ts_to_offset, proto_watch_status_to_domain, watch_status_to_proto,
 };
-use super::decrypt_tracker_auth;
-
-/// Immediately push a single updated library entry to all linked bidirectional/push trackers.
-pub async fn push_single_entry_best_effort(
-    state: &CoreState,
-    profile_id: Uuid,
-    media: &CanonicalMedia,
-    entry: &LibraryEntryState,
-    clear_score: bool,
-    clear_notes: bool,
-    clear_custom_lists: bool,
-) {
-    let Ok(links) = state.store.list_stored_tracker_links(profile_id).await else {
-        return;
-    };
-    let now = OffsetDateTime::now_utc();
-    for link in links {
-        let role = state
-            .effective_config
-            .config
-            .library_sync
-            .trackers
-            .iter()
-            .find(|t| t.plugin_id == link.plugin_id)
-            .map(|t| t.sync_role.as_str())
-            .unwrap_or("bidirectional");
-        if role == "pull_only" {
-            continue;
-        }
-        let Some(ext) = find_provider_external_id(Some(media), &link.plugin_id) else {
-            continue;
-        };
-        let Ok(auth) = decrypt_tracker_auth(state, &link) else {
-            continue;
-        };
-        let mut payload = build_remote_entry_payload(ext, entry, "");
-        payload.clear_score = clear_score;
-        payload.clear_notes = clear_notes;
-        payload.clear_custom_lists = clear_custom_lists;
-
-        let pid = link.plugin_id.clone();
-        let res = state
-            .plugins
-            .execute_guarded(&pid, |cfg| async move {
-                let http = PluginRegistry::http_client_for(&cfg)?;
-                let client = LibraryPluginServiceClient::new(http, cfg);
-                client
-                    .upsert_remote_entries(UpsertRemoteEntriesRequest {
-                        auth: MessageField::some(auth),
-                        entries: vec![payload],
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(())
-            })
-            .await;
-
-        if res.is_ok() {
-            let _ = state
-                .store
-                .upsert_sync_snapshot(SyncSnapshotRecord {
-                    profile_id,
-                    plugin_id: link.plugin_id.clone(),
-                    canonical_media_id: media.canonical_id,
-                    remote_entry_id: String::new(),
-                    state: entry.clone(),
-                    synced_at: now,
-                })
-                .await;
-            let _ = state
-                .store
-                .update_tracker_sync_cursor(profile_id, &link.plugin_id, None, now)
-                .await;
-        } else if let Err(err) = res {
-            tracing::warn!(plugin_id = %link.plugin_id, error = %err, "outbound library push failed");
-        }
-    }
-}
-
-/// Immediately delete a single library entry on linked bidirectional/push trackers.
-pub async fn delete_single_entry_best_effort(
-    state: &CoreState,
-    profile_id: Uuid,
-    media: &CanonicalMedia,
-) {
-    let Ok(links) = state.store.list_stored_tracker_links(profile_id).await else {
-        return;
-    };
-    for link in links {
-        let Some(ext) = find_provider_external_id(Some(media), &link.plugin_id) else {
-            continue;
-        };
-        let Ok(auth) = decrypt_tracker_auth(state, &link) else {
-            continue;
-        };
-        let pid = link.plugin_id.clone();
-        let _ = state
-            .plugins
-            .execute_guarded(&pid, |cfg| async move {
-                let http = PluginRegistry::http_client_for(&cfg)?;
-                let client = LibraryPluginServiceClient::new(http, cfg);
-                client
-                    .delete_remote_entries(DeleteRemoteEntriesRequest {
-                        auth: MessageField::some(auth),
-                        external_ids: vec![ext],
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(())
-            })
-            .await;
-        let _ = state
-            .store
-            .delete_sync_snapshot(profile_id, &link.plugin_id, media.canonical_id)
-            .await;
-    }
-}
-
 pub(super) fn find_provider_external_id(
     media: Option<&CanonicalMedia>,
     plugin_id: &str,
 ) -> Option<ExternalId> {
     let media = media?;
     let expected_provider = plugin_id.strip_prefix("library_").unwrap_or(plugin_id);
-    let link = media
-        .external_ids
-        .iter()
-        .find(|e| e.provider.eq_ignore_ascii_case(expected_provider))
-        .or_else(|| media.external_ids.first())?;
+    let link = media.external_ids.iter().find(|e| {
+        e.domain == media.domain
+            && e.provider.eq_ignore_ascii_case(expected_provider)
+            && !e.value.is_empty()
+    })?;
     Some(ExternalId {
         provider: link.provider.clone(),
         domain: EnumValue::from(to_proto_domain(link.domain)),
@@ -246,5 +120,28 @@ pub(super) fn build_reconcile_policy(cfg: Option<&TrackerSyncConfig>) -> SyncRec
         conflict_policy,
         unsupported_status_strategy,
         status_fallback_map,
+    }
+}
+
+pub(super) fn tracker_capabilities(caps_proto: &LibraryCapabilities) -> TrackerCapabilities {
+    TrackerCapabilities {
+        supported_domains: caps_proto
+            .supported_domains
+            .iter()
+            .filter_map(|d| proto_domain_to_domain(*d))
+            .collect(),
+        supported_statuses: caps_proto
+            .supported_statuses
+            .iter()
+            .filter_map(|s| proto_watch_status_to_domain(*s))
+            .collect(),
+        supports_pull: caps_proto.supports_pull,
+        supports_push: caps_proto.supports_push,
+        supports_rewatch_count: caps_proto.supports_rewatch_count,
+        supports_notes: caps_proto.supports_notes,
+        supports_custom_lists: caps_proto.supports_custom_lists,
+        supports_private_flag: caps_proto.supports_private_flag,
+        score_max: caps_proto.score_max,
+        score_step: caps_proto.score_step,
     }
 }

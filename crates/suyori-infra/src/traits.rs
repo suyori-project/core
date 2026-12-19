@@ -178,6 +178,9 @@ pub trait PresenceStore: Send + Sync {
 pub struct OutboxItem {
     /// Unique event ID.
     pub event_id: Uuid,
+    /// Unique claim token for PostgreSQL conditional settlement.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub claim_id: Option<Uuid>,
     /// Logical queue topic (e.g. `library_sync:library_anilist`).
     pub topic: String,
     /// JSON payload.

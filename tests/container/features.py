@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.server import ThreadingHTTPServer
 
-from assets import WORKER_ASSETS, fixtures, inspect_assets, inspect_hdr, revoked
+from assets import fixtures, inspect_assets, inspect_hdr, revoked
 from run import Providers
 from stack import Stack, get, rpc, wait_for, write
 
@@ -276,7 +276,6 @@ def check_prewarm(stack):
 
 def main():
     with PolicyStack(
-        worker_image=WORKER_ASSETS,
         runner_plugins="""
   - kind: source_http
     config: {allowed_hosts: ["127.0.0.1"], allow_private_hosts: true}

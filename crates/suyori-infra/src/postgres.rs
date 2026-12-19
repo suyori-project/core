@@ -1,7 +1,9 @@
 //! PostgreSQL HA implementations (`LISTEN/NOTIFY`, `SKIP LOCKED`, lease rows, TTL cache).
 
 mod events;
+mod outbox;
 pub use events::PostgresEventBus;
+pub use outbox::{DeliveryResult, PostgresOutbox};
 
 use std::time::Duration;
 
@@ -11,7 +13,7 @@ use uuid::Uuid;
 
 use crate::traits::{
     BackendCapabilities, CacheEntry, CacheFreshness, DistributedCache, InfraError,
-    LeaseCoordinator, OutboxItem, OutboxQueue, PresenceRecord, PresenceStore,
+    LeaseCoordinator, PresenceRecord, PresenceStore,
 };
 
 /// Embedded SQL migrations for Suyori canonical state and PostgreSQL HA tables.
@@ -181,116 +183,6 @@ impl PresenceStore for PostgresPresenceStore {
             .bind(profile_id)
             .execute(&self.pool)
             .await?;
-        Ok(())
-    }
-}
-
-/// Durable HA outbox backed by `infra_outbox` with `FOR UPDATE SKIP LOCKED`.
-#[derive(Debug, Clone)]
-pub struct PostgresOutbox {
-    pool: PgPool,
-}
-
-impl PostgresOutbox {
-    /// Wrap a `PgPool` as a durable outbox queue.
-    pub fn new(pool: PgPool) -> Self {
-        Self { pool }
-    }
-}
-
-impl OutboxQueue for PostgresOutbox {
-    fn capabilities(&self) -> BackendCapabilities {
-        BackendCapabilities {
-            implementation: "postgres",
-            supports_ha: true,
-            durable: true,
-            ordered: true,
-        }
-    }
-
-    async fn enqueue(&self, topic: &str, payload: serde_json::Value) -> Result<Uuid, InfraError> {
-        let event_id = Uuid::now_v7();
-        sqlx::query("INSERT INTO infra_outbox (event_id, topic, payload_json) VALUES ($1, $2, $3)")
-            .bind(event_id)
-            .bind(topic)
-            .bind(payload)
-            .execute(&self.pool)
-            .await?;
-        Ok(event_id)
-    }
-
-    async fn claim_batch(
-        &self,
-        topic: &str,
-        limit: usize,
-        lease: Duration,
-    ) -> Result<Vec<OutboxItem>, InfraError> {
-        let rows = sqlx::query(
-            "WITH due AS (
-                SELECT event_id
-                FROM infra_outbox
-                WHERE topic = $1
-                  AND completed_at IS NULL
-                  AND available_at <= NOW()
-                  AND (locked_until IS NULL OR locked_until <= NOW())
-                ORDER BY available_at ASC, created_at ASC
-                LIMIT $2
-                FOR UPDATE SKIP LOCKED
-             )
-             UPDATE infra_outbox o
-             SET attempts = o.attempts + 1,
-                 locked_until = NOW() + make_interval(secs => $3)
-             FROM due
-             WHERE o.event_id = due.event_id
-             RETURNING o.event_id, o.topic, o.payload_json, o.attempts",
-        )
-        .bind(topic)
-        .bind(i64::try_from(limit).unwrap_or(50))
-        .bind(lease.as_secs_f64())
-        .fetch_all(&self.pool)
-        .await?;
-
-        let mut items = Vec::with_capacity(rows.len());
-        for row in rows {
-            let attempts: i32 = row.try_get("attempts")?;
-            items.push(OutboxItem {
-                event_id: row.try_get("event_id")?,
-                topic: row.try_get("topic")?,
-                payload: row.try_get("payload_json")?,
-                attempts: u32::try_from(attempts).unwrap_or(0),
-            });
-        }
-        Ok(items)
-    }
-
-    async fn ack(&self, event_id: Uuid) -> Result<(), InfraError> {
-        sqlx::query(
-            "UPDATE infra_outbox SET completed_at = NOW(), locked_until = NULL WHERE event_id = $1",
-        )
-        .bind(event_id)
-        .execute(&self.pool)
-        .await?;
-        Ok(())
-    }
-
-    async fn nack(
-        &self,
-        event_id: Uuid,
-        retry_after: Duration,
-        error: &str,
-    ) -> Result<(), InfraError> {
-        sqlx::query(
-            "UPDATE infra_outbox
-             SET locked_until = NULL,
-                 available_at = NOW() + make_interval(secs => $2),
-                 last_error = $3
-             WHERE event_id = $1",
-        )
-        .bind(event_id)
-        .bind(retry_after.as_secs_f64())
-        .bind(error)
-        .execute(&self.pool)
-        .await?;
         Ok(())
     }
 }

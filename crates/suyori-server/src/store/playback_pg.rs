@@ -292,3 +292,25 @@ impl DataStore {
         }
     }
 }
+
+impl DataStore {
+    pub(crate) async fn owned_playbacks(
+        &self,
+        user: Uuid,
+        profile: Uuid,
+    ) -> Result<Vec<PlaybackId>, String> {
+        let ids = match self {
+            Self::Postgres(pool) => sqlx::query_scalar::<_,Uuid>(
+                "SELECT s.session_id FROM playback_sessions s JOIN profiles p ON p.profile_id=s.profile_id
+                 WHERE p.user_id=$1 AND p.profile_id=$2"
+            ).bind(user).bind(profile).fetch_all(pool).await.map_err(|_|"playback lookup failed")?,
+            #[cfg(test)]
+            Self::Memory(lock)=>lock.read().await.playback_sessions.iter()
+                .filter_map(|(&id,row)|(row.profile==profile).then_some(id)).collect(),
+        };
+        Ok(ids
+            .into_iter()
+            .map(|id| PlaybackId { id, user, profile })
+            .collect())
+    }
+}

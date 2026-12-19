@@ -257,6 +257,7 @@ impl OutboxQueue for NatsOutboxQueue {
     async fn enqueue(&self, topic: &str, payload: serde_json::Value) -> Result<Uuid, InfraError> {
         let event_id = Uuid::now_v7();
         let item = OutboxItem {
+            claim_id: None,
             event_id,
             topic: topic.to_string(),
             payload,

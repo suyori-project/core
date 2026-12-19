@@ -1,10 +1,11 @@
 //! PostgreSQL persistence (with unit-test memory mirror) for user profiles and encrypted tracker links.
 
 use sqlx::Row;
-use time::OffsetDateTime;
 use uuid::Uuid;
 
-use super::{DataStore, PlaybackPrefsJson, ProfileRecord, StoredTrackerLink, TrackerLinkInfo};
+use super::{DataStore, PlaybackPrefsJson, ProfileRecord};
+use sqlx::{Postgres, Transaction};
+use suyori_domain::media::MediaDomain;
 
 impl DataStore {
     /// List strictly the profiles owned by `user_id` (multi-user isolation).
@@ -15,7 +16,7 @@ impl DataStore {
         match self {
             Self::Postgres(pool) => {
                 let rows = sqlx::query(
-                    "SELECT p.profile_id, p.user_id, p.name, p.is_default, p.playback_prefs_json, u.roles
+                    "SELECT p.profile_id, p.user_id, p.name, p.is_default, p.default_domain, p.playback_prefs_json, u.roles
                      FROM profiles p
                      JOIN users u ON u.user_id = p.user_id
                      WHERE p.user_id = $1
@@ -55,7 +56,7 @@ impl DataStore {
         match self {
             Self::Postgres(pool) => {
                 let row = sqlx::query(
-                    "SELECT p.profile_id, p.user_id, p.name, p.is_default, p.playback_prefs_json, u.roles
+                    "SELECT p.profile_id, p.user_id, p.name, p.is_default, p.default_domain, p.playback_prefs_json, u.roles
                      FROM profiles p
                      JOIN users u ON u.user_id = p.user_id
                      WHERE p.profile_id = $1 AND p.user_id = $2",
@@ -84,274 +85,6 @@ impl DataStore {
                 .cloned()),
         }
     }
-
-    /// Create or update a profile owned by `profile.user_id`.
-    pub async fn upsert_profile(&self, profile: ProfileRecord) -> Result<ProfileRecord, String> {
-        let prefs = PlaybackPrefsJson {
-            preferred_audio_languages: profile.preferred_audio_languages.clone(),
-            preferred_subtitle_languages: profile.preferred_subtitle_languages.clone(),
-            auto_skip_intro: profile.auto_skip_intro,
-            auto_skip_outro: profile.auto_skip_outro,
-            prefer_original_audio: profile.prefer_original_audio,
-        };
-        let prefs_val = serde_json::to_value(&prefs).map_err(|e| e.to_string())?;
-        match self {
-            Self::Postgres(pool) => {
-                sqlx::query(
-                    "INSERT INTO profiles (profile_id, user_id, name, is_default, playback_prefs_json)
-                     VALUES ($1, $2, $3, $4, $5)
-                     ON CONFLICT (profile_id) DO UPDATE
-                       SET name = EXCLUDED.name,
-                           is_default = EXCLUDED.is_default,
-                           playback_prefs_json = EXCLUDED.playback_prefs_json,
-                           updated_at = NOW() WHERE profiles.user_id = EXCLUDED.user_id",
-                )
-                .bind(profile.profile_id)
-                .bind(profile.user_id)
-                .bind(&profile.name)
-                .bind(profile.is_default)
-                .bind(prefs_val)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("upsert_profile failed: {e}"))?;
-                self.get_owned_profile(profile.profile_id, profile.user_id)
-                    .await?
-                    .ok_or_else(|| "profile vanished after upsert".into())
-            }
-            #[cfg(test)]
-            Self::Memory(lock) => {
-                lock.write()
-                    .await
-                    .profiles
-                    .insert(profile.profile_id, profile.clone());
-                Ok(profile)
-            }
-        }
-    }
-
-    /// Persist an AEAD-encrypted external tracker OAuth link for `(profile_id, plugin_id)`.
-    pub async fn upsert_tracker_link(&self, link: StoredTrackerLink) -> Result<(), String> {
-        match self {
-            Self::Postgres(pool) => {
-                sqlx::query(
-                    "INSERT INTO profile_tracker_links (
-                        profile_id, plugin_id, account_handle, encrypted_tokens_aead,
-                        aead_nonce, declaratively_managed, last_watermark, last_synced_at
-                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                     ON CONFLICT (profile_id, plugin_id) DO UPDATE
-                       SET account_handle = EXCLUDED.account_handle,
-                           encrypted_tokens_aead = EXCLUDED.encrypted_tokens_aead,
-                           aead_nonce = EXCLUDED.aead_nonce,
-                           declaratively_managed = EXCLUDED.declaratively_managed,
-                           last_watermark = COALESCE(EXCLUDED.last_watermark, profile_tracker_links.last_watermark),
-                           last_synced_at = COALESCE(EXCLUDED.last_synced_at, profile_tracker_links.last_synced_at),
-                           updated_at = NOW()",
-                )
-                .bind(link.profile_id)
-                .bind(&link.plugin_id)
-                .bind(&link.account_handle)
-                .bind(&link.encrypted_tokens_aead)
-                .bind(&link.aead_nonce)
-                .bind(link.declaratively_managed)
-                .bind(&link.last_watermark)
-                .bind(link.last_synced_at)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("upsert_tracker_link failed: {e}"))?;
-                Ok(())
-            }
-            #[cfg(test)]
-            Self::Memory(lock) => {
-                let mut store = lock.write().await;
-                let info = TrackerLinkInfo {
-                    plugin_id: link.plugin_id.clone(),
-                    account_handle: link.account_handle.clone(),
-                    declaratively_managed: link.declaratively_managed,
-                    last_synced_at: link.last_synced_at,
-                };
-                if let Some(p) = store.profiles.get_mut(&link.profile_id) {
-                    p.tracker_links.retain(|l| l.plugin_id != link.plugin_id);
-                    p.tracker_links.push(info);
-                }
-                store
-                    .tracker_links
-                    .insert((link.profile_id, link.plugin_id.clone()), link);
-                Ok(())
-            }
-        }
-    }
-
-    /// Update sync watermark and `last_synced_at` after a successful tracker sync.
-    pub async fn update_tracker_sync_cursor(
-        &self,
-        profile_id: Uuid,
-        plugin_id: &str,
-        watermark: Option<String>,
-        synced_at: OffsetDateTime,
-    ) -> Result<(), String> {
-        match self {
-            Self::Postgres(pool) => {
-                sqlx::query(
-                    "UPDATE profile_tracker_links
-                     SET last_watermark = COALESCE($3, last_watermark),
-                         last_synced_at = $4,
-                         updated_at = NOW()
-                     WHERE profile_id = $1 AND plugin_id = $2",
-                )
-                .bind(profile_id)
-                .bind(plugin_id)
-                .bind(&watermark)
-                .bind(synced_at)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("update_tracker_sync_cursor failed: {e}"))?;
-                Ok(())
-            }
-            #[cfg(test)]
-            Self::Memory(lock) => {
-                let mut store = lock.write().await;
-                if let Some(link) = store
-                    .tracker_links
-                    .get_mut(&(profile_id, plugin_id.to_owned()))
-                {
-                    if watermark.is_some() {
-                        link.last_watermark = watermark;
-                    }
-                    link.last_synced_at = Some(synced_at);
-                }
-                if let Some(p) = store.profiles.get_mut(&profile_id)
-                    && let Some(info) = p
-                        .tracker_links
-                        .iter_mut()
-                        .find(|l| l.plugin_id == plugin_id)
-                {
-                    info.last_synced_at = Some(synced_at);
-                }
-                Ok(())
-            }
-        }
-    }
-
-    /// Fetch full encrypted tracker link records for a profile.
-    pub async fn list_stored_tracker_links(
-        &self,
-        profile_id: Uuid,
-    ) -> Result<Vec<StoredTrackerLink>, String> {
-        match self {
-            Self::Postgres(pool) => {
-                let rows = sqlx::query(
-                    "SELECT profile_id, plugin_id, account_handle, encrypted_tokens_aead,
-                            aead_nonce, declaratively_managed, last_watermark, last_synced_at
-                     FROM profile_tracker_links WHERE profile_id = $1 ORDER BY plugin_id ASC",
-                )
-                .bind(profile_id)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| format!("list_stored_tracker_links failed: {e}"))?;
-                rows.iter().map(tracker_link_from_row).collect()
-            }
-            #[cfg(test)]
-            Self::Memory(lock) => {
-                let store = lock.read().await;
-                Ok(store
-                    .tracker_links
-                    .iter()
-                    .filter(|((pid, _), _)| *pid == profile_id)
-                    .map(|(_, v)| v.clone())
-                    .collect())
-            }
-        }
-    }
-
-    /// Fetch non-secret tracker link summaries for a profile.
-    pub async fn list_tracker_link_infos(
-        &self,
-        profile_id: Uuid,
-    ) -> Result<Vec<TrackerLinkInfo>, String> {
-        Ok(self
-            .list_stored_tracker_links(profile_id)
-            .await?
-            .into_iter()
-            .map(|l| TrackerLinkInfo {
-                plugin_id: l.plugin_id,
-                account_handle: l.account_handle,
-                declaratively_managed: l.declaratively_managed,
-                last_synced_at: l.last_synced_at,
-            })
-            .collect())
-    }
-
-    /// Remove a tracker link (and its sync snapshots) for `(profile_id, plugin_id)`.
-    pub async fn delete_tracker_link(
-        &self,
-        profile_id: Uuid,
-        plugin_id: &str,
-    ) -> Result<(), String> {
-        match self {
-            Self::Postgres(pool) => {
-                sqlx::query(
-                    "DELETE FROM profile_tracker_links WHERE profile_id = $1 AND plugin_id = $2",
-                )
-                .bind(profile_id)
-                .bind(plugin_id)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("delete_tracker_link failed: {e}"))?;
-                sqlx::query(
-                    "DELETE FROM tracker_sync_snapshots WHERE profile_id = $1 AND plugin_id = $2",
-                )
-                .bind(profile_id)
-                .bind(plugin_id)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("delete_tracker_snapshots failed: {e}"))?;
-                Ok(())
-            }
-            #[cfg(test)]
-            Self::Memory(lock) => {
-                let mut store = lock.write().await;
-                store
-                    .tracker_links
-                    .remove(&(profile_id, plugin_id.to_owned()));
-                if let Some(p) = store.profiles.get_mut(&profile_id) {
-                    p.tracker_links.retain(|l| l.plugin_id != plugin_id);
-                }
-                store
-                    .sync_snapshots
-                    .retain(|(pid, plug, _), _| !(*pid == profile_id && plug == plugin_id));
-                Ok(())
-            }
-        }
-    }
-
-    /// Latest successful sync timestamp for a given library plugin across all profiles (for `OpsService`).
-    pub async fn latest_sync_time_for_plugin(
-        &self,
-        plugin_id: &str,
-    ) -> Result<Option<OffsetDateTime>, String> {
-        match self {
-            Self::Postgres(pool) => {
-                let row = sqlx::query(
-                    "SELECT MAX(last_synced_at) AS latest FROM profile_tracker_links WHERE plugin_id = $1",
-                )
-                .bind(plugin_id)
-                .fetch_one(pool)
-                .await
-                .map_err(|e| format!("latest_sync_time_for_plugin failed: {e}"))?;
-                row.try_get("latest").map_err(|e| e.to_string())
-            }
-            #[cfg(test)]
-            Self::Memory(lock) => {
-                let store = lock.read().await;
-                Ok(store
-                    .tracker_links
-                    .values()
-                    .filter(|l| l.plugin_id == plugin_id)
-                    .filter_map(|l| l.last_synced_at)
-                    .max())
-            }
-        }
-    }
 }
 
 fn profile_from_row(row: &sqlx::postgres::PgRow) -> Result<ProfileRecord, String> {
@@ -366,6 +99,13 @@ fn profile_from_row(row: &sqlx::postgres::PgRow) -> Result<ProfileRecord, String
         name: row.try_get("name").map_err(|e| e.to_string())?,
         is_default: row.try_get("is_default").map_err(|e| e.to_string())?,
         roles: roles_vec.into_iter().collect(),
+        default_domain: row
+            .try_get::<Option<String>, _>("default_domain")
+            .map_err(|_| "profile domain read failed")?
+            .as_deref()
+            .map(MediaDomain::parse)
+            .transpose()
+            .map_err(|_| "invalid stored profile domain")?,
         preferred_audio_languages: prefs.preferred_audio_languages,
         preferred_subtitle_languages: prefs.preferred_subtitle_languages,
         auto_skip_intro: prefs.auto_skip_intro,
@@ -375,19 +115,247 @@ fn profile_from_row(row: &sqlx::postgres::PgRow) -> Result<ProfileRecord, String
     })
 }
 
-fn tracker_link_from_row(row: &sqlx::postgres::PgRow) -> Result<StoredTrackerLink, String> {
-    Ok(StoredTrackerLink {
-        profile_id: row.try_get("profile_id").map_err(|e| e.to_string())?,
-        plugin_id: row.try_get("plugin_id").map_err(|e| e.to_string())?,
-        account_handle: row.try_get("account_handle").map_err(|e| e.to_string())?,
-        encrypted_tokens_aead: row
-            .try_get("encrypted_tokens_aead")
-            .map_err(|e| e.to_string())?,
-        aead_nonce: row.try_get("aead_nonce").map_err(|e| e.to_string())?,
-        declaratively_managed: row
-            .try_get("declaratively_managed")
-            .map_err(|e| e.to_string())?,
-        last_watermark: row.try_get("last_watermark").map_err(|e| e.to_string())?,
-        last_synced_at: row.try_get("last_synced_at").map_err(|e| e.to_string())?,
-    })
+impl ProfileRecord {
+    pub(crate) fn new(
+        user_id: Uuid,
+        name: String,
+        roles: std::collections::BTreeSet<String>,
+    ) -> Self {
+        Self {
+            profile_id: Uuid::now_v7(),
+            user_id,
+            name,
+            roles,
+            is_default: false,
+            default_domain: None,
+            preferred_audio_languages: vec!["ja".into(), "en".into()],
+            preferred_subtitle_languages: vec!["en".into()],
+            auto_skip_intro: false,
+            auto_skip_outro: false,
+            prefer_original_audio: true,
+            tracker_links: Vec::new(),
+        }
+    }
+
+    fn preferences(&self) -> PlaybackPrefsJson {
+        PlaybackPrefsJson {
+            preferred_audio_languages: self.preferred_audio_languages.clone(),
+            preferred_subtitle_languages: self.preferred_subtitle_languages.clone(),
+            auto_skip_intro: self.auto_skip_intro,
+            auto_skip_outro: self.auto_skip_outro,
+            prefer_original_audio: self.prefer_original_audio,
+        }
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct ProfileChange {
+    pub name: Option<String>,
+    pub make_default: bool,
+    pub preferences: Option<PlaybackPrefsJson>,
+    pub default_domain: Option<Option<MediaDomain>>,
+}
+
+impl ProfileChange {
+    fn apply(self, current: &mut ProfileRecord) {
+        if let Some(name) = self.name {
+            current.name = name;
+        }
+        if let Some(default_domain) = self.default_domain {
+            current.default_domain = default_domain;
+        }
+        current.is_default |= self.make_default;
+        if let Some(p) = self.preferences {
+            current.preferred_audio_languages = p.preferred_audio_languages;
+            current.preferred_subtitle_languages = p.preferred_subtitle_languages;
+            current.auto_skip_intro = p.auto_skip_intro;
+            current.auto_skip_outro = p.auto_skip_outro;
+            current.prefer_original_audio = p.prefer_original_audio;
+        }
+    }
+}
+
+pub(crate) enum Removal {
+    NotOwned,
+    Protected,
+    ActivePlayback,
+    Deleted(Vec<(Uuid, u64)>),
+}
+
+// Serialize creation limits, default switches and last-profile checks across replicas.
+async fn lock_owner(pool: &sqlx::PgPool, user: Uuid) -> Result<Transaction<'_, Postgres>, String> {
+    let mut tx = pool
+        .begin()
+        .await
+        .map_err(|_| "profile transaction failed")?;
+    sqlx::query("SELECT user_id FROM users WHERE user_id=$1 AND active FOR UPDATE")
+        .bind(user)
+        .fetch_one(&mut *tx)
+        .await
+        .map_err(|_| "account unavailable")?;
+    Ok(tx)
+}
+
+impl DataStore {
+    pub(crate) async fn create_profile(
+        &self,
+        mut profile: ProfileRecord,
+        limit: Option<u32>,
+    ) -> Result<Option<ProfileRecord>, String> {
+        match self {
+            Self::Postgres(pool) => {
+                let mut tx = lock_owner(pool, profile.user_id).await?;
+                let count =
+                    sqlx::query_scalar::<_, i64>("SELECT COUNT(*) FROM profiles WHERE user_id=$1")
+                        .bind(profile.user_id)
+                        .fetch_one(&mut *tx)
+                        .await
+                        .map_err(|_| "profile count failed")?;
+                if limit.is_some_and(|cap| count >= i64::from(cap)) {
+                    return Ok(None);
+                }
+                profile.is_default = count == 0;
+                sqlx::query(
+                    "INSERT INTO profiles(profile_id,user_id,name,is_default,playback_prefs_json)
+                        VALUES($1,$2,$3,$4,$5)",
+                )
+                .bind(profile.profile_id)
+                .bind(profile.user_id)
+                .bind(&profile.name)
+                .bind(profile.is_default)
+                .bind(sqlx::types::Json(profile.preferences()))
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| "profile insert failed")?;
+                tx.commit().await.map_err(|_| "profile commit failed")?;
+            }
+            #[cfg(test)]
+            Self::Memory(lock) => {
+                let mut data = lock.write().await;
+                let count = data
+                    .profiles
+                    .values()
+                    .filter(|p| p.user_id == profile.user_id)
+                    .count();
+                if limit.is_some_and(|cap| count >= cap as usize) {
+                    return Ok(None);
+                }
+                profile.is_default = count == 0;
+                data.profiles.insert(profile.profile_id, profile.clone());
+            }
+        }
+        Ok(Some(profile))
+    }
+
+    pub(crate) async fn update_profile(
+        &self,
+        user: Uuid,
+        id: Uuid,
+        change: ProfileChange,
+    ) -> Result<Option<ProfileRecord>, String> {
+        match self {
+            Self::Postgres(pool) => {
+                let mut tx = lock_owner(pool, user).await?;
+                let Some(row)=sqlx::query(
+                    "SELECT p.profile_id,p.user_id,p.name,p.is_default,p.default_domain,p.playback_prefs_json,u.roles
+                     FROM profiles p JOIN users u ON u.user_id=p.user_id
+                     WHERE p.profile_id=$1 AND p.user_id=$2 FOR UPDATE OF p"
+                ).bind(id).bind(user).fetch_optional(&mut *tx).await.map_err(|_|"profile read failed")? else {
+                    return Ok(None);
+                };
+                let mut current = profile_from_row(&row)?;
+                if change.make_default && !current.is_default {
+                    sqlx::query(
+                        "UPDATE profiles SET is_default=FALSE,updated_at=NOW()
+                                 WHERE user_id=$1 AND is_default AND profile_id<>$2",
+                    )
+                    .bind(user)
+                    .bind(id)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| "default switch failed")?;
+                }
+                change.apply(&mut current);
+                sqlx::query("UPDATE profiles SET name=$3,is_default=$4,default_domain=$5,
+                         playback_prefs_json=$6,updated_at=NOW() WHERE profile_id=$1 AND user_id=$2")
+                    .bind(id).bind(user).bind(&current.name).bind(current.is_default)
+                    .bind(current.default_domain.map(|d|d.as_str())).bind(sqlx::types::Json(current.preferences()))
+                    .execute(&mut *tx).await.map_err(|_|"profile update failed")?;
+                tx.commit().await.map_err(|_| "profile commit failed")?;
+                current.tracker_links = self.list_tracker_link_infos(id).await?;
+                Ok(Some(current))
+            }
+            #[cfg(test)]
+            Self::Memory(lock) => {
+                let mut data = lock.write().await;
+                let Some(mut current) = data
+                    .profiles
+                    .get(&id)
+                    .filter(|p| p.user_id == user)
+                    .cloned()
+                else {
+                    return Ok(None);
+                };
+                if change.make_default {
+                    for p in data.profiles.values_mut().filter(|p| p.user_id == user) {
+                        p.is_default = false;
+                    }
+                }
+                change.apply(&mut current);
+                data.profiles.insert(id, current.clone());
+                Ok(Some(current))
+            }
+        }
+    }
+
+    pub(crate) async fn delete_profile(&self, user: Uuid, id: Uuid) -> Result<Removal, String> {
+        match self {
+            Self::Postgres(pool) => {
+                let mut tx = lock_owner(pool, user).await?;
+                let protected=sqlx::query_scalar::<_,bool>(
+                    "SELECT is_default OR NOT EXISTS (SELECT FROM profiles WHERE user_id=$2 AND profile_id<>$1)
+                     FROM profiles WHERE profile_id=$1 AND user_id=$2 FOR UPDATE"
+                ).bind(id).bind(user).fetch_optional(&mut *tx).await.map_err(|_|"profile guard failed")?;
+                match protected {
+                    None => return Ok(Removal::NotOwned),
+                    Some(true) => return Ok(Removal::Protected),
+                    Some(false) => {}
+                }
+                if sqlx::query_scalar::<_, bool>(
+                    "SELECT EXISTS(SELECT FROM playback_sessions WHERE profile_id=$1)",
+                )
+                .bind(id)
+                .fetch_one(&mut *tx)
+                .await
+                .map_err(|_| "playback check failed")?
+                {
+                    return Ok(Removal::ActivePlayback);
+                }
+                let rooms = super::rooms_pg::detach_profile(&mut tx, id).await?;
+                sqlx::query("DELETE FROM profiles WHERE profile_id=$1 AND user_id=$2")
+                    .bind(id)
+                    .bind(user)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| "profile delete failed")?;
+                tx.commit().await.map_err(|_| "profile commit failed")?;
+                Ok(Removal::Deleted(rooms))
+            }
+            #[cfg(test)]
+            Self::Memory(lock) => {
+                let mut data = lock.write().await;
+                let Some(row) = data.profiles.get(&id).filter(|p| p.user_id == user) else {
+                    return Ok(Removal::NotOwned);
+                };
+                if row.is_default
+                    || data.profiles.values().filter(|p| p.user_id == user).count() == 1
+                {
+                    return Ok(Removal::Protected);
+                }
+                data.profiles.remove(&id);
+                data.tracker_links.retain(|(p, _), _| *p != id);
+                Ok(Removal::Deleted(Vec::new()))
+            }
+        }
+    }
 }

@@ -2,6 +2,7 @@
 //! direct-play-first negotiation, sidecar/plugin subtitles, progress sync, and session cleanup.
 
 mod cleanup;
+pub(crate) use cleanup::stop;
 mod discovery;
 mod enrichment;
 mod helpers;
