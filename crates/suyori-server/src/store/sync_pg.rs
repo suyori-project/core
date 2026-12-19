@@ -35,6 +35,7 @@ impl DataStore {
                 .map_err(|e| format!("upsert_sync_snapshot failed: {e}"))?;
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 lock.write().await.sync_snapshots.insert(
                     (
@@ -90,6 +91,7 @@ impl DataStore {
                 }
                 Ok(out)
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let store = lock.read().await;
                 Ok(store
@@ -123,6 +125,7 @@ impl DataStore {
                 .map_err(|e| format!("delete_sync_snapshot failed: {e}"))?;
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 lock.write().await.sync_snapshots.remove(&(
                     profile_id,
@@ -157,6 +160,7 @@ impl DataStore {
                 .map_err(|e| format!("insert_sync_conflict failed: {e}"))?;
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 lock.write()
                     .await
@@ -203,6 +207,7 @@ impl DataStore {
                 };
                 rows.iter().map(conflict_from_row).collect()
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let store = lock.read().await;
                 Ok(store
@@ -237,6 +242,7 @@ impl DataStore {
                 .map_err(|e| format!("resolve_sync_conflict failed: {e}"))?;
                 row.as_ref().map(conflict_from_row).transpose()
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let mut store = lock.write().await;
                 if store

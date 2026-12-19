@@ -1,6 +1,7 @@
 //! PostgreSQL persistence (with unit-test memory mirror) for short-lived OIDC and tracker OAuth states.
 
 use sqlx::Row;
+#[cfg(test)]
 use time::OffsetDateTime;
 
 use super::{DataStore, OidcAuthState, TrackerOAuthState};
@@ -31,6 +32,7 @@ impl DataStore {
                 .map_err(|e| format!("save_oidc_auth_state failed: {e}"))?;
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 lock.write()
                     .await
@@ -66,6 +68,7 @@ impl DataStore {
                     None => Ok(None),
                 }
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let now = OffsetDateTime::now_utc();
                 let popped = lock.write().await.oidc_auth_states.remove(state);
@@ -99,6 +102,7 @@ impl DataStore {
                 .map_err(|e| format!("save_tracker_oauth_state failed: {e}"))?;
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 lock.write()
                     .await
@@ -137,6 +141,7 @@ impl DataStore {
                     None => Ok(None),
                 }
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let now = OffsetDateTime::now_utc();
                 let popped = lock.write().await.tracker_oauth_states.remove(state);

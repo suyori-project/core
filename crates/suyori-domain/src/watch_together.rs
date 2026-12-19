@@ -86,13 +86,17 @@ impl WatchTogetherRoomState {
     pub fn join(&mut self, profile_id: Uuid, now: OffsetDateTime) {
         if self.participants.insert(profile_id) {
             self.revision = self.revision.saturating_add(1);
+            self.position_seconds = self.projected_position(now);
             self.state_timestamp = now;
         }
     }
 
     /// Remove a participant; cleanly transfers host if the host departs while others remain.
     pub fn leave(&mut self, profile_id: Uuid, now: OffsetDateTime) -> LeaveOutcome {
-        self.participants.remove(&profile_id);
+        if !self.participants.remove(&profile_id) {
+            return LeaveOutcome::RemainsOpen;
+        }
+        self.position_seconds = self.projected_position(now);
         if self.participants.is_empty() {
             return LeaveOutcome::ClosedEmpty;
         }

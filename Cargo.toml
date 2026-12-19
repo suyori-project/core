@@ -17,7 +17,7 @@ homepage = "https://github.com/suyori-project/docs"
 
 [workspace.dependencies]
 aes-gcm = "0.10"
-axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json", "query"] }
+axum = { version = "0.8", default-features = false, features = ["http1", "http2", "tokio", "json", "query", "ws"] }
 base64 = "0.22"
 hex = "0.4"
 http = "1"
@@ -32,8 +32,8 @@ serde_norway = "0.9"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "time", "uuid", "json", "macros", "migrate"] }
 subtle = "2"
-suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "c7f72816f6ce3ec745e1b253f5556c906921129f", features = ["axum", "tls"] }
-suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "c7f72816f6ce3ec745e1b253f5556c906921129f" }
+suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "706f8c5fb770a03749eb78b8d5dd9d7991fd05d8", features = ["axum", "tls"] }
+suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "706f8c5fb770a03749eb78b8d5dd9d7991fd05d8" }
 tar = "0.4"
 thiserror = "2"
 time = { version = "0.3", features = ["serde-well-known", "formatting", "parsing"] }

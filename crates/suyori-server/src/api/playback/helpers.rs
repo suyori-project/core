@@ -17,10 +17,14 @@ pub(super) fn resolve_target_episode(
 ) -> Result<Option<CanonicalEpisode>, ConnectError> {
     if let Some(raw) = requested.as_deref().filter(|s| !s.trim().is_empty()) {
         let ep_id = parse_uuid(raw, "canonical_episode_id")?;
-        return Ok(episodes
+        return episodes
             .iter()
             .find(|e| e.canonical_episode_id == ep_id)
-            .cloned());
+            .cloned()
+            .map(Some)
+            .ok_or_else(|| {
+                ConnectError::invalid_argument("episode does not belong to this media")
+            });
     }
     Ok(episodes.first().cloned())
 }
@@ -49,7 +53,7 @@ pub(super) fn file_extension(path: &str) -> Option<&str> {
 pub(super) fn normalize_container(raw: &str) -> String {
     match raw.to_ascii_lowercase().as_str() {
         "matroska" | "x-matroska" => "mkv".into(),
-        "" => "mp4".into(),
+        "fmp4" => "mp4".into(),
         other => other.to_owned(),
     }
 }
@@ -59,68 +63,60 @@ pub(super) fn match_storage_videos(
     media: &CanonicalMedia,
     episode: Option<&CanonicalEpisode>,
 ) -> Vec<StorageItem> {
-    let videos: Vec<_> = items
-        .iter()
-        .filter(|i| is_video_path(&i.path))
-        .cloned()
-        .collect();
-    if videos.is_empty() {
-        return Vec::new();
-    }
-
-    let title_tokens: Vec<String> = media
+    let title_tokens: Vec<_> = media
         .primary_title
-        .to_ascii_lowercase()
-        .split(|c: char| !c.is_ascii_alphanumeric())
-        .filter(|tok| tok.len() >= 3)
-        .map(ToOwned::to_owned)
+        .split(|c: char| !c.is_alphanumeric())
+        .filter(|tok| tok.chars().count() >= 3)
+        .map(str::to_lowercase)
         .collect();
 
-    let ep_num = episode.map(|e| e.episode_number);
-    let mut scored: Vec<(usize, StorageItem)> = videos
-        .into_iter()
-        .map(|item| {
-            let lower = item.path.to_ascii_lowercase();
-            let mut score = 0usize;
-            for ext in &media.external_ids {
-                if !ext.value.is_empty() && lower.contains(&ext.value.to_ascii_lowercase()) {
-                    score += 5;
-                }
+    items
+        .iter()
+        .filter(|item| {
+            if !is_video_path(&item.path) {
+                return false;
             }
-            for tok in &title_tokens {
-                if lower.contains(tok) {
-                    score += 2;
-                }
+            let path = item.path.to_lowercase();
+            let tokens: Vec<_> = path
+                .split(|c: char| !c.is_alphanumeric())
+                .filter(|t| !t.is_empty())
+                .collect();
+            let id_match = media.external_ids.iter().any(|id| {
+                id.domain == media.domain
+                    && !id.value.is_empty()
+                    && tokens.contains(&id.value.to_lowercase().as_str())
+            });
+            let title_match = !title_tokens.is_empty()
+                && title_tokens.iter().all(|t| tokens.contains(&t.as_str()));
+            if !id_match && !title_match {
+                return false;
             }
-            if let Some(num) = ep_num {
-                let p1 = format!("e{num:02}");
-                let p2 = format!(" - {num:02}");
-                let p3 = format!("_{num:02}");
-                let p4 = format!("episode{num:02}");
-                if lower.contains(&p1)
-                    || lower.contains(&p2)
-                    || lower.contains(&p3)
-                    || lower.contains(&p4)
-                {
-                    score += 4;
-                }
+            let Some(ep) = episode else { return true };
+            let numbered: Vec<_> = tokens
+                .iter()
+                .filter_map(|token| {
+                    let (season, number) = token.split_once('e')?;
+                    let season = if season.is_empty() || season == "episod" {
+                        None
+                    } else {
+                        Some(season.strip_prefix('s')?.parse::<u32>().ok()?)
+                    };
+                    Some((season, number.parse::<u32>().ok()?))
+                })
+                .collect();
+            if !numbered.is_empty() {
+                return numbered.iter().any(|&(season, n)| {
+                    n == ep.episode_number
+                        && season.is_none_or(|s| ep.season_number.unwrap_or(1) == s)
+                });
             }
-            (score, item)
+            let n = ep.episode_number;
+            tokens.contains(&format!("{n:02}").as_str())
+                || tokens.contains(&format!("episode{n:02}").as_str())
+                || media.total_episodes == Some(1)
         })
-        .collect();
-
-    scored.sort_by(|a, b| b.0.cmp(&a.0).then_with(|| a.1.path.cmp(&b.1.path)));
-    let max_score = scored.first().map(|(s, _)| *s).unwrap_or(0);
-    if max_score > 0 {
-        scored
-            .into_iter()
-            .filter(|(s, _)| *s > 0)
-            .map(|(_, item)| item)
-            .collect()
-    } else {
-        // Fallback: if storage root only contains single test fixture video(s), expose them.
-        scored.into_iter().take(1).map(|(_, item)| item).collect()
-    }
+        .cloned()
+        .collect()
 }
 
 pub(super) fn match_sidecar_subtitles(items: &[StorageItem], video_path: &str) -> Vec<StorageItem> {
@@ -129,20 +125,14 @@ pub(super) fn match_sidecar_subtitles(items: &[StorageItem], video_path: &str) -
         .map(|(s, _)| s)
         .unwrap_or(video_path)
         .to_ascii_lowercase();
-    let dir = video_path
-        .rsplit_once('/')
-        .map(|(d, _)| d)
-        .unwrap_or("")
-        .to_ascii_lowercase();
-
     items
         .iter()
         .filter(|i| is_subtitle_path(&i.path))
         .filter(|i| {
-            let lower = i.path.to_ascii_lowercase();
-            lower.starts_with(&stem)
-                || (!dir.is_empty() && lower.starts_with(&format!("{dir}/")))
-                || dir.is_empty()
+            i.path
+                .to_ascii_lowercase()
+                .strip_prefix(&stem)
+                .is_some_and(|suffix| suffix.starts_with('.') && !suffix.contains('/'))
         })
         .cloned()
         .collect()
@@ -169,4 +159,31 @@ pub(super) fn protocol_name(proto: EnumValue<ReleaseProtocol>) -> &'static str {
         Some(ReleaseProtocol::RELEASE_PROTOCOL_STORAGE_PATH) => "storage_path",
         _ => "unknown",
     }
+}
+
+pub(super) fn valid_url(url: &str) -> bool {
+    reqwest::Url::parse(url).is_ok_and(|u| {
+        matches!(u.scheme(), "http" | "https")
+            && u.has_host()
+            && u.username().is_empty()
+            && u.password().is_none()
+            && u.fragment().is_none()
+    })
+}
+
+pub(super) fn safe_label(raw: &str) -> String {
+    if raw.contains("://") || raw.contains('?') || raw.contains('=') {
+        return String::new();
+    }
+    raw.rsplit(['/', '\\'])
+        .next()
+        .unwrap_or_default()
+        .trim()
+        .chars()
+        .take(256)
+        .collect()
+}
+
+pub(super) fn option_id(kind: &str, plugin: &str, id: &str) -> String {
+    hex::encode(crate::store::hash_token(&format!("{kind}:{plugin}:{id}")))
 }

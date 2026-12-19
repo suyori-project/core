@@ -1,15 +1,17 @@
 //! PostgreSQL HA implementations (`LISTEN/NOTIFY`, `SKIP LOCKED`, lease rows, TTL cache).
 
+mod events;
+pub use events::PostgresEventBus;
+
 use std::time::Duration;
 
 use sqlx::{PgPool, Row};
 use time::OffsetDateTime;
-use tokio::sync::broadcast;
 use uuid::Uuid;
 
 use crate::traits::{
-    BackendCapabilities, CacheEntry, CacheFreshness, DistributedCache, EventBus, EventEnvelope,
-    InfraError, LeaseCoordinator, OutboxItem, OutboxQueue, PresenceRecord, PresenceStore,
+    BackendCapabilities, CacheEntry, CacheFreshness, DistributedCache, InfraError,
+    LeaseCoordinator, OutboxItem, OutboxQueue, PresenceRecord, PresenceStore,
 };
 
 /// Embedded SQL migrations for Suyori canonical state and PostgreSQL HA tables.
@@ -21,67 +23,6 @@ pub async fn run_migrations(pool: &PgPool) -> Result<(), InfraError> {
         .run(pool)
         .await
         .map_err(|err| InfraError::Backend(format!("migration failed: {err}")))
-}
-
-/// HA `EventBus` backed by PostgreSQL `LISTEN/NOTIFY` (`suyori_events` channel).
-#[derive(Debug, Clone)]
-pub struct PostgresEventBus {
-    pool: PgPool,
-    tx: broadcast::Sender<EventEnvelope>,
-}
-
-impl PostgresEventBus {
-    /// Create a PostgreSQL `LISTEN/NOTIFY` event bus and spawn its background listener task.
-    pub async fn connect(pool: PgPool, buffer_capacity: usize) -> Result<Self, InfraError> {
-        let (tx, _) = broadcast::channel(buffer_capacity.max(64));
-        let mut listener = sqlx::postgres::PgListener::connect_with(&pool).await?;
-        listener.listen("suyori_events").await?;
-        let tx_clone = tx.clone();
-
-        tokio::spawn(async move {
-            loop {
-                match listener.recv().await {
-                    Ok(notification) => {
-                        if let Ok(envelope) =
-                            serde_json::from_str::<EventEnvelope>(notification.payload())
-                        {
-                            let _ = tx_clone.send(envelope);
-                        }
-                    }
-                    Err(err) => {
-                        tracing::warn!(error = %err, "postgres LISTEN/NOTIFY recv error");
-                        tokio::time::sleep(Duration::from_secs(1)).await;
-                    }
-                }
-            }
-        });
-
-        Ok(Self { pool, tx })
-    }
-}
-
-impl EventBus for PostgresEventBus {
-    fn capabilities(&self) -> BackendCapabilities {
-        BackendCapabilities {
-            implementation: "postgres",
-            supports_ha: true,
-            durable: false,
-            ordered: true,
-        }
-    }
-
-    async fn publish(&self, event: EventEnvelope) -> Result<(), InfraError> {
-        let encoded = serde_json::to_string(&event)?;
-        sqlx::query("SELECT pg_notify('suyori_events', $1)")
-            .bind(encoded)
-            .execute(&self.pool)
-            .await?;
-        Ok(())
-    }
-
-    fn subscribe(&self) -> broadcast::Receiver<EventEnvelope> {
-        self.tx.subscribe()
-    }
 }
 
 /// HA stale-while-revalidate cache backed by `infra_cache`.
@@ -170,6 +111,22 @@ pub struct PostgresPresenceStore {
 }
 
 impl PostgresPresenceStore {
+    /// Do not remove a replacement WebSocket’s presence on late disconnect.
+    pub async fn clear_connection(
+        &self,
+        profile: Uuid,
+        connection: Uuid,
+    ) -> Result<(), InfraError> {
+        sqlx::query(
+            "DELETE FROM infra_presence WHERE profile_id=$1 AND payload_json->>'connection' = $2",
+        )
+        .bind(profile)
+        .bind(connection.to_string())
+        .execute(&self.pool)
+        .await?;
+        Ok(())
+    }
+
     /// Wrap a `PgPool` as a presence store.
     pub fn new(pool: PgPool) -> Self {
         Self { pool }

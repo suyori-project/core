@@ -1,0 +1,177 @@
+use super::*;
+use crate::api::playback::discovery::build_indexer_canonical_ref;
+use crate::ops::to_proto_domain;
+use suyori_contracts::suyori::common::v1::ExternalId;
+use suyori_domain::media::CanonicalMedia;
+use suyori_domain::media::{AnimeFormat, MediaDomain, ReleaseStatus};
+use suyori_domain::playback::CandidateInput;
+
+fn sample_media(primary_title: &str) -> CanonicalMedia {
+    CanonicalMedia {
+        canonical_id: Uuid::now_v7(),
+        domain: MediaDomain::Anime,
+        anime_format: Some(AnimeFormat::Tv),
+        release_status: ReleaseStatus::Finished,
+        primary_title: primary_title.into(),
+        titles: vec![],
+        synopses: vec![],
+        release_year: Some(2023),
+        started_at: None,
+        ended_at: None,
+        total_episodes: Some(28),
+        runtime_seconds: Some(1440),
+        genres: vec![],
+        tags: vec![],
+        studios: vec![],
+        community_score: None,
+        artwork: vec![],
+        is_adult: false,
+        franchise_root_id: None,
+        external_ids: vec![],
+        relations: vec![],
+        updated_at: OffsetDateTime::now_utc(),
+    }
+}
+
+#[test]
+fn indexer_ref_appends_primary_title_hint_when_missing() {
+    let media = sample_media("Frieren: Beyond Journey's End");
+    let existing = vec![ExternalId {
+        provider: "anilist".into(),
+        domain: EnumValue::from(to_proto_domain(MediaDomain::Anime)),
+        value: "154587".into(),
+        confidence: 1.0,
+        ..Default::default()
+    }];
+
+    let cref = build_indexer_canonical_ref(&media, &existing);
+    assert_eq!(cref.external_ids.len(), 2);
+    let title_hint = cref
+        .external_ids
+        .iter()
+        .find(|e| e.provider == "title")
+        .expect("title external ID hint should be appended");
+    assert_eq!(title_hint.value, "Frieren: Beyond Journey's End");
+    assert_eq!(
+        title_hint.domain,
+        EnumValue::from(to_proto_domain(MediaDomain::Anime))
+    );
+    assert_eq!(title_hint.confidence, 1.0);
+    assert!(media.external_ids.is_empty());
+}
+
+#[test]
+fn indexer_ref_does_not_duplicate_existing_title_hint() {
+    let media = sample_media("Frieren: Beyond Journey's End");
+    let existing = vec![ExternalId {
+        provider: "title".into(),
+        domain: EnumValue::from(to_proto_domain(MediaDomain::Anime)),
+        value: "Existing Title".into(),
+        confidence: 0.9,
+        ..Default::default()
+    }];
+
+    let cref = build_indexer_canonical_ref(&media, &existing);
+    assert_eq!(cref.external_ids.len(), 1);
+    assert_eq!(cref.external_ids[0].value, "Existing Title");
+}
+
+#[test]
+fn indexer_ref_skips_blank_primary_title() {
+    let media = sample_media("   ");
+    let cref = build_indexer_canonical_ref(&media, &[]);
+    assert!(cref.external_ids.is_empty());
+}
+
+fn sample_ranked(id: &str, score: i32, mode: DeliveryMode) -> RankedCandidate {
+    RankedCandidate {
+        candidate: CandidateInput {
+            candidate_id: id.into(),
+            title: id.into(),
+            protocol: "http_direct".into(),
+            size_bytes: 1_000_000,
+            availability: CandidateAvailabilityState::InstantCached,
+            source_plugin_id: "source_mock".into(),
+        },
+        parsed: Default::default(),
+        total_score: score,
+        badges: Vec::new(),
+        predicted_mode: mode,
+    }
+}
+
+#[test]
+fn select_candidate_prefers_direct_playable_when_no_transform_worker() {
+    let ranked = vec![
+        sample_ranked("mkv_remux", 550, DeliveryMode::LosslessRemux),
+        sample_ranked("mp4_direct", 480, DeliveryMode::DirectStream),
+        sample_ranked("mp4_redirect", 460, DeliveryMode::DirectRedirect),
+    ];
+
+    assert_eq!(select_candidate_index(&ranked, None, false), 1);
+    assert_eq!(select_candidate_index(&ranked, Some(""), false), 1);
+    assert_eq!(select_candidate_index(&ranked, Some("   "), false), 1);
+    assert_eq!(select_candidate_index(&ranked, Some("mkv_remux"), false), 0);
+    assert_eq!(select_candidate_index(&ranked, None, true), 0);
+}
+
+#[test]
+fn select_candidate_falls_back_to_top_ranked_when_no_direct_playable_exists() {
+    let ranked = vec![
+        sample_ranked("mkv_remux", 550, DeliveryMode::LosslessRemux),
+        sample_ranked("hevc_transcode", 400, DeliveryMode::VideoTranscode),
+    ];
+
+    assert_eq!(select_candidate_index(&ranked, None, false), 0);
+}
+
+#[test]
+fn negotiation_failure_trace_preserves_prior_decisions_and_mismatch_without_urls() {
+    let spec = StreamSpec {
+        source_plugin_id: "source_mock".into(),
+        container: "mkv".into(),
+        video_codec: "h264".into(),
+        audio_codec: "aac".into(),
+        hdr_profile: "sdr".into(),
+        height: 1080,
+        supports_direct_redirect: false,
+    };
+    let client = ClientProfile {
+        direct_containers: vec!["mp4".into()],
+        video_codecs: vec!["h264".into()],
+        audio_codecs: vec!["aac".into()],
+        subtitle_formats: vec!["vtt".into()],
+        hdr_profiles: vec!["sdr".into()],
+        max_height: 1080,
+        supports_direct_redirect: true,
+    };
+    let prior = vec![FallbackDecisionRecord {
+        step: "ranking".into(),
+        candidate_id: "cand-1".into(),
+        outcome: "accepted".into(),
+        reason: "scored 440 (predicted LosslessRemux)".into(),
+    }];
+
+    let trace = build_negotiation_failure_trace(
+        &spec,
+        &client,
+        DeliveryMode::LosslessRemux,
+        prior,
+        "stream requires remux/transcode but no playback_transform worker is configured",
+        OffsetDateTime::now_utc(),
+    );
+
+    assert_eq!(trace.selected_source_plugin_id, "source_mock");
+    assert_eq!(trace.decisions.len(), 3);
+    assert_eq!(trace.decisions[0].step, "ranking");
+    assert_eq!(trace.decisions[1].step, "direct_play");
+    assert!(trace.decisions[1].reason.contains("container_ok=false"));
+    assert!(trace.decisions[1].reason.contains("video_ok=true"));
+    assert_eq!(trace.decisions[2].step, "negotiation");
+    assert_eq!(trace.decisions[2].outcome, "rejected");
+    assert!(
+        trace.decisions[2]
+            .reason
+            .contains("no playback_transform worker")
+    );
+}

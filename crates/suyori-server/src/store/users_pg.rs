@@ -50,6 +50,7 @@ impl DataStore {
                 .map_err(|e| format!("upsert_user failed: {e}"))?;
                 Ok(user_from_row(&row)?)
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let mut store = lock.write().await;
                 if let Some(existing) = store.users.values_mut().find(|u| {
@@ -98,6 +99,7 @@ impl DataStore {
                 .map_err(|e| format!("get_user_by_subject failed: {e}"))?;
                 row.as_ref().map(user_from_row).transpose()
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let store = lock.read().await;
                 Ok(store
@@ -126,6 +128,7 @@ impl DataStore {
                 .map_err(|e| format!("get_user failed: {e}"))?;
                 row.as_ref().map(user_from_row).transpose()
             }
+            #[cfg(test)]
             Self::Memory(lock) => Ok(lock.read().await.users.get(&user_id).cloned()),
         }
     }
@@ -162,6 +165,7 @@ impl DataStore {
                 }
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let mut store = lock.write().await;
                 let uid = store
@@ -213,6 +217,7 @@ impl DataStore {
                 .map_err(|e| format!("create_session failed: {e}"))?;
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 lock.write()
                     .await
@@ -243,6 +248,7 @@ impl DataStore {
                 .map_err(|e| format!("get_active_session_by_access_hash failed: {e}"))?;
                 row.as_ref().map(session_from_row).transpose()
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let now = OffsetDateTime::now_utc();
                 let store = lock.read().await;
@@ -279,6 +285,7 @@ impl DataStore {
                 .map_err(|e| format!("get_active_session_by_refresh_hash failed: {e}"))?;
                 row.as_ref().map(session_from_row).transpose()
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let store = lock.read().await;
                 Ok(store
@@ -320,6 +327,7 @@ impl DataStore {
                 .map_err(|e| format!("rotate_session_tokens failed: {e}"))?;
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 if let Some(sess) = lock.write().await.sessions.get_mut(&session_id) {
                     sess.access_token_hash = new_access_hash;
@@ -342,6 +350,7 @@ impl DataStore {
                     .map_err(|e| format!("revoke_session failed: {e}"))?;
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 if let Some(sess) = lock.write().await.sessions.get_mut(&session_id) {
                     sess.revoked_at = Some(OffsetDateTime::now_utc());

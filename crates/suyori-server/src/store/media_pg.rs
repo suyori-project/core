@@ -1,18 +1,15 @@
 //! PostgreSQL persistence (with unit-test memory mirror) for canonical media, episodes, and dataset loading.
 
-use std::collections::{BTreeMap, HashMap};
+mod dataset;
+mod rows;
+mod titles;
 
 use sqlx::Row;
-use suyori_domain::media::{
-    AnimeFormat, Artwork, CanonicalEpisode, CanonicalMedia, CanonicalRelation, EpisodeKind,
-    ExternalId, LocalizedText, MediaDomain, RelationType, ReleaseStatus,
-};
-use suyori_domain::smart_view::InMemoryDataset;
-use time::OffsetDateTime;
+use suyori_domain::media::{CanonicalEpisode, CanonicalMedia, MediaDomain};
 use uuid::Uuid;
 
 use super::DataStore;
-use super::library_pg::library_entry_from_row;
+use rows::{episode_from_row, load_external_ids, load_relations, media_from_row};
 
 impl DataStore {
     /// Upsert canonical media, external IDs, relations, and episodes cleanly into PostgreSQL.
@@ -129,9 +126,11 @@ impl DataStore {
                            SET season_number = EXCLUDED.season_number,
                                episode_number = EXCLUDED.episode_number,
                                absolute_number = EXCLUDED.absolute_number,
-                               titles_json = EXCLUDED.titles_json,
+                               titles_json = CASE WHEN EXCLUDED.titles_json = '[]'::jsonb
+                                 THEN canonical_episodes.titles_json ELSE EXCLUDED.titles_json END,
                                aired_at = COALESCE(EXCLUDED.aired_at, canonical_episodes.aired_at),
-                               runtime_seconds = COALESCE(EXCLUDED.runtime_seconds, canonical_episodes.runtime_seconds)",
+                               runtime_seconds = COALESCE(EXCLUDED.runtime_seconds, canonical_episodes.runtime_seconds)
+                             WHERE canonical_episodes.canonical_media_id = EXCLUDED.canonical_media_id",
                     )
                     .bind(ep.canonical_episode_id)
                     .bind(media.canonical_id)
@@ -148,6 +147,7 @@ impl DataStore {
                 }
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let id = media.canonical_id;
                 let mut store = lock.write().await;
@@ -184,6 +184,7 @@ impl DataStore {
                     None => Ok(None),
                 }
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let store = lock.read().await;
                 Ok(store
@@ -225,6 +226,7 @@ impl DataStore {
                 media.relations = load_relations(pool, canonical_id).await?;
                 Ok(Some(media))
             }
+            #[cfg(test)]
             Self::Memory(lock) => Ok(lock.read().await.dataset.media.get(&canonical_id).cloned()),
         }
     }
@@ -249,6 +251,7 @@ impl DataStore {
                 .map_err(|e| format!("list_episodes failed: {e}"))?;
                 rows.iter().map(episode_from_row).collect()
             }
+            #[cfg(test)]
             Self::Memory(lock) => Ok(lock
                 .read()
                 .await
@@ -311,6 +314,7 @@ impl DataStore {
                 }
                 Ok(out)
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let q = query.trim().to_ascii_lowercase();
                 let store = lock.read().await;
@@ -332,249 +336,4 @@ impl DataStore {
             }
         }
     }
-
-    /// Build a profile-scoped [`InMemoryDataset`] snapshot directly from PostgreSQL
-    /// for SmartView and Shelf layout evaluation.
-    pub async fn load_dataset_for_profile(
-        &self,
-        profile_id: Uuid,
-    ) -> Result<InMemoryDataset, String> {
-        match self {
-            Self::Postgres(pool) => {
-                let media_rows = sqlx::query(
-                    "SELECT canonical_id, domain, anime_format, release_status, primary_title,
-                            titles_json, synopses_json, release_year, started_at, ended_at,
-                            total_episodes, runtime_seconds, genres, tags, studios,
-                            community_score, artwork_json, is_adult, franchise_root_id, updated_at
-                     FROM canonical_media",
-                )
-                .fetch_all(pool)
-                .await
-                .map_err(|e| format!("load_dataset media failed: {e}"))?;
-
-                let mut media_map = BTreeMap::new();
-                for row in &media_rows {
-                    let m = media_from_row(row)?;
-                    media_map.insert(m.canonical_id, m);
-                }
-
-                let rel_rows = sqlx::query(
-                    "SELECT source_id, target_id, relation_type, source_plugin_id FROM media_relations",
-                )
-                .fetch_all(pool)
-                .await
-                .map_err(|e| format!("load_dataset relations failed: {e}"))?;
-                for row in rel_rows {
-                    let source_id: Uuid = row.try_get("source_id").map_err(|e| e.to_string())?;
-                    let target_id: Uuid = row.try_get("target_id").map_err(|e| e.to_string())?;
-                    let rel_raw: String =
-                        row.try_get("relation_type").map_err(|e| e.to_string())?;
-                    let plugin: String =
-                        row.try_get("source_plugin_id").map_err(|e| e.to_string())?;
-                    if let (Some(m), Ok(rt)) =
-                        (media_map.get_mut(&source_id), RelationType::parse(&rel_raw))
-                    {
-                        m.relations.push(CanonicalRelation {
-                            target_id,
-                            relation_type: rt,
-                            source_plugin_id: plugin,
-                        });
-                    }
-                }
-
-                let lib_rows = sqlx::query(
-                    "SELECT canonical_media_id, status, progress_count, rewatch_count,
-                            score_normalized, started_at, completed_at, last_watched_at,
-                            notes, is_private, custom_lists, updated_at
-                     FROM library_entries WHERE profile_id = $1",
-                )
-                .bind(profile_id)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| format!("load_dataset library failed: {e}"))?;
-
-                let mut profile_lib = HashMap::new();
-                let mut last_watched = HashMap::new();
-                for row in lib_rows {
-                    let mid: Uuid = row
-                        .try_get("canonical_media_id")
-                        .map_err(|e| e.to_string())?;
-                    let entry = library_entry_from_row(&row)?;
-                    if let Ok(Some(lw)) =
-                        row.try_get::<Option<OffsetDateTime>, _>("last_watched_at")
-                    {
-                        last_watched.insert((profile_id, mid), lw);
-                    }
-                    profile_lib.insert(mid, entry);
-                }
-
-                let mut libraries = HashMap::new();
-                libraries.insert(profile_id, profile_lib);
-
-                Ok(InMemoryDataset {
-                    media: media_map,
-                    libraries,
-                    last_watched,
-                    catalog_items: BTreeMap::new(),
-                    degraded_catalogs: BTreeMap::new(),
-                })
-            }
-            Self::Memory(lock) => Ok(lock.read().await.dataset.clone()),
-        }
-    }
-}
-
-async fn load_external_ids(
-    pool: &sqlx::PgPool,
-    canonical_id: Uuid,
-) -> Result<Vec<ExternalId>, String> {
-    let rows = sqlx::query(
-        "SELECT provider, domain, external_value, confidence, source_plugin_id
-         FROM media_external_ids WHERE canonical_id = $1",
-    )
-    .bind(canonical_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| format!("load_external_ids failed: {e}"))?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let dom_raw: String = r.try_get("domain").map_err(|e| e.to_string())?;
-        let domain = MediaDomain::parse(&dom_raw).unwrap_or(MediaDomain::Anime);
-        out.push(ExternalId {
-            provider: r.try_get("provider").map_err(|e| e.to_string())?,
-            domain,
-            value: r.try_get("external_value").map_err(|e| e.to_string())?,
-            confidence: r.try_get("confidence").unwrap_or(1.0),
-            source_plugin_id: r.try_get("source_plugin_id").map_err(|e| e.to_string())?,
-        });
-    }
-    Ok(out)
-}
-
-async fn load_relations(
-    pool: &sqlx::PgPool,
-    canonical_id: Uuid,
-) -> Result<Vec<CanonicalRelation>, String> {
-    let rows = sqlx::query(
-        "SELECT target_id, relation_type, source_plugin_id
-         FROM media_relations WHERE source_id = $1",
-    )
-    .bind(canonical_id)
-    .fetch_all(pool)
-    .await
-    .map_err(|e| format!("load_relations failed: {e}"))?;
-    let mut out = Vec::with_capacity(rows.len());
-    for r in rows {
-        let rt_raw: String = r.try_get("relation_type").map_err(|e| e.to_string())?;
-        if let Ok(relation_type) = RelationType::parse(&rt_raw) {
-            out.push(CanonicalRelation {
-                target_id: r.try_get("target_id").map_err(|e| e.to_string())?,
-                relation_type,
-                source_plugin_id: r.try_get("source_plugin_id").map_err(|e| e.to_string())?,
-            });
-        }
-    }
-    Ok(out)
-}
-
-fn media_from_row(row: &sqlx::postgres::PgRow) -> Result<CanonicalMedia, String> {
-    let dom_raw: String = row.try_get("domain").map_err(|e| e.to_string())?;
-    let domain = MediaDomain::parse(&dom_raw).unwrap_or(MediaDomain::Anime);
-    let fmt_raw: Option<String> = row.try_get("anime_format").unwrap_or(None);
-    let anime_format = fmt_raw.as_deref().and_then(|s| match s {
-        "tv" => Some(AnimeFormat::Tv),
-        "movie" => Some(AnimeFormat::Movie),
-        "ova" => Some(AnimeFormat::Ova),
-        "ona" => Some(AnimeFormat::Ona),
-        "special" => Some(AnimeFormat::Special),
-        "music" => Some(AnimeFormat::Music),
-        _ => None,
-    });
-    let rel_raw: String = row.try_get("release_status").unwrap_or_default();
-    let release_status = match rel_raw.as_str() {
-        "finished" => ReleaseStatus::Finished,
-        "releasing" => ReleaseStatus::Releasing,
-        "not_yet_released" => ReleaseStatus::NotYetReleased,
-        "cancelled" => ReleaseStatus::Cancelled,
-        "hiatus" => ReleaseStatus::Hiatus,
-        _ => ReleaseStatus::Unknown,
-    };
-    let titles_val: serde_json::Value = row
-        .try_get("titles_json")
-        .unwrap_or_else(|_| serde_json::json!([]));
-    let synopses_val: serde_json::Value = row
-        .try_get("synopses_json")
-        .unwrap_or_else(|_| serde_json::json!([]));
-    let artwork_val: serde_json::Value = row
-        .try_get("artwork_json")
-        .unwrap_or_else(|_| serde_json::json!([]));
-    let titles: Vec<LocalizedText> = serde_json::from_value(titles_val).unwrap_or_default();
-    let synopses: Vec<LocalizedText> = serde_json::from_value(synopses_val).unwrap_or_default();
-    let artwork: Vec<Artwork> = serde_json::from_value(artwork_val).unwrap_or_default();
-    let release_year: Option<i32> = row.try_get("release_year").unwrap_or(None);
-    let total_ep: Option<i32> = row.try_get("total_episodes").unwrap_or(None);
-    let runtime: Option<i32> = row.try_get("runtime_seconds").unwrap_or(None);
-
-    Ok(CanonicalMedia {
-        canonical_id: row.try_get("canonical_id").map_err(|e| e.to_string())?,
-        domain,
-        anime_format,
-        release_status,
-        primary_title: row.try_get("primary_title").map_err(|e| e.to_string())?,
-        titles,
-        synopses,
-        release_year: release_year.and_then(|v| u32::try_from(v).ok()),
-        started_at: row.try_get("started_at").unwrap_or(None),
-        ended_at: row.try_get("ended_at").unwrap_or(None),
-        total_episodes: total_ep.and_then(|v| u32::try_from(v).ok()),
-        runtime_seconds: runtime.and_then(|v| u32::try_from(v).ok()),
-        genres: row.try_get("genres").unwrap_or_default(),
-        tags: row.try_get("tags").unwrap_or_default(),
-        studios: row.try_get("studios").unwrap_or_default(),
-        community_score: row.try_get("community_score").unwrap_or(None),
-        artwork,
-        is_adult: row.try_get("is_adult").unwrap_or(false),
-        franchise_root_id: row.try_get("franchise_root_id").unwrap_or(None),
-        external_ids: Vec::new(),
-        relations: Vec::new(),
-        updated_at: row
-            .try_get("updated_at")
-            .unwrap_or_else(|_| OffsetDateTime::now_utc()),
-    })
-}
-
-fn episode_from_row(row: &sqlx::postgres::PgRow) -> Result<CanonicalEpisode, String> {
-    let kind_raw: String = row.try_get("kind").unwrap_or_default();
-    let kind = match kind_raw.as_str() {
-        "special" => EpisodeKind::Special,
-        "credit" => EpisodeKind::Credit,
-        "trailer" => EpisodeKind::Trailer,
-        "parody" => EpisodeKind::Parody,
-        "other" => EpisodeKind::Other,
-        _ => EpisodeKind::Regular,
-    };
-    let titles_val: serde_json::Value = row
-        .try_get("titles_json")
-        .unwrap_or_else(|_| serde_json::json!([]));
-    let titles: Vec<LocalizedText> = serde_json::from_value(titles_val).unwrap_or_default();
-    let season: Option<i32> = row.try_get("season_number").unwrap_or(None);
-    let ep_num: i32 = row.try_get("episode_number").unwrap_or(1);
-    let abs_num: Option<i32> = row.try_get("absolute_number").unwrap_or(None);
-    let runtime: Option<i32> = row.try_get("runtime_seconds").unwrap_or(None);
-
-    Ok(CanonicalEpisode {
-        canonical_episode_id: row
-            .try_get("canonical_episode_id")
-            .map_err(|e| e.to_string())?,
-        canonical_media_id: row
-            .try_get("canonical_media_id")
-            .map_err(|e| e.to_string())?,
-        kind,
-        season_number: season.and_then(|v| u32::try_from(v).ok()),
-        episode_number: ep_num.max(0) as u32,
-        absolute_number: abs_num.and_then(|v| u32::try_from(v).ok()),
-        titles,
-        aired_at: row.try_get("aired_at").unwrap_or(None),
-        runtime_seconds: runtime.and_then(|v| u32::try_from(v).ok()),
-    })
 }

@@ -1,22 +1,15 @@
-//! Active playback progress reporting, subtitle fetching, and clean session termination.
+//! Profile-scoped progress and watched episode updates.
 
 use std::sync::Arc;
 
 use suyori_contracts::connectrpc::{ConnectError, RequestContext, Response, ServiceResult};
 use suyori_contracts::suyori::api::v1::{
-    FetchSubtitleRequest, FetchSubtitleResponse, ReportPlaybackProgressRequest,
-    ReportPlaybackProgressResponse, StopPlaybackSessionRequest, StopPlaybackSessionResponse,
-};
-use suyori_contracts::suyori::plugin::v1::{
-    FetchSubtitleRequest as PluginFetchSubtitleRequest, ReleaseSourceSessionRequest,
-    SourcePluginServiceClient, SubtitlesPluginServiceClient,
+    ReportPlaybackProgressRequest, ReportPlaybackProgressResponse,
 };
 use suyori_domain::sync::{LibraryEntryState, WatchStatus};
 use time::OffsetDateTime;
-use uuid::Uuid;
 
 use crate::auth_ctx::{require_caller, require_owned_profile};
-use crate::registry::PluginRegistry;
 use crate::state::CoreState;
 use crate::store::WatchedEpisodeRecord;
 
@@ -35,11 +28,26 @@ pub(super) async fn report_playback_progress_impl(
     let profile = require_owned_profile(state, &caller, &req.profile_id).await?;
     let media_id = parse_uuid(&req.canonical_media_id, "canonical_media_id")?;
 
-    if !state
-        .store
-        .claim_idempotency_key(&req.idempotency_key)
-        .await
-        .map_err(|e| ConnectError::internal(format!("idempotency check failed: {e}")))?
+    if !req.position_seconds.is_finite()
+        || req.position_seconds < 0.0
+        || !req.duration_seconds.is_finite()
+        || req.duration_seconds < 0.0
+    {
+        return Err(ConnectError::invalid_argument(
+            "invalid position or duration",
+        ));
+    }
+    let key = req.idempotency_key.trim();
+    if !key.is_empty()
+        && !state
+            .store
+            .claim_idempotency_key(&format!(
+                "playback:{}:{}",
+                profile.profile_id,
+                hex::encode(crate::store::hash_token(key))
+            ))
+            .await
+            .map_err(|e| ConnectError::internal(format!("idempotency check failed: {e}")))?
     {
         return Ok(Response::new(ReportPlaybackProgressResponse {
             auto_marked_watched: false,
@@ -64,10 +72,25 @@ pub(super) async fn report_playback_progress_impl(
         && (req.position_seconds / req.duration_seconds) >= AUTO_WATCH_COMPLETION_RATIO;
 
     let mut episode_number_watched: Option<u32> = None;
-    if let Some(raw_ep) = req.canonical_episode_id.as_deref()
-        && let Ok(ep_id) = Uuid::parse_str(raw_ep.trim())
+    if let Some(raw_ep) = req
+        .canonical_episode_id
+        .as_deref()
+        .filter(|v| !v.trim().is_empty())
     {
-        let _ = state
+        let ep_id = parse_uuid(raw_ep, "canonical_episode_id")?;
+        let episodes = state
+            .store
+            .list_episodes(media_id)
+            .await
+            .map_err(|_| ConnectError::internal("episode lookup failed"))?;
+        let ep = episodes
+            .iter()
+            .find(|e| e.canonical_episode_id == ep_id)
+            .ok_or_else(|| {
+                ConnectError::invalid_argument("episode does not belong to this media")
+            })?;
+        episode_number_watched = Some(ep.episode_number);
+        state
             .store
             .upsert_watched_episode(WatchedEpisodeRecord {
                 profile_id: profile.profile_id,
@@ -78,13 +101,8 @@ pub(super) async fn report_playback_progress_impl(
                 completed,
                 watched_at: now,
             })
-            .await;
-        if let Ok(eps) = state.store.list_episodes(media_id).await {
-            episode_number_watched = eps
-                .into_iter()
-                .find(|e| e.canonical_episode_id == ep_id)
-                .map(|e| e.episode_number);
-        }
+            .await
+            .map_err(|_| ConnectError::internal("episode progress write failed"))?;
     }
 
     let mut entry = state
@@ -153,178 +171,4 @@ pub(super) async fn report_playback_progress_impl(
         auto_marked_watched: completed,
         ..Default::default()
     }))
-}
-
-pub(super) async fn fetch_subtitle_impl(
-    state: &Arc<CoreState>,
-    ctx: RequestContext,
-    req: FetchSubtitleRequest,
-) -> ServiceResult<FetchSubtitleResponse> {
-    let caller = require_caller(state, &ctx).await?;
-    let profile = require_owned_profile(state, &caller, &req.profile_id).await?;
-    let track_id = req.track_id.trim();
-    if track_id.is_empty() {
-        return Err(ConnectError::invalid_argument("track_id must not be empty"));
-    }
-
-    let sub_ref = state
-        .subtitle_refs
-        .read()
-        .await
-        .get(&(profile.profile_id, track_id.to_owned()))
-        .cloned();
-
-    if let Some(r) = sub_ref {
-        if let Some(url) = r.direct_url {
-            let resp =
-                state.http_client.get(&url).send().await.map_err(|e| {
-                    ConnectError::unavailable(format!("subtitle fetch failed: {e}"))
-                })?;
-            if !resp.status().is_success() {
-                return Err(ConnectError::unavailable(format!(
-                    "subtitle upstream returned HTTP {}",
-                    resp.status().as_u16()
-                )));
-            }
-            let bytes = resp
-                .bytes()
-                .await
-                .map_err(|e| ConnectError::unavailable(format!("subtitle read failed: {e}")))?;
-            let content_type = match r.format.as_str() {
-                "vtt" | "webvtt" => "text/vtt; charset=utf-8",
-                _ => "text/plain; charset=utf-8",
-            };
-            return Ok(Response::new(FetchSubtitleResponse {
-                format: r.format,
-                content_type: content_type.into(),
-                payload: bytes.to_vec(),
-                ..Default::default()
-            }));
-        }
-        if let (Some(pid), Some(prov_id)) = (r.plugin_id, r.provider_subtitle_id) {
-            let fetched = state
-                .plugins
-                .execute_guarded(&pid, |cfg| async move {
-                    let http = PluginRegistry::http_client_for(&cfg)?;
-                    let client = SubtitlesPluginServiceClient::new(http, cfg);
-                    let resp = client
-                        .fetch_subtitle(PluginFetchSubtitleRequest {
-                            track_id: prov_id,
-                            ..Default::default()
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    Ok(resp.into_view().to_owned_message())
-                })
-                .await
-                .map_err(|e| ConnectError::unavailable(format!("subtitle plugin failed: {e}")))?;
-            return Ok(Response::new(FetchSubtitleResponse {
-                format: fetched.format,
-                content_type: fetched.content_type,
-                payload: fetched.payload,
-                ..Default::default()
-            }));
-        }
-    }
-
-    // Direct fallback to explicitly named subtitle plugin.
-    if !req.source_plugin_id.trim().is_empty() {
-        let pid = req.source_plugin_id.trim().to_owned();
-        let tid = track_id.to_owned();
-        let fetched = state
-            .plugins
-            .execute_guarded(&pid, |cfg| async move {
-                let http = PluginRegistry::http_client_for(&cfg)?;
-                let client = SubtitlesPluginServiceClient::new(http, cfg);
-                let resp = client
-                    .fetch_subtitle(PluginFetchSubtitleRequest {
-                        track_id: tid,
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(resp.into_view().to_owned_message())
-            })
-            .await
-            .map_err(|e| ConnectError::unavailable(format!("subtitle fetch failed: {e}")))?;
-        return Ok(Response::new(FetchSubtitleResponse {
-            format: fetched.format,
-            content_type: fetched.content_type,
-            payload: fetched.payload,
-            ..Default::default()
-        }));
-    }
-
-    Err(ConnectError::not_found("subtitle track not found"))
-}
-
-pub(super) async fn stop_playback_session_impl(
-    state: &Arc<CoreState>,
-    ctx: RequestContext,
-    req: StopPlaybackSessionRequest,
-) -> ServiceResult<StopPlaybackSessionResponse> {
-    let caller = require_caller(state, &ctx).await?;
-    let profile = require_owned_profile(state, &caller, &req.profile_id).await?;
-    let sess_id = req.playback_session_id.trim();
-
-    let removed = {
-        let mut map = state.active_playback_sessions.write().await;
-        if map
-            .get(sess_id)
-            .is_some_and(|s| s.profile_id == profile.profile_id)
-        {
-            map.remove(sess_id)
-        } else {
-            None
-        }
-    };
-
-    let Some(active) = removed else {
-        return Ok(Response::new(StopPlaybackSessionResponse {
-            released: false,
-            ..Default::default()
-        }));
-    };
-
-    if let (Some(pid), Some(src_sess)) = (active.source_plugin_id, active.source_session_id) {
-        release_source_session_best_effort(state, &pid, src_sess).await;
-    }
-
-    Ok(Response::new(StopPlaybackSessionResponse {
-        released: true,
-        ..Default::default()
-    }))
-}
-
-/// Best-effort source session cleanup so upstream source slots are never leaked.
-pub(super) async fn release_source_session_best_effort(
-    state: &CoreState,
-    plugin_id: &str,
-    source_session_id: String,
-) {
-    if source_session_id.trim().is_empty() {
-        return;
-    }
-    if let Err(err) = state
-        .plugins
-        .execute_guarded(plugin_id, |cfg| async move {
-            let http = PluginRegistry::http_client_for(&cfg)?;
-            let client = SourcePluginServiceClient::new(http, cfg);
-            client
-                .release_source_session(ReleaseSourceSessionRequest {
-                    session_id: source_session_id,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(())
-        })
-        .await
-    {
-        tracing::warn!(
-            plugin_id = %plugin_id,
-            error = %err,
-            "best-effort ReleaseSourceSession failed"
-        );
-    }
 }

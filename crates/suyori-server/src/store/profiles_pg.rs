@@ -33,6 +33,7 @@ impl DataStore {
                 }
                 Ok(out)
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let store = lock.read().await;
                 Ok(store
@@ -45,17 +46,22 @@ impl DataStore {
         }
     }
 
-    /// Fetch a single profile by `profile_id`.
-    pub async fn get_profile(&self, profile_id: Uuid) -> Result<Option<ProfileRecord>, String> {
+    /// Fetch a profile only within the authenticated user’s account.
+    pub async fn get_owned_profile(
+        &self,
+        profile_id: Uuid,
+        user_id: Uuid,
+    ) -> Result<Option<ProfileRecord>, String> {
         match self {
             Self::Postgres(pool) => {
                 let row = sqlx::query(
                     "SELECT p.profile_id, p.user_id, p.name, p.is_default, p.playback_prefs_json, u.roles
                      FROM profiles p
                      JOIN users u ON u.user_id = p.user_id
-                     WHERE p.profile_id = $1",
+                     WHERE p.profile_id = $1 AND p.user_id = $2",
                 )
                 .bind(profile_id)
+                .bind(user_id)
                 .fetch_optional(pool)
                 .await
                 .map_err(|e| format!("get_profile failed: {e}"))?;
@@ -68,7 +74,14 @@ impl DataStore {
                     None => Ok(None),
                 }
             }
-            Self::Memory(lock) => Ok(lock.read().await.profiles.get(&profile_id).cloned()),
+            #[cfg(test)]
+            Self::Memory(lock) => Ok(lock
+                .read()
+                .await
+                .profiles
+                .get(&profile_id)
+                .filter(|p| p.user_id == user_id)
+                .cloned()),
         }
     }
 
@@ -91,7 +104,7 @@ impl DataStore {
                        SET name = EXCLUDED.name,
                            is_default = EXCLUDED.is_default,
                            playback_prefs_json = EXCLUDED.playback_prefs_json,
-                           updated_at = NOW()",
+                           updated_at = NOW() WHERE profiles.user_id = EXCLUDED.user_id",
                 )
                 .bind(profile.profile_id)
                 .bind(profile.user_id)
@@ -101,10 +114,11 @@ impl DataStore {
                 .execute(pool)
                 .await
                 .map_err(|e| format!("upsert_profile failed: {e}"))?;
-                self.get_profile(profile.profile_id)
+                self.get_owned_profile(profile.profile_id, profile.user_id)
                     .await?
                     .ok_or_else(|| "profile vanished after upsert".into())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 lock.write()
                     .await
@@ -146,6 +160,7 @@ impl DataStore {
                 .map_err(|e| format!("upsert_tracker_link failed: {e}"))?;
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let mut store = lock.write().await;
                 let info = TrackerLinkInfo {
@@ -192,6 +207,7 @@ impl DataStore {
                 .map_err(|e| format!("update_tracker_sync_cursor failed: {e}"))?;
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let mut store = lock.write().await;
                 if let Some(link) = store
@@ -234,6 +250,7 @@ impl DataStore {
                 .map_err(|e| format!("list_stored_tracker_links failed: {e}"))?;
                 rows.iter().map(tracker_link_from_row).collect()
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let store = lock.read().await;
                 Ok(store
@@ -290,6 +307,7 @@ impl DataStore {
                 .map_err(|e| format!("delete_tracker_snapshots failed: {e}"))?;
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let mut store = lock.write().await;
                 store
@@ -322,6 +340,7 @@ impl DataStore {
                 .map_err(|e| format!("latest_sync_time_for_plugin failed: {e}"))?;
                 row.try_get("latest").map_err(|e| e.to_string())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let store = lock.read().await;
                 Ok(store

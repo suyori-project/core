@@ -153,6 +153,24 @@ pub struct InMemoryPresenceStore {
     records: Arc<RwLock<HashMap<Uuid, PresenceRecord>>>,
 }
 
+impl InMemoryPresenceStore {
+    /// Remove presence only when the closing connection still owns the record.
+    pub async fn clear_connection(
+        &self,
+        profile: Uuid,
+        connection: Uuid,
+    ) -> Result<(), InfraError> {
+        let mut records = self.records.write().await;
+        if records
+            .get(&profile)
+            .is_some_and(|r| r.payload["connection"] == connection.to_string())
+        {
+            records.remove(&profile);
+        }
+        Ok(())
+    }
+}
+
 impl PresenceStore for InMemoryPresenceStore {
     fn capabilities(&self) -> BackendCapabilities {
         BackendCapabilities {

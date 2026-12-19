@@ -760,12 +760,14 @@ async fn multi_user_auth_isolation_field_mask_and_ops_work_end_to_end() {
 /// Real PostgreSQL integration test verifying migrations, HA infrastructure capabilities,
 /// strict multi-user isolation, and full persistence across a `CoreState` restart.
 ///
-/// Executes whenever `SUYORI_TEST_DATABASE_URL` is provided in the environment (CI & local podman).
+/// The container suite supplies a private DSN file and a live TLS PostgreSQL instance.
 #[tokio::test]
+#[ignore = "run via tests/container/run.py with a private PostgreSQL TLS fixture"]
 async fn postgres_persistence_and_isolation_survive_full_restart() {
-    let Ok(dsn) = std::env::var("SUYORI_TEST_DATABASE_URL") else {
-        return;
-    };
+    let path = std::env::var("SUYORI_TEST_DATABASE_DSN_FILE").expect("test DSN file required");
+    let dsn = std::fs::read_to_string(path).expect("read test PostgreSQL DSN file");
+    let dsn = dsn.trim();
+    let _ = rustls::crypto::aws_lc_rs::default_provider().install_default();
 
     let bound = Server::bind("127.0.0.1:0".parse::<SocketAddr>().unwrap())
         .await
@@ -785,7 +787,7 @@ async fn postgres_persistence_and_isolation_survive_full_restart() {
 
     let pool1 = PgPoolOptions::new()
         .max_connections(4)
-        .connect(&dsn)
+        .connect(dsn)
         .await
         .unwrap();
     run_migrations(&pool1)
@@ -860,7 +862,7 @@ async fn postgres_persistence_and_isolation_survive_full_restart() {
     // Boot a brand-new CoreState connected to the same PostgreSQL database.
     let pool2 = PgPoolOptions::new()
         .max_connections(4)
-        .connect(&dsn)
+        .connect(dsn)
         .await
         .unwrap();
     let cfg2 = ServerConfig::from_yaml_str(&test_server_yaml(

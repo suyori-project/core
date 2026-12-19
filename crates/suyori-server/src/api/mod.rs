@@ -57,6 +57,7 @@ pub fn build_public_axum_router(state: Arc<CoreState>) -> axum::Router {
     let app = axum::Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/readyz", get(readyz_handler))
+        .route("/ws/watch-together/{room_id}", get(watch_together::upgrade))
         .route("/scim/v2/{*path}", any(handle_scim_http))
         .route("/scim/v2", any(handle_scim_http))
         .with_state(state)

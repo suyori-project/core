@@ -56,6 +56,7 @@ impl DataStore {
                 .map_err(|e| format!("upsert_library_entry failed: {e}"))?;
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let mut store = lock.write().await;
                 store
@@ -96,6 +97,7 @@ impl DataStore {
                 .map_err(|e| format!("get_library_entry failed: {e}"))?;
                 row.as_ref().map(library_entry_from_row).transpose()
             }
+            #[cfg(test)]
             Self::Memory(lock) => Ok(lock
                 .read()
                 .await
@@ -147,6 +149,7 @@ impl DataStore {
                 }
                 Ok(out)
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let store = lock.read().await;
                 let Some(lib) = store.dataset.libraries.get(&profile_id) else {
@@ -188,6 +191,7 @@ impl DataStore {
                 .map_err(|e| format!("delete_library_entry failed: {e}"))?;
                 Ok(res.rows_affected() > 0)
             }
+            #[cfg(test)]
             Self::Memory(lock) => Ok(lock
                 .write()
                 .await
@@ -226,6 +230,7 @@ impl DataStore {
                 .map_err(|e| format!("upsert_watched_episode failed: {e}"))?;
                 Ok(())
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 lock.write()
                     .await
@@ -256,6 +261,7 @@ impl DataStore {
                 let cnt: i32 = row.try_get("cnt").map_err(|e| e.to_string())?;
                 Ok(cnt.max(0) as u32)
             }
+            #[cfg(test)]
             Self::Memory(lock) => {
                 let store = lock.read().await;
                 Ok(store

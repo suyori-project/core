@@ -1,9 +1,14 @@
 //! `suyori.api.v1.PlaybackService` — Live storage/indexer/intel/source/subtitle resolution,
 //! direct-play-first negotiation, sidecar/plugin subtitles, progress sync, and session cleanup.
 
+mod cleanup;
+mod discovery;
+mod enrichment;
 mod helpers;
 mod resolve;
 mod session;
+mod source;
+mod transform;
 
 use std::sync::Arc;
 
@@ -49,7 +54,7 @@ impl PlaybackService for PlaybackServiceImpl {
         ctx: RequestContext,
         request: ServiceRequest<'_, FetchSubtitleRequest>,
     ) -> ServiceResult<impl Encodable<FetchSubtitleResponse> + Send + use<'a>> {
-        session::fetch_subtitle_impl(&self.state, ctx, request.to_owned_message()).await
+        enrichment::fetch_subtitle_impl(&self.state, ctx, request.to_owned_message()).await
     }
 
     async fn stop_playback_session<'a>(
@@ -57,6 +62,6 @@ impl PlaybackService for PlaybackServiceImpl {
         ctx: RequestContext,
         request: ServiceRequest<'_, StopPlaybackSessionRequest>,
     ) -> ServiceResult<impl Encodable<StopPlaybackSessionResponse> + Send + use<'a>> {
-        session::stop_playback_session_impl(&self.state, ctx, request.to_owned_message()).await
+        cleanup::stop_playback_session_impl(&self.state, ctx, request.to_owned_message()).await
     }
 }

@@ -42,15 +42,16 @@ use suyori_contracts::suyori::plugin::v1::{
     ListRemoteEntriesRequest, ListRemoteEntriesResponse, MediaMetadata, MediaStreamDescriptor,
     MetadataCapabilities, MetadataPluginService, MetadataPluginServiceExt, PluginCategory,
     PluginManifest, PluginService, PluginServiceExt, PollDeviceFlowRequest, PollDeviceFlowResponse,
-    RefreshTokenRequest, RefreshTokenResponse, RefreshTrackerOAuthRequest,
-    RefreshTrackerOAuthResponse, ReleaseCandidate, ReleaseProtocol, ReleaseSourceSessionRequest,
-    ReleaseSourceSessionResponse, RemoteLibraryEntry, ResolveStreamRequest, ResolveStreamResponse,
-    SearchByIdsRequest, SearchByIdsResponse, SearchMediaMetadataRequest,
-    SearchMediaMetadataResponse, SourcePluginService, SourcePluginServiceExt,
-    StartAuthorizationRequest, StartAuthorizationResponse, StartDeviceFlowRequest,
-    StartDeviceFlowResponse, StartTrackerOAuthRequest, StartTrackerOAuthResponse,
-    UpsertRemoteEntriesRequest, UpsertRemoteEntriesResponse, ValidateConfigRequest,
-    ValidateConfigResponse, ValidateCredentialRequest, ValidateCredentialResponse,
+    PrewarmCandidateRequest, PrewarmCandidateResponse, RefreshTokenRequest, RefreshTokenResponse,
+    RefreshTrackerOAuthRequest, RefreshTrackerOAuthResponse, ReleaseCandidate, ReleaseProtocol,
+    ReleaseSourceSessionRequest, ReleaseSourceSessionResponse, RemoteLibraryEntry,
+    ResolveStreamRequest, ResolveStreamResponse, SearchByIdsRequest, SearchByIdsResponse,
+    SearchMediaMetadataRequest, SearchMediaMetadataResponse, SourcePluginService,
+    SourcePluginServiceExt, StartAuthorizationRequest, StartAuthorizationResponse,
+    StartDeviceFlowRequest, StartDeviceFlowResponse, StartTrackerOAuthRequest,
+    StartTrackerOAuthResponse, UpsertRemoteEntriesRequest, UpsertRemoteEntriesResponse,
+    ValidateConfigRequest, ValidateConfigResponse, ValidateCredentialRequest,
+    ValidateCredentialResponse,
 };
 use suyori_domain::media::{AnimeFormat, CanonicalMedia, EpisodeKind, MediaDomain, ReleaseStatus};
 use suyori_server::api::sync_runtime::resolve_or_ingest_media_batch;
@@ -505,6 +506,16 @@ impl SourcePluginService for MockSourcePlugin {
             items,
             ..Default::default()
         }))
+    }
+
+    async fn prewarm_candidate<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _req: ServiceRequest<'_, PrewarmCandidateRequest>,
+    ) -> ServiceResult<impl Encodable<PrewarmCandidateResponse> + Send + use<'a>> {
+        Err::<Response<PrewarmCandidateResponse>, _>(ConnectError::unimplemented(
+            "prewarm not supported",
+        ))
     }
 
     async fn resolve_stream<'a>(
@@ -1204,13 +1215,15 @@ async fn playback_prefers_direct_playable_candidate_without_transform_worker() {
         .to_owned_message();
 
     // Verify top ranked option was MKV, yet MP4 was chosen and resolved!
+    assert_eq!(resp.alternative_options.len(), 2);
+    assert_eq!(resp.fallback_options.len(), 1);
     assert_eq!(
-        resp.fallback_options[0].option_id,
-        "source:source_mock:cand-mkv-uhd"
+        resp.alternative_options[0].option_id,
+        resp.fallback_options[0].option_id
     );
     assert_eq!(
-        resp.fallback_options[1].option_id,
-        "source:source_mock:cand-mp4-direct"
+        resp.alternative_options[1].option_id,
+        resp.selected_option_id
     );
     let resolved = source.resolved_candidates.lock().await;
     assert_eq!(resolved.as_slice(), &["cand-mp4-direct"]);
@@ -1316,7 +1329,7 @@ async fn playback_negotiation_failure_releases_source_session_and_records_trace(
     let released = source.released_sessions.lock().await;
     assert_eq!(released.as_slice(), &["src-sess-cand-mkv-only"]);
     assert!(
-        state.active_playback_sessions.read().await.is_empty(),
+        state.store.active_playback_count().await.unwrap() == 0,
         "failed playback resolution must not leave an active session behind"
     );
 

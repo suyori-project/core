@@ -37,3 +37,14 @@ mod tests {
         );
     }
 }
+
+// Embed the in-memory fixtures only into the test harness. Release builds
+// cannot construct a test store or start with a placeholder encryption key.
+#[cfg(test)]
+extern crate self as suyori_server;
+#[cfg(test)]
+#[path = "../tests/suites/integration.rs"]
+mod integration;
+#[cfg(test)]
+#[path = "../tests/suites/sync_and_playback.rs"]
+mod sync_and_playback;
