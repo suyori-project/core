@@ -235,6 +235,60 @@ def delete_and_poll(stack, provider):
     )
 
 
+def replace_account(stack, provider):
+    _, profile, access = stack.actors[0]
+    _, _, guest = stack.actors[1]
+    base = {"profileId": profile, "pluginId": PLUGIN}
+    original = stack.sql("SELECT account_handle FROM profile_tracker_links")
+    before = len(provider.saved)
+    provider.reject = True
+    change = {"profileId": profile, "canonicalMediaId": stack.media, "notes": "Pending edit"}
+    rpc(stack.a, "LibraryService/UpdateLibraryEntry", change, access)
+    wait_for(
+        lambda: (
+            stack.sql(
+                "SELECT count(*) FROM infra_outbox WHERE completed_at IS NULL AND last_error IS NOT NULL"
+            )
+            == "1"
+        )
+    )
+    assert stack.authorize() == original
+    status(stack, 1)
+    assert stack.sql("SELECT count(*) FROM tracker_sync_snapshots") == "1"
+
+    # A different account has never seen this title. Its empty list must
+    # neither replay the first account's pending edit nor imply a deletion.
+    provider.viewer += 1
+    provider.entry = None
+    assert stack.authorize() != original
+    provider.reject = False
+    assert (
+        stack.sql("SELECT last_synced_at IS NULL AND last_watermark IS NULL FROM profile_tracker_links")
+        == "t"
+    )
+    assert pending(stack)
+    status(stack, 0)
+    for address in (stack.a, stack.b):
+        response = rpc(address, "LibraryService/TriggerLibrarySync", {**base, "pullRemote": True}, access)
+        assert not response.get("deletedEntries") and not response.get("pushedEntries")
+        assert stack.sql("SELECT count(*) FROM tracker_sync_snapshots") == "0"
+        assert stack.sql("SELECT notes FROM library_entries") == change["notes"]
+    assert len(provider.saved) == before
+
+    provider.reject = True
+    rpc(stack.b, "LibraryService/UpdateLibraryEntry", {**change, "notes": "New edit"}, access)
+    wait_for(lambda: pending(stack, 1))
+    rpc(stack.b, "ProfileService/UnlinkProfileTracker", base, guest, "permission_denied")
+    status(stack, 1)
+    rpc(stack.a, "ProfileService/UnlinkProfileTracker", base, access)
+    assert pending(stack) and stack.sql("SELECT count(*) FROM profile_tracker_links") == "0"
+    status(stack, 0)
+    print(
+        "Reauthorization retained work. Account replacement and unlink isolated pending edits and snapshots",
+        flush=True,
+    )
+
+
 def main():
     with Provider() as provider, TrackerStack(provider) as stack:
         media(stack)
@@ -247,6 +301,7 @@ def main():
         failed_ack(stack, provider)
         concurrent_edit(stack, provider)
         delete_and_poll(stack, provider)
+        replace_account(stack, provider)
 
 
 if __name__ == "__main__":

@@ -16,6 +16,8 @@ An authenticated user can edit their own profile name, preferred languages and d
 
 Core polls linked trackers at `library_sync.poll_interval_seconds`. Use the PostgreSQL lease coordinator for multiple replicas. The PostgreSQL outbox records eligible changes with the library update. If a tracker is unavailable, Core retries with increasing delays. After eight unsuccessful attempts, the change counts as failed. A later edit for the same profile, title and tracker schedules a fresh attempt.
 
+Reauthorizing the same tracker account keeps pending changes. Unlinking or switching to a different account handle clears the previous account's queued changes, sync snapshots and open conflicts. Your local library stays in place.
+
 Operators can inspect pending and failed changes by tracker in `OpsService.ListSyncStatuses`. The isolated `/metrics` endpoint exposes the totals as `suyori_pending_outbox_items` and `suyori_failed_outbox_items`.
 
 ## Playback and Watch Together

@@ -1,16 +1,89 @@
 //! Encrypted tracker credentials and synchronization watermarks.
 
-use sqlx::Row;
+use sqlx::{PgPool, Postgres, Row, Transaction};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{DataStore, StoredTrackerLink, TrackerLinkInfo};
 
+/// Serialize link changes against local writes and reconciliation. A different
+/// account has its own history. Deleting the old link also cascades its queued
+/// deliveries, while refreshing the same account retains pending work.
+async fn edit_link(
+    pool: &PgPool,
+    user: Uuid,
+    profile: Uuid,
+    plugin: &str,
+    replacement: Option<&str>,
+) -> Result<Transaction<'static, Postgres>, String> {
+    let mut tx = pool.begin().await.map_err(|_| "cannot edit tracker link")?;
+    sqlx::query(
+        "SELECT p.profile_id FROM profiles p JOIN users u ON u.user_id=p.user_id
+         WHERE p.user_id=$1 AND p.profile_id=$2 AND u.active FOR UPDATE OF p",
+    )
+    .bind(user)
+    .bind(profile)
+    .fetch_one(&mut *tx)
+    .await
+    .map_err(|_| "profile unavailable")?;
+    let removed = sqlx::query(
+        "DELETE FROM profile_tracker_links WHERE profile_id=$1 AND plugin_id=$2
+         AND account_handle IS DISTINCT FROM $3",
+    )
+    .bind(profile)
+    .bind(plugin)
+    .bind(replacement)
+    .execute(&mut *tx)
+    .await
+    .map_err(|_| "cannot remove tracker link")?;
+    if removed.rows_affected() > 0 || replacement.is_none() {
+        for query in [
+            "DELETE FROM tracker_sync_snapshots WHERE profile_id=$1 AND plugin_id=$2",
+            "DELETE FROM sync_conflicts WHERE profile_id=$1 AND plugin_id=$2 AND NOT resolved",
+        ] {
+            sqlx::query(query)
+                .bind(profile)
+                .bind(plugin)
+                .execute(&mut *tx)
+                .await
+                .map_err(|_| "cannot clear previous tracker state")?;
+        }
+    }
+    Ok(tx)
+}
+
 impl DataStore {
-    /// Persist an AEAD-encrypted external tracker OAuth link for `(profile_id, plugin_id)`.
+    /// Seed a tracker link on an in-memory test profile.
+    #[cfg(test)]
     pub async fn upsert_tracker_link(&self, link: StoredTrackerLink) -> Result<(), String> {
+        let Self::Memory(lock) = self else {
+            return Err("test tracker fixture requires an in-memory profile".into());
+        };
+        let user = lock
+            .read()
+            .await
+            .profiles
+            .get(&link.profile_id)
+            .ok_or("profile unavailable")?
+            .user_id;
+        self.upsert_owned_tracker_link(user, link).await
+    }
+
+    pub(crate) async fn upsert_owned_tracker_link(
+        &self,
+        user: Uuid,
+        link: StoredTrackerLink,
+    ) -> Result<(), String> {
         match self {
             Self::Postgres(pool) => {
+                let mut tx = edit_link(
+                    pool,
+                    user,
+                    link.profile_id,
+                    &link.plugin_id,
+                    Some(&link.account_handle),
+                )
+                .await?;
                 sqlx::query(
                     "INSERT INTO profile_tracker_links (
                         profile_id, plugin_id, account_handle, encrypted_tokens_aead,
@@ -33,14 +106,35 @@ impl DataStore {
                 .bind(link.declaratively_managed)
                 .bind(&link.last_watermark)
                 .bind(link.last_synced_at)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("upsert_tracker_link failed: {e}"))?;
-                Ok(())
+                .map_err(|_| "cannot save tracker link")?;
+                tx.commit()
+                    .await
+                    .map_err(|_| "cannot commit tracker link".into())
             }
             #[cfg(test)]
             Self::Memory(lock) => {
                 let mut store = lock.write().await;
+                if store
+                    .profiles
+                    .get(&link.profile_id)
+                    .is_none_or(|p| p.user_id != user)
+                {
+                    return Err("profile unavailable".into());
+                }
+                if store
+                    .tracker_links
+                    .get(&(link.profile_id, link.plugin_id.clone()))
+                    .is_some_and(|previous| previous.account_handle != link.account_handle)
+                {
+                    store.sync_snapshots.retain(|(id, plugin, _), _| {
+                        *id != link.profile_id || plugin != &link.plugin_id
+                    });
+                    store.open_conflicts.retain(|_, c| {
+                        c.profile_id != link.profile_id || c.plugin_id != link.plugin_id
+                    });
+                }
                 let info = TrackerLinkInfo {
                     plugin_id: link.plugin_id.clone(),
                     account_handle: link.account_handle.clone(),
@@ -62,11 +156,12 @@ impl DataStore {
     /// Update sync watermark and `last_synced_at` after a successful tracker sync.
     pub async fn update_tracker_sync_cursor(
         &self,
-        profile_id: Uuid,
-        plugin_id: &str,
+        link: &StoredTrackerLink,
         watermark: Option<String>,
         synced_at: OffsetDateTime,
     ) -> Result<(), String> {
+        let profile_id = link.profile_id;
+        let plugin_id = link.plugin_id.as_str();
         match self {
             Self::Postgres(pool) => {
                 sqlx::query(
@@ -74,15 +169,17 @@ impl DataStore {
                      SET last_watermark = COALESCE($3, last_watermark),
                          last_synced_at = $4,
                          updated_at = NOW()
-                     WHERE profile_id = $1 AND plugin_id = $2",
+                     WHERE profile_id = $1 AND plugin_id = $2 AND aead_nonce=$5
+                     RETURNING profile_id",
                 )
                 .bind(profile_id)
                 .bind(plugin_id)
                 .bind(&watermark)
                 .bind(synced_at)
-                .execute(pool)
+                .bind(&link.aead_nonce)
+                .fetch_one(pool)
                 .await
-                .map_err(|e| format!("update_tracker_sync_cursor failed: {e}"))?;
+                .map_err(|_| "tracker link changed")?;
                 Ok(())
             }
             #[cfg(test)]
@@ -91,6 +188,7 @@ impl DataStore {
                 if let Some(link) = store
                     .tracker_links
                     .get_mut(&(profile_id, plugin_id.to_owned()))
+                    .filter(|current| current.aead_nonce == link.aead_nonce)
                 {
                     if watermark.is_some() {
                         link.last_watermark = watermark;
@@ -160,34 +258,31 @@ impl DataStore {
     }
 
     /// Remove a tracker link (and its sync snapshots) for `(profile_id, plugin_id)`.
-    pub async fn delete_tracker_link(
+    pub(crate) async fn delete_tracker_link(
         &self,
+        user: Uuid,
         profile_id: Uuid,
         plugin_id: &str,
     ) -> Result<(), String> {
         match self {
-            Self::Postgres(pool) => {
-                sqlx::query(
-                    "DELETE FROM profile_tracker_links WHERE profile_id = $1 AND plugin_id = $2",
-                )
-                .bind(profile_id)
-                .bind(plugin_id)
-                .execute(pool)
+            Self::Postgres(pool) => edit_link(pool, user, profile_id, plugin_id, None)
+                .await?
+                .commit()
                 .await
-                .map_err(|e| format!("delete_tracker_link failed: {e}"))?;
-                sqlx::query(
-                    "DELETE FROM tracker_sync_snapshots WHERE profile_id = $1 AND plugin_id = $2",
-                )
-                .bind(profile_id)
-                .bind(plugin_id)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("delete_tracker_snapshots failed: {e}"))?;
-                Ok(())
-            }
+                .map_err(|_| "cannot commit tracker unlink".into()),
             #[cfg(test)]
             Self::Memory(lock) => {
                 let mut store = lock.write().await;
+                if store
+                    .profiles
+                    .get(&profile_id)
+                    .is_none_or(|p| p.user_id != user)
+                {
+                    return Err("profile unavailable".into());
+                }
+                store
+                    .open_conflicts
+                    .retain(|_, c| c.profile_id != profile_id || c.plugin_id != plugin_id);
                 store
                     .tracker_links
                     .remove(&(profile_id, plugin_id.to_owned()));

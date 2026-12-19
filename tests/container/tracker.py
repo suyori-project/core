@@ -46,7 +46,7 @@ class TrackerProvider(Providers):
             self.reply({"data": {key: value}})
 
         if "ViewerInfo" in query:
-            return answer("Viewer", {"id": 9, "name": "viewer", "updatedAt": 101})
+            return answer("Viewer", {"id": source.viewer, "name": f"viewer{source.viewer}", "updatedAt": 101})
         if "MediaListCollection" in query:
             source.poll_times.append(time.monotonic())
             source.polls += 1
@@ -83,6 +83,7 @@ class Provider(ThreadingHTTPServer):
         self.client_secret = secrets.token_urlsafe(36)
         self.code = secrets.token_urlsafe(30)
         self.access = secrets.token_urlsafe(48)
+        self.viewer = 9
         self.failures = self.deleted = self.polls = self.probes = 0
         self.poll_times = []
         self.reject = self.offline = self.block = False
@@ -147,7 +148,7 @@ library_sync:
         self.seed()
         self.sql(f"UPDATE users SET roles=ARRAY['household'] WHERE user_id='{self.actors[0][0]}'")
 
-    def link(self):
+    def authorize(self):
         _, profile, access = self.actors[0]
         body = {"profileId": profile, "pluginId": PLUGIN, "redirectUri": ORIGIN + "/callback"}
         start = rpc(self.a, "ProfileService/StartProfileTrackerOAuth", body, access)
@@ -157,6 +158,11 @@ library_sync:
         result = rpc(self.b, "ProfileService/CompleteProfileTrackerOAuth", exchange, access)
         assert result["link"]["pluginId"] == PLUGIN
         rpc(self.a, "ProfileService/CompleteProfileTrackerOAuth", exchange, access, "invalid_argument")
+        return result["link"]["accountHandle"]
+
+    def link(self):
+        _, profile, _ = self.actors[0]
+        self.authorize()
         wait_for(
             lambda: (
                 self.sql("SELECT count(*) FROM profile_tracker_links WHERE last_synced_at IS NOT NULL") == "1"

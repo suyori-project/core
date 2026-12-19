@@ -232,7 +232,12 @@ async fn sync_single_tracker(
                         || (caps_proto.supports_delete && outcome.should_delete_remote))
                 {
                     Baseline::Queue
-                } else if outcome.should_delete_remote {
+                } else if outcome.should_delete_remote
+                    || (observed.is_none() && outcome.conflicts.is_empty())
+                {
+                    // A local-only entry on a pull has never been observed on
+                    // this account. Recording it as synced would turn the next
+                    // empty snapshot into a spurious remote deletion.
                     continue;
                 } else {
                     Baseline::Save(Box::new(SyncSnapshotRecord {
@@ -298,12 +303,7 @@ async fn sync_single_tracker(
     if pull {
         state
             .store
-            .update_tracker_sync_cursor(
-                link.profile_id,
-                plugin_id,
-                cursor,
-                OffsetDateTime::now_utc(),
-            )
+            .update_tracker_sync_cursor(link, cursor, OffsetDateTime::now_utc())
             .await?;
     }
     Ok(summary)

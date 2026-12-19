@@ -172,16 +172,19 @@ impl ProfileServiceImpl {
 
         self.state
             .store
-            .upsert_tracker_link(StoredTrackerLink {
-                profile_id: profile.profile_id,
-                plugin_id: plugin_id.clone(),
-                account_handle: account_handle.clone(),
-                encrypted_tokens_aead,
-                aead_nonce,
-                declaratively_managed: false,
-                last_watermark: None,
-                last_synced_at: None,
-            })
+            .upsert_owned_tracker_link(
+                caller.user_id,
+                StoredTrackerLink {
+                    profile_id: profile.profile_id,
+                    plugin_id: plugin_id.clone(),
+                    account_handle: account_handle.clone(),
+                    encrypted_tokens_aead,
+                    aead_nonce,
+                    declaratively_managed: false,
+                    last_watermark: None,
+                    last_synced_at: None,
+                },
+            )
             .await
             .map_err(|e| ConnectError::internal(format!("failed persisting tracker link: {e}")))?;
 
@@ -215,7 +218,7 @@ impl ProfileServiceImpl {
         let profile = require_owned_profile(&self.state, &caller, &req.profile_id).await?;
         self.state
             .store
-            .delete_tracker_link(profile.profile_id, req.plugin_id.trim())
+            .delete_tracker_link(caller.user_id, profile.profile_id, req.plugin_id.trim())
             .await
             .map_err(|e| ConnectError::internal(format!("failed unlinking tracker: {e}")))?;
 
