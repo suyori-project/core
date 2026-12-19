@@ -10,10 +10,10 @@ use suyori_config::TrackerSyncConfig;
 use suyori_infra::LeaseCoordinator;
 use tokio::sync::watch;
 use tokio::task::{JoinHandle, JoinSet};
-use tokio::time::{MissedTickBehavior, interval, timeout};
+use tokio::time::{Instant, MissedTickBehavior, interval, sleep_until, timeout};
 use uuid::Uuid;
 
-use crate::api::sync_runtime::{deliver_one, sync_profile_trackers};
+use crate::api::sync_runtime::{deliver_one, sync_link};
 use crate::state::CoreState;
 
 impl CoreState {
@@ -120,7 +120,7 @@ async fn poll_loop(
         tokio::select! {
             biased;
             _ = stop.changed() => return,
-            result = async {ticks.tick().await; poll_due(&state,&binding.plugin_id).await} => {
+            result = async {ticks.tick().await; poll_due(&state,&binding).await} => {
                 if result.is_err() {
                     tracing::warn!(plugin_id=%binding.plugin_id,"cannot schedule tracker polling");
                 }
@@ -129,7 +129,8 @@ async fn poll_loop(
     }
 }
 
-async fn poll_due(state: &CoreState, plugin: &str) -> Result<(), String> {
+async fn poll_due(state: &CoreState, binding: &TrackerSyncConfig) -> Result<(), String> {
+    let plugin = &binding.plugin_id;
     let pool = state.store.pg_pool().ok_or("missing PostgreSQL")?;
     let profiles = sqlx::query_scalar::<_, Uuid>(
         "SELECT l.profile_id FROM profile_tracker_links l
@@ -160,7 +161,16 @@ async fn poll_due(state: &CoreState, plugin: &str) -> Result<(), String> {
         {
             continue;
         }
-        match sync_profile_trackers(state, profile, Some(plugin), true, true).await {
+        match sync_link(
+            state,
+            profile,
+            binding,
+            TrackerAccess::Background,
+            true,
+            true,
+        )
+        .await
+        {
             Err(e) if e == BUSY => {
                 let _ = state.leases.release(&key, &holder).await;
             }
@@ -173,20 +183,35 @@ async fn poll_due(state: &CoreState, plugin: &str) -> Result<(), String> {
 
 pub(crate) const BUSY: &str = "tracker already active";
 
+pub(crate) enum TrackerAccess {
+    Background,
+    Interactive,
+}
+
 /// Serialize pulls, authenticated manual syncs and outbound delivery for a
 /// single link. Long paginated calls must renew or stop before losing the lease.
 pub(crate) async fn with_tracker<T>(
     state: &CoreState,
     profile: Uuid,
     plugin: &str,
+    access: TrackerAccess,
     work: impl Future<Output = Result<T, String>>,
 ) -> Result<T, String> {
     let key = format!("tracker-work:{plugin}:{profile}");
     let holder = Uuid::now_v7().to_string();
     let ttl = Duration::from_secs(30);
     let acquire = || state.leases.try_acquire(&key, &holder, ttl);
-    if !acquire().await.map_err(|_| "tracker lease unavailable")? {
-        return Err(BUSY.into());
+    // A manual pull must observe changes made while a scheduled page was
+    // in flight. Wait only for this link, before starting any provider work.
+    // Background jobs have their own retry schedule and never queue here.
+    let deadline = Instant::now() + Duration::from_secs(5);
+    let mut delay = Duration::from_millis(25);
+    while !acquire().await.map_err(|_| "tracker lease unavailable")? {
+        if matches!(access, TrackerAccess::Background) || Instant::now() >= deadline {
+            return Err(BUSY.into());
+        }
+        sleep_until(deadline.min(Instant::now() + delay)).await;
+        delay = (delay * 2).min(Duration::from_millis(250));
     }
     tokio::pin!(work);
     let result = loop {

@@ -51,6 +51,9 @@ class TrackerProvider(Providers):
             source.poll_times.append(time.monotonic())
             source.polls += 1
             entries = [source.entry] if source.entry else []
+            if source.hold_page:
+                source.page_started.set()
+                source.release_page.wait(timeout=7)
             return answer("MediaListCollection", {"hasNextChunk": False, "lists": [{"entries": entries}]})
         if "SaveMediaListEntry" in query and params["mediaId"] == 101:
             if source.reject:
@@ -89,6 +92,9 @@ class Provider(ThreadingHTTPServer):
         self.reject = self.offline = self.block = False
         self.entered = threading.Event()
         self.release = threading.Event()
+        self.hold_page = False
+        self.page_started = threading.Event()
+        self.release_page = threading.Event()
         self.saved = []
         self.entry = {"id": 987, "mediaId": 101, "progress": 1, "status": "CURRENT", "updatedAt": 101}
 
@@ -98,6 +104,7 @@ class Provider(ThreadingHTTPServer):
 
     def __exit__(self, *args):
         self.release.set()
+        self.release_page.set()
         self.shutdown()
         super().__exit__(*args)
 
@@ -148,8 +155,9 @@ library_sync:
         self.seed()
         self.sql(f"UPDATE users SET roles=ARRAY['household'] WHERE user_id='{self.actors[0][0]}'")
 
-    def authorize(self):
-        _, profile, access = self.actors[0]
+    def authorize(self, profile=None):
+        _, default, access = self.actors[0]
+        profile = profile or default
         body = {"profileId": profile, "pluginId": PLUGIN, "redirectUri": ORIGIN + "/callback"}
         start = rpc(self.a, "ProfileService/StartProfileTrackerOAuth", body, access)
         auth = urlparse(start["authorizationUrl"])

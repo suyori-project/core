@@ -289,6 +289,44 @@ def replace_account(stack, provider):
     )
 
 
+def manual_sync_during_poll(stack, provider):
+    _, _, access = stack.actors[0]
+    created = rpc(stack.a, "ProfileService/CreateProfile", {"name": "New link"}, access)
+    profile = created["profile"]["profileId"]
+    provider.reject = False
+    provider.entry = {"id": 987, "mediaId": 101, "progress": 1, "status": "CURRENT", "updatedAt": 101}
+    previous = provider.polls
+    provider.hold_page = True
+    stack.authorize(profile)
+    assert provider.page_started.wait(timeout=10)
+    lease = f"tracker-work:{PLUGIN}:{profile}"
+    assert (
+        stack.sql(f"SELECT count(*) FROM infra_leases WHERE lease_key='{lease}' AND expires_at>NOW()") == "1"
+    )
+    # The scheduled page still contains the title, while the new manual pull
+    # must see the deletion and apply it after that first import commits.
+    provider.entry = None
+    body = {"profileId": profile, "pluginId": PLUGIN, "pullRemote": True}
+    method = "LibraryService/TriggerLibrarySync"
+    with ThreadPoolExecutor(1) as pool:
+        manual = pool.submit(rpc, stack.b, method, body, access)
+        try:
+            time.sleep(0.4)
+            assert not manual.done() and provider.polls == previous + 1
+        finally:
+            provider.hold_page = False
+            provider.release_page.set()
+        assert manual.result()["deletedEntries"] == 1
+    assert provider.polls == previous + 2
+    for table in ("library_entries", "tracker_sync_snapshots"):
+        assert stack.sql(f"SELECT count(*) FROM {table} WHERE profile_id='{profile}'") == "0"
+    assert not rpc(stack.a, method, body, access).get("deletedEntries")
+    rpc(stack.b, "ProfileService/DeleteProfile", {"profileId": profile}, access)
+    print(
+        "Manual pull waited for the first scheduled page and processed a concurrent deletion once", flush=True
+    )
+
+
 def main():
     with Provider() as provider, TrackerStack(provider) as stack:
         media(stack)
@@ -302,6 +340,7 @@ def main():
         concurrent_edit(stack, provider)
         delete_and_poll(stack, provider)
         replace_account(stack, provider)
+        manual_sync_during_poll(stack, provider)
 
 
 if __name__ == "__main__":

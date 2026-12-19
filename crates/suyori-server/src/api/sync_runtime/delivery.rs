@@ -16,7 +16,7 @@ use uuid::Uuid;
 use super::{decrypt_tracker_auth, tracker_io::*};
 use crate::api::conversions::watch_status_to_proto;
 use crate::registry::{PluginCallError, PluginRegistry};
-use crate::runtime::{BUSY, with_tracker};
+use crate::runtime::{BUSY, TrackerAccess, with_tracker};
 use crate::state::CoreState;
 
 const CLAIM_TTL: Duration = Duration::from_secs(45);
@@ -76,7 +76,7 @@ async fn deliver(
         if owns_lease {
             attempt.await
         } else {
-            with_tracker(state, profile, plugin, attempt).await
+            with_tracker(state, profile, plugin, TrackerAccess::Background, attempt).await
         }
     };
     let result = tokio::time::timeout(Duration::from_secs(30), work).await;

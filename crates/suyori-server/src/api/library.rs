@@ -310,7 +310,13 @@ impl LibraryService for LibraryServiceImpl {
             push,
         )
         .await
-        .map_err(|_| ConnectError::unavailable("library sync failed"))?;
+        .map_err(|reason| {
+            if reason == crate::runtime::BUSY {
+                ConnectError::unavailable("tracker is still busy, retry synchronization")
+            } else {
+                ConnectError::unavailable("library sync failed")
+            }
+        })?;
 
         Ok(Response::new(TriggerLibrarySyncResponse {
             imported_entries: summary.imported,

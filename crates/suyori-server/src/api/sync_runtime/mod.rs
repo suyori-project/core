@@ -21,7 +21,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::registry::{PluginRegistry, chrono_to_proto_ts};
-use crate::runtime::with_tracker;
+use crate::runtime::{TrackerAccess, with_tracker};
 use crate::state::CoreState;
 use crate::store::reconcile_pg::{Applied, Baseline, LocalChange, Reconciliation};
 use crate::store::{OpenSyncConflict, StoredTrackerLink, SyncSnapshotRecord, TrackerTokenSecret};
@@ -84,18 +84,14 @@ pub async fn sync_profile_trackers(
         if target_plugin_id.is_some_and(|p| !p.trim().is_empty() && p.trim() != plugin) {
             continue;
         }
-        let sub = with_tracker(state, profile_id, plugin, async {
-            let Some(link) = state
-                .store
-                .list_stored_tracker_links(profile_id)
-                .await?
-                .into_iter()
-                .find(|l| l.plugin_id == *plugin)
-            else {
-                return Ok(SyncRunSummary::default());
-            };
-            sync_single_tracker(state, &link, binding, pull_remote, push_local).await
-        })
+        let sub = sync_link(
+            state,
+            profile_id,
+            binding,
+            TrackerAccess::Interactive,
+            pull_remote,
+            push_local,
+        )
         .await?;
         summary.imported += sub.imported;
         summary.updated += sub.updated;
@@ -104,6 +100,32 @@ pub async fn sync_profile_trackers(
         summary.conflicts += sub.conflicts;
     }
     Ok(summary)
+}
+
+pub(crate) async fn sync_link(
+    state: &CoreState,
+    profile_id: Uuid,
+    binding: &TrackerSyncConfig,
+    access: TrackerAccess,
+    pull_remote: bool,
+    push_local: bool,
+) -> Result<SyncRunSummary, String> {
+    let plugin = &binding.plugin_id;
+    with_tracker(state, profile_id, plugin, access, async {
+        // Resolve credentials and the latest cursor only after the previous
+        // lease holder has committed, even for a freshly authorized link.
+        let Some(link) = state
+            .store
+            .list_stored_tracker_links(profile_id)
+            .await?
+            .into_iter()
+            .find(|l| l.plugin_id == *plugin)
+        else {
+            return Ok(SyncRunSummary::default());
+        };
+        sync_single_tracker(state, &link, binding, pull_remote, push_local).await
+    })
+    .await
 }
 
 async fn sync_single_tracker(
