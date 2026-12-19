@@ -78,3 +78,18 @@ fn source_headers_and_urls_cannot_be_reused_for_worker_delivery() {
     response.output_stream = Some(output).into();
     assert!(validated(&response, &limits, &source, &client).is_none());
 }
+
+#[test]
+fn transform_cannot_drop_hdr_or_send_assets_to_an_unrelated_origin() {
+    use suyori_contracts::suyori::plugin::v1::SubtitleTrack;
+    let (mut response, mut limits, mut source, client) = sample();
+    source.hdr_profile = HdrProfile::HDR_PROFILE_HDR10.into();
+    limits.preserve_hdr_metadata = true;
+    assert!(validated(&response, &limits, &source, &client).is_none());
+    response.embedded_subtitles.push(SubtitleTrack {
+        url: Some("https://other.example.org/track.ass".into()),
+        ..Default::default()
+    });
+    let url = response.playlist_or_stream_url.clone();
+    assert!(assets(response, "worker", &url, &source.stream_url).is_none());
+}

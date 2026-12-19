@@ -166,6 +166,7 @@ pub struct CoreState {
     pub secrets: CoreSecrets,
     /// HTTP client used for fetching sidecar subtitles cleanly.
     pub http_client: reqwest::Client,
+    pub(crate) prewarm_slots: Arc<tokio::sync::Semaphore>,
 }
 
 impl CoreState {
@@ -309,6 +310,7 @@ impl CoreState {
             store,
             secrets,
             http_client,
+            prewarm_slots: Arc::new(tokio::sync::Semaphore::new(16)),
         }))
     }
 

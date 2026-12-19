@@ -31,6 +31,10 @@ pub enum ConfigError {
         errors: Vec<String>,
     },
 
+    /// A playback binding does not identify an installed policy.
+    #[error("invalid playback binding: {0}")]
+    InvalidPlaybackBinding(String),
+
     /// Declared backend topology violates HA or consistency guarantees.
     #[error("incompatible infrastructure topology: {0}")]
     IncompatibleTopology(String),

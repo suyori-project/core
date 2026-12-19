@@ -11,6 +11,8 @@ pub struct ParsedRelease {
     pub video_codec: Option<String>,
     /// Audio codec (`truehd`, `dts-hd`, `flac`, `opus`, `eac3`, `ac3`, `aac`).
     pub audio_codec: Option<String>,
+    /// Channel count advertised by a standard speaker layout tag.
+    pub audio_channels: Option<u32>,
     /// Container hint (`mkv`, `mp4`, `webm`).
     pub container: Option<String>,
     /// HDR profile (`dolby_vision`, `hdr10_plus`, `hdr10`, `hlg`, `sdr`).
@@ -58,6 +60,10 @@ pub fn parse_release_title(title: &str) -> ParsedRelease {
         Some(720)
     } else if lower.contains("480p") {
         Some(480)
+    } else if lower.contains("360p") {
+        Some(360)
+    } else if lower.contains("240p") {
+        Some(240)
     } else {
         None
     };
@@ -102,6 +108,19 @@ pub fn parse_release_title(title: &str) -> ParsedRelease {
         None
     };
 
+    let audio_channels = [("7.1", 8), ("5.1", 6), ("2.0", 2), ("1.0", 1)]
+        .into_iter()
+        .find(|(layout, _)| {
+            lower.match_indices(layout).any(|(index, _)| {
+                let before = lower[..index].chars().next_back();
+                let next = lower[index + layout.len()..].chars().next();
+                !before.is_some_and(|c| c.is_ascii_digit())
+                    && !next.is_some_and(|c| c.is_ascii_digit())
+                    && (audio_codec.is_some() || lower[index + layout.len()..].starts_with("ch"))
+            })
+        })
+        .map(|(_, n)| n);
+
     let container = if lower.ends_with(".mkv") || lower.contains("mkv") {
         Some("mkv".into())
     } else if lower.ends_with(".mp4") || lower.contains("mp4") {
@@ -133,12 +152,16 @@ pub fn parse_release_title(title: &str) -> ParsedRelease {
         height,
         video_codec,
         audio_codec,
+        audio_channels,
         container,
         hdr_profile,
         is_10bit: lower.contains("10bit") || lower.contains("10-bit") || lower.contains("hi10"),
         is_remux: lower.contains("remux"),
         is_bluray: lower.contains("bluray") || lower.contains("blu-ray") || lower.contains("bdrip"),
         is_web: lower.contains("web-dl") || lower.contains("webdl") || lower.contains("webrip"),
-        is_dual_audio: lower.contains("dual-audio") || lower.contains("dual audio"),
+        is_dual_audio: lower.contains("dual-audio")
+            || lower.contains("dual audio")
+            || lower.contains("dual_audio")
+            || lower.contains("dual.audio"),
     }
 }

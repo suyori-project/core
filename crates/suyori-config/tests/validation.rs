@@ -130,3 +130,26 @@ layouts:
     let parsed_shelves = ShelfBundle::from_yaml_str(shelves).expect("valid shelf bundle");
     assert_eq!(parsed_shelves.layouts[0].shelves.len(), 1);
 }
+
+#[test]
+fn playback_bindings_must_refer_to_known_policies_and_unique_variants() {
+    for bad in [
+        "identity:\n  rbac:\n    roles:\n      viewer: {ranking_profile: unknown}",
+        "profile_policy_overrides:\n  019b2e80-7f00-7000-8000-000000000001: {delivery_policy: unknown}",
+        "client_variants:\n  - {id: tv, match: {platform: TV}, delivery_policy: unknown}",
+        "delivery_policies:\n  pass: {}\nclient_variants:\n  - {id: tv, match: {platform: web}, delivery_policy: pass}\n  - {id: tv, match: {platform: tv}, delivery_policy: pass}",
+    ] {
+        let err = ServerConfig::from_yaml_str(&format!("{SAMPLE_CONFIG}\n{bad}")).unwrap_err();
+        assert!(
+            matches!(err, ConfigError::InvalidPlaybackBinding(_)),
+            "{err}"
+        );
+    }
+    for bad in [
+        "prewarm_threshold_percent: 0",
+        "prewarm_threshold_percent: 101",
+        "client_variants: [{id: tv, match: {}, ranking_profile: test}]",
+    ] {
+        assert!(ServerConfig::from_yaml_str(&format!("{SAMPLE_CONFIG}\n{bad}")).is_err());
+    }
+}

@@ -78,7 +78,10 @@ def write(path, text):
 
 
 class Stack:
-    def __init__(self):
+    def __init__(self, *, worker_image=WORKER, runner_plugins="", core_plugins=""):
+        self.worker_image = worker_image
+        self.runner_plugins = runner_plugins
+        self.core_plugins = core_plugins
         self.name = "core-test-" + secrets.token_hex(6)
         self.files = tempfile.TemporaryDirectory()
         self.root = Path(self.files.name)
@@ -249,6 +252,7 @@ plugins:
     secret_files: {{signing_key: "file:///fixture/signing"}}
   - kind: enrichment_aniskip
     config: {{api_base_url: "{providers}"}}
+{self.runner_plugins}
 """,
         )
         self.start("runner", "-v", self.mount("runner"), RUNNER, "--config", "/fixture/runner.yaml")
@@ -262,7 +266,7 @@ plugins:
             f"SUYORI_WORKER_ALLOWED_ORIGINS=http://{self.runner}",
             "-e",
             "SUYORI_WORKER_STARTUP_TIMEOUT_SECS=90",
-            WORKER,
+            self.worker_image,
         )
         for address in [self.runner, self.worker]:
             wait_for(lambda address=address: get(f"http://{address}/healthz")[0] == 200)
@@ -314,6 +318,7 @@ plugins:
     categories: [playback_transform]
     timeout_ms: 120000
     circuit_breaker: {{failure_threshold: 2, cooldown_seconds: 5}}
+{self.core_plugins}
 ranking_profiles:
   cached:
     cached_only: true

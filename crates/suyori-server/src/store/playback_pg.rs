@@ -24,6 +24,17 @@ pub(crate) struct Resources {
     pub source: Option<Handle>,
     pub transform: Option<Handle>,
     pub subtitles: Vec<SubtitleRef>,
+    #[serde(default)]
+    pub context: Option<PlaybackContext>,
+    #[serde(default)]
+    pub prewarm: Option<Handle>,
+}
+
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct PlaybackContext {
+    pub media: Uuid,
+    pub episode: Uuid,
+    pub variant_id: Option<String>,
 }
 
 #[derive(Clone, Copy)]
@@ -46,6 +57,7 @@ pub(crate) struct MemorySession {
     data: (Vec<u8>, Vec<u8>),
     expires_at: OffsetDateTime,
     stopping: bool,
+    prewarm_started: bool,
 }
 
 fn seal(
@@ -97,6 +109,7 @@ impl DataStore {
                         data: (payload, nonce),
                         expires_at: expires,
                         stopping: false,
+                        prewarm_started: false,
                     },
                 );
             }
@@ -200,5 +213,82 @@ impl DataStore {
             }
         }
         Ok(())
+    }
+}
+
+impl DataStore {
+    pub(crate) async fn claim_prewarm(&self, id: PlaybackId) -> Result<bool, String> {
+        match self {
+            Self::Postgres(pool) => sqlx::query(
+                "UPDATE playback_sessions s SET prewarm_started_at=NOW()
+                     FROM profiles p WHERE s.session_id=$1 AND s.profile_id=$2
+                     AND p.profile_id=s.profile_id AND p.user_id=$3
+                     AND s.prewarm_started_at IS NULL
+                     AND s.expires_at>NOW() AND s.stopping_until IS NULL",
+            )
+            .bind(id.id)
+            .bind(id.profile)
+            .bind(id.user)
+            .execute(pool)
+            .await
+            .map(|r| r.rows_affected() == 1)
+            .map_err(|_| "prewarm claim failed".into()),
+            #[cfg(test)]
+            Self::Memory(lock) => {
+                let mut store = lock.write().await;
+                let Some(row) = store.playback_sessions.get_mut(&id.id).filter(|r| {
+                    r.profile == id.profile
+                        && !r.stopping
+                        && !r.prewarm_started
+                        && r.expires_at > OffsetDateTime::now_utc()
+                }) else {
+                    return Ok(false);
+                };
+                row.prewarm_started = true;
+                Ok(true)
+            }
+        }
+    }
+
+    // A concurrent stop either takes the new handles or prevents the write.
+    pub(crate) async fn attach_prewarm(
+        &self,
+        id: PlaybackId,
+        cipher: &SecretCipher,
+        resources: &Resources,
+    ) -> Result<bool, String> {
+        let (payload, nonce) = seal(id, cipher, resources)?;
+        match self {
+            Self::Postgres(pool) => sqlx::query(
+                "UPDATE playback_sessions s SET resources_aead=$4, nonce=$5
+                     FROM profiles p WHERE s.session_id=$1 AND s.profile_id=$2
+                     AND p.profile_id=s.profile_id AND p.user_id=$3
+                     AND s.prewarm_started_at IS NOT NULL
+                     AND s.expires_at>NOW() AND s.stopping_until IS NULL",
+            )
+            .bind(id.id)
+            .bind(id.profile)
+            .bind(id.user)
+            .bind(payload)
+            .bind(nonce)
+            .execute(pool)
+            .await
+            .map(|r| r.rows_affected() == 1)
+            .map_err(|_| "prewarm reservation failed".into()),
+            #[cfg(test)]
+            Self::Memory(lock) => {
+                let mut store = lock.write().await;
+                let Some(row) = store.playback_sessions.get_mut(&id.id).filter(|r| {
+                    r.profile == id.profile
+                        && !r.stopping
+                        && r.prewarm_started
+                        && r.expires_at > OffsetDateTime::now_utc()
+                }) else {
+                    return Ok(false);
+                };
+                row.data = (payload, nonce);
+                Ok(true)
+            }
+        }
     }
 }

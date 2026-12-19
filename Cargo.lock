@@ -2456,6 +2456,7 @@ dependencies = [
  "serde_norway",
  "sha2",
  "thiserror",
+ "uuid",
 ]
 
 [[package]]

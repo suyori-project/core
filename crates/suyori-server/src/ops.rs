@@ -325,6 +325,7 @@ pub(crate) fn to_proto_domain(domain: MediaDomain) -> ProtoMediaDomain {
 
 pub(crate) fn to_proto_delivery_mode(mode: DeliveryMode) -> ProtoDeliveryMode {
     match mode {
+        DeliveryMode::Unavailable => ProtoDeliveryMode::DELIVERY_MODE_UNSPECIFIED,
         DeliveryMode::DirectRedirect => ProtoDeliveryMode::DELIVERY_MODE_DIRECT_REDIRECT,
         DeliveryMode::DirectStream => ProtoDeliveryMode::DELIVERY_MODE_DIRECT_STREAM,
         DeliveryMode::LosslessRemux => ProtoDeliveryMode::DELIVERY_MODE_LOSSLESS_REMUX,

@@ -154,6 +154,7 @@ pub(super) async fn report_playback_progress_impl(
         .await
         .map_err(|e| ConnectError::internal(format!("upsert_library_entry failed: {e}")))?;
 
+    super::prewarm::on_progress(state, caller.user_id, profile.profile_id, media_id, &req);
     if completed {
         push_single_entry_best_effort(
             state,
