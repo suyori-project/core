@@ -1,7 +1,7 @@
 //! `suyori.api.v1.LibraryService` — PostgreSQL-backed per-profile canonical library,
 //! `FieldMask` clear semantics, conflict resolution, and live tracker synchronization.
 
-use std::collections::HashSet;
+mod mutations;
 use std::sync::Arc;
 
 use suyori_contracts::buffa::MessageField;
@@ -25,15 +25,11 @@ use uuid::Uuid;
 use crate::auth_ctx::{require_caller, require_owned_profile};
 use crate::registry::chrono_to_proto_ts;
 use crate::state::CoreState;
-use crate::store::WatchedEpisodeRecord;
 
 use super::conversions::{
-    conflict_to_proto, library_entry_to_proto, proto_domain_to_domain, proto_ts_to_offset,
-    proto_watch_status_to_domain,
+    conflict_to_proto, library_entry_to_proto, proto_domain_to_domain, proto_watch_status_to_domain,
 };
-use super::sync_runtime::{
-    delete_single_entry_best_effort, push_single_entry_best_effort, sync_profile_trackers,
-};
+use super::sync_runtime::sync_profile_trackers;
 
 /// ConnectRPC `LibraryService` handler.
 pub struct LibraryServiceImpl {
@@ -147,157 +143,7 @@ impl LibraryService for LibraryServiceImpl {
         ctx: RequestContext,
         request: ServiceRequest<'_, UpdateLibraryEntryRequest>,
     ) -> ServiceResult<impl Encodable<UpdateLibraryEntryResponse> + Send + use<'a>> {
-        let caller = require_caller(&self.state, &ctx).await?;
-        let req = request.to_owned_message();
-        let profile = require_owned_profile(&self.state, &caller, &req.profile_id).await?;
-        let media_id = parse_uuid(&req.canonical_media_id, "canonical_media_id")?;
-
-        let media = self
-            .state
-            .store
-            .get_media(media_id)
-            .await
-            .map_err(|e| ConnectError::internal(format!("get_media failed: {e}")))?
-            .ok_or_else(|| ConnectError::not_found("canonical media not found"))?;
-
-        let existing = self
-            .state
-            .store
-            .get_library_entry(profile.profile_id, media_id)
-            .await
-            .map_err(|e| ConnectError::internal(format!("get_library_entry failed: {e}")))?;
-
-        if !self
-            .state
-            .store
-            .claim_idempotency_key(&req.idempotency_key)
-            .await
-            .map_err(|e| ConnectError::internal(format!("idempotency check failed: {e}")))?
-            && let Some(e) = existing
-        {
-            return Ok(Response::new(UpdateLibraryEntryResponse {
-                entry: MessageField::some(library_entry_to_proto(profile.profile_id, &media, &e)),
-                ..Default::default()
-            }));
-        }
-
-        let now = OffsetDateTime::now_utc();
-        let mut entry = existing.unwrap_or(LibraryEntryState {
-            status: WatchStatus::PlanToWatch,
-            progress_count: 0,
-            rewatch_count: 0,
-            score_normalized: None,
-            started_at: None,
-            completed_at: None,
-            notes: String::new(),
-            is_private: false,
-            custom_lists: Vec::new(),
-            updated_at: now,
-        });
-
-        let mask_paths: HashSet<String> = req
-            .update_mask
-            .as_option()
-            .map(|m| m.paths.iter().cloned().collect())
-            .unwrap_or_default();
-        let use_mask = !mask_paths.is_empty();
-
-        let mut clear_score = false;
-        let mut clear_notes = false;
-        let mut clear_custom_lists = false;
-
-        if (!use_mask || mask_paths.contains("status"))
-            && let Some(raw_st) = req.status
-            && let Some(st) = proto_watch_status_to_domain(raw_st)
-        {
-            entry.status = st;
-        }
-        if !use_mask || mask_paths.contains("progress_count") {
-            if let Some(p) = req.progress_count {
-                entry.progress_count = p;
-            } else if use_mask {
-                entry.progress_count = 0;
-            }
-        }
-        if !use_mask || mask_paths.contains("rewatch_count") {
-            if let Some(r) = req.rewatch_count {
-                entry.rewatch_count = r;
-            } else if use_mask {
-                entry.rewatch_count = 0;
-            }
-        }
-        if !use_mask || mask_paths.contains("score_normalized") {
-            if let Some(score) = req.score_normalized {
-                if score > 100 {
-                    return Err(ConnectError::invalid_argument(
-                        "score_normalized must be between 0 and 100",
-                    ));
-                }
-                entry.score_normalized = Some(score as u8);
-            } else if use_mask {
-                entry.score_normalized = None;
-                clear_score = true;
-            }
-        }
-        if !use_mask || mask_paths.contains("notes") {
-            if let Some(notes) = req.notes {
-                if notes.is_empty() {
-                    clear_notes = true;
-                }
-                entry.notes = notes;
-            } else if use_mask {
-                entry.notes.clear();
-                clear_notes = true;
-            }
-        }
-        if (!use_mask || mask_paths.contains("is_private"))
-            && let Some(priv_flag) = req.is_private
-        {
-            entry.is_private = priv_flag;
-        }
-        if use_mask && mask_paths.contains("custom_lists") {
-            clear_custom_lists = req.custom_lists.is_empty();
-            entry.custom_lists = req.custom_lists;
-        } else if !use_mask && !req.custom_lists.is_empty() {
-            entry.custom_lists = req.custom_lists;
-        }
-        if !use_mask || mask_paths.contains("started_at") {
-            if let Some(ts) = req.started_at.as_option() {
-                entry.started_at = proto_ts_to_offset(ts);
-            } else if use_mask {
-                entry.started_at = None;
-            }
-        }
-        if !use_mask || mask_paths.contains("completed_at") {
-            if let Some(ts) = req.completed_at.as_option() {
-                entry.completed_at = proto_ts_to_offset(ts);
-            } else if use_mask {
-                entry.completed_at = None;
-            }
-        }
-
-        entry.updated_at = now;
-        self.state
-            .store
-            .upsert_library_entry(profile.profile_id, media_id, entry.clone(), None)
-            .await
-            .map_err(|e| ConnectError::internal(format!("upsert_library_entry failed: {e}")))?;
-
-        push_single_entry_best_effort(
-            &self.state,
-            profile.profile_id,
-            &media,
-            &entry,
-            clear_score,
-            clear_notes,
-            clear_custom_lists,
-        )
-        .await;
-
-        Ok(Response::new(UpdateLibraryEntryResponse {
-            entry: MessageField::some(library_entry_to_proto(profile.profile_id, &media, &entry)),
-            ..Default::default()
-        }))
+        self.update_library_entry_impl(ctx, request).await
     }
 
     async fn delete_library_entry<'a>(
@@ -305,27 +151,7 @@ impl LibraryService for LibraryServiceImpl {
         ctx: RequestContext,
         request: ServiceRequest<'_, DeleteLibraryEntryRequest>,
     ) -> ServiceResult<impl Encodable<DeleteLibraryEntryResponse> + Send + use<'a>> {
-        let caller = require_caller(&self.state, &ctx).await?;
-        let req = request.to_owned_message();
-        let profile = require_owned_profile(&self.state, &caller, &req.profile_id).await?;
-        let media_id = parse_uuid(&req.canonical_media_id, "canonical_media_id")?;
-
-        let media = self.state.store.get_media(media_id).await.ok().flatten();
-        let deleted = self
-            .state
-            .store
-            .delete_library_entry(profile.profile_id, media_id)
-            .await
-            .map_err(|e| ConnectError::internal(format!("delete_library_entry failed: {e}")))?;
-
-        if deleted && let Some(m) = media {
-            delete_single_entry_best_effort(&self.state, profile.profile_id, &m).await;
-        }
-
-        Ok(Response::new(DeleteLibraryEntryResponse {
-            deleted,
-            ..Default::default()
-        }))
+        self.delete_library_entry_impl(ctx, request).await
     }
 
     async fn mark_episode_watched<'a>(
@@ -333,107 +159,7 @@ impl LibraryService for LibraryServiceImpl {
         ctx: RequestContext,
         request: ServiceRequest<'_, MarkEpisodeWatchedRequest>,
     ) -> ServiceResult<impl Encodable<MarkEpisodeWatchedResponse> + Send + use<'a>> {
-        let caller = require_caller(&self.state, &ctx).await?;
-        let req = request.to_owned_message();
-        let profile = require_owned_profile(&self.state, &caller, &req.profile_id).await?;
-        let media_id = parse_uuid(&req.canonical_media_id, "canonical_media_id")?;
-        let ep_id = parse_uuid(&req.canonical_episode_id, "canonical_episode_id")?;
-
-        let media = self
-            .state
-            .store
-            .get_media(media_id)
-            .await
-            .map_err(|e| ConnectError::internal(format!("get_media failed: {e}")))?
-            .ok_or_else(|| ConnectError::not_found("canonical media not found"))?;
-
-        let now = req
-            .watched_at
-            .as_option()
-            .and_then(proto_ts_to_offset)
-            .unwrap_or_else(OffsetDateTime::now_utc);
-
-        let _ = self
-            .state
-            .store
-            .claim_idempotency_key(&req.idempotency_key)
-            .await;
-
-        self.state
-            .store
-            .upsert_watched_episode(WatchedEpisodeRecord {
-                profile_id: profile.profile_id,
-                canonical_media_id: media_id,
-                canonical_episode_id: ep_id,
-                position_seconds: req.position_seconds.unwrap_or(0.0),
-                duration_seconds: req.duration_seconds.unwrap_or(0.0),
-                completed: req.watched,
-                watched_at: now,
-            })
-            .await
-            .map_err(|e| ConnectError::internal(format!("upsert_watched_episode failed: {e}")))?;
-
-        let completed_count = self
-            .state
-            .store
-            .count_completed_episodes(profile.profile_id, media_id)
-            .await
-            .unwrap_or(1);
-
-        let mut entry = self
-            .state
-            .store
-            .get_library_entry(profile.profile_id, media_id)
-            .await
-            .map_err(|e| ConnectError::internal(format!("get_library_entry failed: {e}")))?
-            .unwrap_or(LibraryEntryState {
-                status: WatchStatus::Watching,
-                progress_count: 0,
-                rewatch_count: 0,
-                score_normalized: None,
-                started_at: Some(now),
-                completed_at: None,
-                notes: String::new(),
-                is_private: false,
-                custom_lists: Vec::new(),
-                updated_at: now,
-            });
-
-        if req.watched {
-            entry.progress_count = entry.progress_count.max(completed_count);
-            if media
-                .total_episodes
-                .is_some_and(|total| total > 0 && entry.progress_count >= total)
-            {
-                entry.status = WatchStatus::Completed;
-                entry.completed_at.get_or_insert(now);
-            } else if entry.status == WatchStatus::PlanToWatch {
-                entry.status = WatchStatus::Watching;
-            }
-        }
-        entry.updated_at = now;
-
-        self.state
-            .store
-            .upsert_library_entry(profile.profile_id, media_id, entry.clone(), Some(now))
-            .await
-            .map_err(|e| ConnectError::internal(format!("upsert_library_entry failed: {e}")))?;
-
-        push_single_entry_best_effort(
-            &self.state,
-            profile.profile_id,
-            &media,
-            &entry,
-            false,
-            false,
-            false,
-        )
-        .await;
-
-        Ok(Response::new(MarkEpisodeWatchedResponse {
-            entry: MessageField::some(library_entry_to_proto(profile.profile_id, &media, &entry)),
-            ..Default::default()
-        }))
+        self.mark_episode_watched_impl(ctx, request).await
     }
 
     async fn list_sync_conflicts<'a>(
@@ -584,7 +310,13 @@ impl LibraryService for LibraryServiceImpl {
             push,
         )
         .await
-        .map_err(|e| ConnectError::unavailable(format!("library sync failed: {e}")))?;
+        .map_err(|reason| {
+            if reason == crate::runtime::BUSY {
+                ConnectError::unavailable("tracker is still busy, retry synchronization")
+            } else {
+                ConnectError::unavailable("library sync failed")
+            }
+        })?;
 
         Ok(Response::new(TriggerLibrarySyncResponse {
             imported_entries: summary.imported,

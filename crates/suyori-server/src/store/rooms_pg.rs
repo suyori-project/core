@@ -105,3 +105,30 @@ impl DataStore {
         }
     }
 }
+
+pub(super) async fn detach_profile(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    profile: Uuid,
+) -> Result<Vec<(Uuid, u64)>, String> {
+    let rooms = sqlx::query_scalar::<_, Json<Room>>(
+        "SELECT state_json FROM watch_together_rooms WHERE state_json->'participants' ? $1
+          ORDER BY room_id FOR UPDATE",
+    )
+    .bind(profile.to_string())
+    .fetch_all(&mut **tx)
+    .await
+    .map_err(|_| "room membership lookup failed")?;
+    let mut changed = Vec::new();
+    for Json(mut room) in rooms {
+        room.leave(profile, time::OffsetDateTime::now_utc());
+        // Empty hosted rooms cascade when the departing profile is deleted.
+        if !room.participants.is_empty() {
+            sqlx::query("UPDATE watch_together_rooms SET host_profile_id=$1,state_json=$2,revision=$3,updated_at=NOW()
+                        WHERE room_id=$4")
+                .bind(room.host_profile_id).bind(Json(&room)).bind(room.revision as i64).bind(room.room_id)
+                .execute(&mut **tx).await.map_err(|_|"room membership update failed")?;
+        }
+        changed.push((room.room_id, room.revision));
+    }
+    Ok(changed)
+}

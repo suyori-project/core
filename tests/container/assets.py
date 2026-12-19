@@ -6,8 +6,6 @@ from urllib.error import HTTPError
 
 from stack import get, run
 
-WORKER_ASSETS = "ghcr.io/suyori-project/worker-ffmpeg@sha256:592db43579d73785a0d9d1e0db641c5bd0ca39cb7ce3a3ca420c7a99cd88d71c"
-
 
 def ffmpeg(*args):
     return run("ffmpeg", "-nostdin", "-loglevel", "error", "-threads", "2", *map(str, args))

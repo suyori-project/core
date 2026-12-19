@@ -97,16 +97,31 @@ async fn readyz_handler(State(state): State<Arc<CoreState>>) -> impl IntoRespons
     }
 }
 
-async fn metrics_handler(State(state): State<Arc<CoreState>>) -> impl IntoResponse {
+async fn metrics_handler(
+    State(state): State<Arc<CoreState>>,
+) -> Result<impl IntoResponse, StatusCode> {
+    let (pending, failed) = state
+        .outbox
+        .counts(None)
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    let rooms = state
+        .store
+        .count_watch_together_rooms()
+        .await
+        .map_err(|_| StatusCode::SERVICE_UNAVAILABLE)?;
+    state.metrics.active_watch_together_rooms.set(rooms as i64);
+    state.metrics.pending_outbox_items.set(pending);
+    state.metrics.failed_outbox_items.set(failed);
     let body = state.metrics.render_openmetrics();
-    (
+    Ok((
         StatusCode::OK,
         [(
             http::header::CONTENT_TYPE,
             "application/openmetrics-text; version=1.0.0; charset=utf-8",
         )],
         body,
-    )
+    ))
 }
 
 fn build_cors_layer(origins: &[String]) -> Option<CorsLayer> {

@@ -229,6 +229,7 @@ impl OutboxQueue for InMemoryOutbox {
         let event_id = Uuid::now_v7();
         self.items.write().await.push(StoredOutbox {
             item: OutboxItem {
+                claim_id: None,
                 event_id,
                 topic: topic.to_owned(),
                 payload,
@@ -346,5 +347,38 @@ impl LeaseCoordinator for InMemoryLeaseCoordinator {
             guard.remove(lease_key);
         }
         Ok(())
+    }
+}
+
+impl InMemoryCache {
+    /// Discard expired records even when the key will never be read again.
+    pub async fn prune_expired(&self) {
+        let now = Instant::now();
+        self.entries
+            .write()
+            .await
+            .retain(|_, item| item.stale_until > now);
+    }
+}
+
+impl InMemoryPresenceStore {
+    /// Discard expired records even when the key will never be read again.
+    pub async fn prune_expired(&self) {
+        let now = OffsetDateTime::now_utc();
+        self.records
+            .write()
+            .await
+            .retain(|_, item| item.expires_at > now);
+    }
+}
+
+impl InMemoryLeaseCoordinator {
+    /// Discard expired records even when the key will never be read again.
+    pub async fn prune_expired(&self) {
+        let now = Instant::now();
+        self.leases
+            .write()
+            .await
+            .retain(|_, item| item.expires_at > now);
     }
 }

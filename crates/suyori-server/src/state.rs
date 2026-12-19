@@ -1,7 +1,9 @@
 //! Shared runtime state for `suyori-core`, wiring validated declarative config,
 //! real PostgreSQL HA infrastructure, plugin registry, AEAD cipher, and persistent `DataStore`.
 
+mod backends;
 mod realtime;
+use backends::{ActiveBackends, ActiveCache, ActiveLeases, ActiveOutbox};
 pub use realtime::{ActiveEventBus, ActivePresence};
 
 use std::collections::{BTreeMap, BTreeSet};
@@ -25,8 +27,8 @@ use suyori_infra::postgres::{
     PostgresPresenceStore,
 };
 use suyori_infra::{
-    BackendCapabilities, ClientTransport, DistributedCache, LeaseCoordinator, OutboxQueue,
-    PresenceStore, verify_ha_capabilities,
+    BackendCapabilities, ClientTransport, DistributedCache, LeaseCoordinator, PresenceStore,
+    verify_ha_capabilities,
 };
 use time::OffsetDateTime;
 use tokio::sync::RwLock;
@@ -160,6 +162,9 @@ pub struct CoreState {
     pub event_bus: ActiveEventBus,
     /// Live viewer presence, refreshed by authenticated WebSockets.
     pub presence: ActivePresence,
+    pub(crate) cache: ActiveCache,
+    pub(crate) outbox: ActiveOutbox,
+    pub(crate) leases: ActiveLeases,
     /// Authoritative persistence store (`Postgres` in production, `Memory` in unit tests).
     pub store: DataStore,
     /// Cryptographic keys and inbound SCIM bearer secret.
@@ -204,37 +209,29 @@ impl CoreState {
             InfraBackendKind::InMemory => ActivePresence::Memory(InMemoryPresenceStore::default()),
             _ => return Err("unsupported presence backend".into()),
         };
-        let cache_caps = if infra_cfg.distributed_cache.backend == InfraBackendKind::Postgres {
-            PostgresCache::new(pg_pool.clone()).capabilities()
+        let cache = if infra_cfg.distributed_cache.backend == InfraBackendKind::Postgres {
+            ActiveCache::Postgres(PostgresCache::new(pg_pool.clone()))
         } else {
-            InMemoryCache::default().capabilities()
+            ActiveCache::Memory(InMemoryCache::default())
         };
-        let outbox_caps = PostgresOutbox::new(pg_pool.clone()).capabilities();
-        let lease_caps = if infra_cfg.lease_coordinator.backend == InfraBackendKind::Postgres {
-            PostgresLeaseCoordinator::new(pg_pool.clone()).capabilities()
+        let outbox = ActiveOutbox::Postgres(PostgresOutbox::new(pg_pool.clone()));
+        let leases = if infra_cfg.lease_coordinator.backend == InfraBackendKind::Postgres {
+            ActiveLeases::Postgres(PostgresLeaseCoordinator::new(pg_pool.clone()))
         } else {
-            InMemoryLeaseCoordinator::default().capabilities()
+            ActiveLeases::Memory(InMemoryLeaseCoordinator::default())
         };
-
-        let infra_capabilities = vec![
-            ("event_bus", event_bus.capabilities()),
-            (
-                "client_transport",
-                ClientTransport::capabilities(&event_bus),
-            ),
-            ("distributed_cache", cache_caps),
-            ("presence_store", presence.capabilities()),
-            ("outbox_queue", outbox_caps),
-            ("lease_coordinator", lease_caps),
-        ];
 
         Self::assemble(
             effective_config,
             presentation,
             DataStore::postgres(pg_pool),
-            event_bus,
-            presence,
-            infra_capabilities,
+            ActiveBackends {
+                event_bus,
+                presence,
+                cache,
+                outbox,
+                leases,
+            },
             secrets,
         )
     }
@@ -246,13 +243,35 @@ impl CoreState {
         presentation: LoadedPresentation,
         secrets: CoreSecrets,
     ) -> Result<Arc<Self>, String> {
-        let mem_bus = InMemoryEventBus::new(256);
-        let cache = InMemoryCache::default();
-        let presence = ActivePresence::Memory(InMemoryPresenceStore::default());
-        let outbox = suyori_infra::memory::InMemoryOutbox::default();
-        let lease = InMemoryLeaseCoordinator::default();
-        let event_bus = ActiveEventBus::Memory(mem_bus);
+        Self::assemble(
+            effective_config,
+            presentation,
+            DataStore::memory(),
+            ActiveBackends {
+                event_bus: ActiveEventBus::Memory(InMemoryEventBus::new(256)),
+                presence: ActivePresence::Memory(InMemoryPresenceStore::default()),
+                cache: ActiveCache::Memory(InMemoryCache::default()),
+                outbox: ActiveOutbox::Memory(suyori_infra::memory::InMemoryOutbox::default()),
+                leases: ActiveLeases::Memory(InMemoryLeaseCoordinator::default()),
+            },
+            secrets,
+        )
+    }
 
+    fn assemble(
+        effective_config: EffectiveConfig,
+        presentation: LoadedPresentation,
+        store: DataStore,
+        backends: ActiveBackends,
+        secrets: CoreSecrets,
+    ) -> Result<Arc<Self>, String> {
+        let ActiveBackends {
+            event_bus,
+            presence,
+            cache,
+            outbox,
+            leases,
+        } = backends;
         let infra_capabilities = vec![
             ("event_bus", event_bus.capabilities()),
             (
@@ -262,29 +281,8 @@ impl CoreState {
             ("distributed_cache", cache.capabilities()),
             ("presence_store", presence.capabilities()),
             ("outbox_queue", outbox.capabilities()),
-            ("lease_coordinator", lease.capabilities()),
+            ("lease_coordinator", leases.capabilities()),
         ];
-
-        Self::assemble(
-            effective_config,
-            presentation,
-            DataStore::memory(),
-            event_bus,
-            presence,
-            infra_capabilities,
-            secrets,
-        )
-    }
-
-    fn assemble(
-        effective_config: EffectiveConfig,
-        presentation: LoadedPresentation,
-        store: DataStore,
-        event_bus: ActiveEventBus,
-        presence: ActivePresence,
-        infra_capabilities: Vec<(&'static str, BackendCapabilities)>,
-        secrets: CoreSecrets,
-    ) -> Result<Arc<Self>, String> {
         verify_ha_capabilities(effective_config.config.server.ha_mode, &infra_capabilities)
             .map_err(|err| err.to_string())?;
 
@@ -307,11 +305,26 @@ impl CoreState {
             infra_capabilities,
             event_bus,
             presence,
+            cache,
+            outbox,
+            leases,
             store,
             secrets,
             http_client,
             prewarm_slots: Arc::new(tokio::sync::Semaphore::new(16)),
         }))
+    }
+
+    pub(crate) async fn prune_local_backends(&self) {
+        if let ActiveCache::Memory(cache) = &self.cache {
+            cache.prune_expired().await;
+        }
+        if let ActiveLeases::Memory(leases) = &self.leases {
+            leases.prune_expired().await;
+        }
+        if let ActivePresence::Memory(presence) = &self.presence {
+            presence.prune_expired().await;
+        }
     }
 
     /// Resolve RBAC roles for a user from external OIDC/SCIM group claims.

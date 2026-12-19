@@ -12,29 +12,8 @@ use super::{DataStore, OpenSyncConflict, SyncSnapshotRecord};
 impl DataStore {
     /// Persist a 3-way sync baseline snapshot.
     pub async fn upsert_sync_snapshot(&self, snap: SyncSnapshotRecord) -> Result<(), String> {
-        let json = serde_json::to_value(&snap.state).map_err(|e| e.to_string())?;
         match self {
-            Self::Postgres(pool) => {
-                sqlx::query(
-                    "INSERT INTO tracker_sync_snapshots (
-                        profile_id, plugin_id, canonical_media_id, remote_entry_id, snapshot_json, synced_at
-                     ) VALUES ($1,$2,$3,$4,$5,$6)
-                     ON CONFLICT (profile_id, plugin_id, canonical_media_id) DO UPDATE
-                       SET remote_entry_id = COALESCE(NULLIF(EXCLUDED.remote_entry_id, ''), tracker_sync_snapshots.remote_entry_id),
-                           snapshot_json = EXCLUDED.snapshot_json,
-                           synced_at = EXCLUDED.synced_at",
-                )
-                .bind(snap.profile_id)
-                .bind(&snap.plugin_id)
-                .bind(snap.canonical_media_id)
-                .bind(&snap.remote_entry_id)
-                .bind(json)
-                .bind(snap.synced_at)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("upsert_sync_snapshot failed: {e}"))?;
-                Ok(())
-            }
+            Self::Postgres(pool) => upsert_sync_snapshot(pool, &snap).await,
             #[cfg(test)]
             Self::Memory(lock) => {
                 lock.write().await.sync_snapshots.insert(
@@ -113,17 +92,7 @@ impl DataStore {
     ) -> Result<(), String> {
         match self {
             Self::Postgres(pool) => {
-                sqlx::query(
-                    "DELETE FROM tracker_sync_snapshots
-                     WHERE profile_id = $1 AND plugin_id = $2 AND canonical_media_id = $3",
-                )
-                .bind(profile_id)
-                .bind(plugin_id)
-                .bind(canonical_media_id)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("delete_sync_snapshot failed: {e}"))?;
-                Ok(())
+                delete_sync_snapshot(pool, profile_id, plugin_id, canonical_media_id).await
             }
             #[cfg(test)]
             Self::Memory(lock) => {
@@ -140,26 +109,7 @@ impl DataStore {
     /// Record an open sync conflict.
     pub async fn insert_sync_conflict(&self, conflict: OpenSyncConflict) -> Result<(), String> {
         match self {
-            Self::Postgres(pool) => {
-                sqlx::query(
-                    "INSERT INTO sync_conflicts (
-                        conflict_id, profile_id, canonical_media_id, plugin_id,
-                        field_name, local_value, remote_value, resolved, detected_at
-                     ) VALUES ($1,$2,$3,$4,$5,$6,$7,FALSE,$8)",
-                )
-                .bind(conflict.conflict_id)
-                .bind(conflict.profile_id)
-                .bind(conflict.canonical_media_id)
-                .bind(&conflict.plugin_id)
-                .bind(&conflict.field_name)
-                .bind(&conflict.local_value)
-                .bind(&conflict.remote_value)
-                .bind(conflict.detected_at)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("insert_sync_conflict failed: {e}"))?;
-                Ok(())
-            }
+            Self::Postgres(pool) => insert_sync_conflict(pool, &conflict).await,
             #[cfg(test)]
             Self::Memory(lock) => {
                 lock.write()
@@ -168,6 +118,28 @@ impl DataStore {
                     .insert(conflict.conflict_id, conflict);
                 Ok(())
             }
+        }
+    }
+
+    pub(crate) async fn conflict_count(&self, plugin: Option<&str>) -> Result<u64, String> {
+        match self {
+            Self::Postgres(pool) => sqlx::query_scalar::<_, i64>(
+                "SELECT COUNT(*) FROM sync_conflicts
+                    WHERE NOT resolved AND ($1::text IS NULL OR plugin_id=$1)",
+            )
+            .bind(plugin)
+            .fetch_one(pool)
+            .await
+            .map(|n| n as u64)
+            .map_err(|_| "failed counting open conflicts".to_owned()),
+            #[cfg(test)]
+            Self::Memory(lock) => Ok(lock
+                .read()
+                .await
+                .open_conflicts
+                .values()
+                .filter(|c| plugin.is_none_or(|id| c.plugin_id == id))
+                .count() as u64),
         }
     }
 
@@ -274,4 +246,73 @@ fn conflict_from_row(row: &sqlx::postgres::PgRow) -> Result<OpenSyncConflict, St
             .try_get("detected_at")
             .unwrap_or_else(|_| OffsetDateTime::now_utc()),
     })
+}
+
+pub(super) async fn upsert_sync_snapshot(
+    pool: impl sqlx::PgExecutor<'_>,
+    snap: &SyncSnapshotRecord,
+) -> Result<(), String> {
+    let json = serde_json::to_value(&snap.state).map_err(|e| e.to_string())?;
+    sqlx::query(
+                    "INSERT INTO tracker_sync_snapshots (
+                        profile_id, plugin_id, canonical_media_id, remote_entry_id, snapshot_json, synced_at
+                     ) VALUES ($1,$2,$3,$4,$5,$6)
+                     ON CONFLICT (profile_id, plugin_id, canonical_media_id) DO UPDATE
+                       SET remote_entry_id = COALESCE(NULLIF(EXCLUDED.remote_entry_id, ''), tracker_sync_snapshots.remote_entry_id),
+                           snapshot_json = EXCLUDED.snapshot_json,
+                           synced_at = EXCLUDED.synced_at",
+                )
+                .bind(snap.profile_id)
+                .bind(&snap.plugin_id)
+                .bind(snap.canonical_media_id)
+                .bind(&snap.remote_entry_id)
+                .bind(json)
+                .bind(snap.synced_at)
+                .execute(pool)
+                .await
+                .map_err(|e| format!("upsert_sync_snapshot failed: {e}"))?;
+    Ok(())
+}
+
+pub(super) async fn delete_sync_snapshot(
+    pool: impl sqlx::PgExecutor<'_>,
+    profile_id: Uuid,
+    plugin_id: &str,
+    canonical_media_id: Uuid,
+) -> Result<(), String> {
+    sqlx::query(
+        "DELETE FROM tracker_sync_snapshots
+                     WHERE profile_id = $1 AND plugin_id = $2 AND canonical_media_id = $3",
+    )
+    .bind(profile_id)
+    .bind(plugin_id)
+    .bind(canonical_media_id)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("delete_sync_snapshot failed: {e}"))?;
+    Ok(())
+}
+
+pub(super) async fn insert_sync_conflict(
+    pool: impl sqlx::PgExecutor<'_>,
+    conflict: &OpenSyncConflict,
+) -> Result<(), String> {
+    sqlx::query(
+        "INSERT INTO sync_conflicts (
+                        conflict_id, profile_id, canonical_media_id, plugin_id,
+                        field_name, local_value, remote_value, resolved, detected_at
+                     ) VALUES ($1,$2,$3,$4,$5,$6,$7,FALSE,$8)",
+    )
+    .bind(conflict.conflict_id)
+    .bind(conflict.profile_id)
+    .bind(conflict.canonical_media_id)
+    .bind(&conflict.plugin_id)
+    .bind(&conflict.field_name)
+    .bind(&conflict.local_value)
+    .bind(&conflict.remote_value)
+    .bind(conflict.detected_at)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("insert_sync_conflict failed: {e}"))?;
+    Ok(())
 }

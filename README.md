@@ -10,6 +10,16 @@ Core server for [Suyori](https://github.com/suyori-project), licensed under `AGP
 - API and plugin wire contracts: [`suyori-project/contracts`](https://github.com/suyori-project/contracts)
 - Contribution guidelines: [`CONTRIBUTING.md`](https://github.com/suyori-project/.github/blob/main/CONTRIBUTING.md)
 
+## Profiles and tracker sync
+
+An authenticated user can edit their own profile name, preferred languages and default media domain. The role's `multi_profile` and `max_profiles` settings govern profile creation. To remove a default profile, choose another default first.
+
+Core polls linked trackers at `library_sync.poll_interval_seconds`. Use the PostgreSQL lease coordinator for multiple replicas. The PostgreSQL outbox records eligible changes with the library update. If a tracker is unavailable, Core retries with increasing delays. After eight unsuccessful attempts, the change counts as failed. A later edit for the same profile, title and tracker schedules a fresh attempt.
+
+Reauthorizing the same tracker account keeps pending changes. Unlinking or switching to a different account handle clears the previous account's queued changes, sync snapshots and open conflicts. Your local library stays in place.
+
+Operators can inspect pending and failed changes by tracker in `OpsService.ListSyncStatuses`. The isolated `/metrics` endpoint exposes the totals as `suyori_pending_outbox_items` and `suyori_failed_outbox_items`.
+
 ## Playback and Watch Together
 
 Core tries direct playback first. For incompatible streams, configure a [worker](https://github.com/suyori-project/worker-ffmpeg) in `plugins` with `categories: [playback_transform]`. Its `timeout_ms` must cover probing and startup. Allow the source origin on the worker and set a worker public base URL the player can reach. A delivery policy can permit remuxing, audio conversion and video conversion independently. A worker must advertise each required preservation capability. Clients must call `StopPlaybackSession` when finished to release the source and worker.
@@ -36,6 +46,7 @@ The Linux integration suite runs two Core containers, PostgreSQL with TLS, a plu
 docker build -t suyori-core:test .
 python3 tests/container/run.py
 python3 tests/container/features.py
+python3 tests/container/runtime.py
 ```
 
 For Podman, set `CONTAINER_ENGINE=podman` and `CORE_IMAGE` to the local image name.

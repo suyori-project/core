@@ -3,13 +3,17 @@
 
 pub mod crypto;
 pub mod library_pg;
+pub(crate) mod library_write;
 pub mod media_pg;
 pub mod oauth_state_pg;
 pub(crate) mod playback_pg;
 pub mod profiles_pg;
+pub(crate) mod reconcile_pg;
 mod rooms_pg;
 pub mod runtime_pg;
+mod sessions_pg;
 pub mod sync_pg;
+mod tracker_links_pg;
 pub mod users_pg;
 
 use std::collections::BTreeSet;
@@ -127,6 +131,8 @@ pub struct ProfileRecord {
     pub name: String,
     /// True if default profile for this user.
     pub is_default: bool,
+    /// Optional browsing default, independent of the playback preferences.
+    pub default_domain: Option<suyori_domain::media::MediaDomain>,
     /// RBAC roles resolved from the owning user.
     pub roles: BTreeSet<String>,
     /// Personal playback preferences.

@@ -3,13 +3,12 @@
 use std::collections::HashMap;
 use std::time::Duration;
 
-use suyori_config::InfraBackendKind;
 use suyori_contracts::suyori::common::v1::ExternalId;
 use suyori_contracts::suyori::plugin::v1::{
     GetEpisodesMetadataRequest, GetMetadataCapabilitiesRequest, MetadataPluginServiceClient,
 };
 use suyori_domain::media::{CanonicalEpisode, CanonicalMedia, MediaDomain};
-use suyori_infra::{DistributedCache, postgres::PostgresCache};
+use suyori_infra::DistributedCache;
 
 use crate::api::conversions::{deterministic_episode_uuid, proto_episode_to_canonical};
 use crate::ops::to_proto_domain;
@@ -29,14 +28,7 @@ pub(super) async fn enrich(
     }
     let cfg = &state.effective_config.config;
     let key = format!("episode-titles:{}", media.canonical_id);
-    let cache = state
-        .store
-        .pg_pool()
-        .filter(|_| cfg.infrastructure.distributed_cache.backend == InfraBackendKind::Postgres)
-        .map(|pool| PostgresCache::new(pool.clone()));
-    if let Some(cache) = &cache
-        && matches!(cache.get(&key).await, Ok(Some(_)))
-    {
+    if matches!(state.cache.get(&key).await, Ok(Some(_))) {
         return;
     }
 
@@ -100,9 +92,9 @@ pub(super) async fn enrich(
         }
     }
     // Bound repeat lookups for incomplete provider catalogs. Failures remain retryable.
-    if success && let Some(cache) = cache {
+    if success {
         let ttl = Duration::from_secs(cfg.metadata.cache_ttl_seconds.clamp(1, 86400));
-        let _ = cache.set(&key, vec![], ttl, Duration::ZERO).await;
+        let _ = state.cache.set(&key, vec![], ttl, Duration::ZERO).await;
     }
 }
 

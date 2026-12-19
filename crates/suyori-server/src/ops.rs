@@ -56,16 +56,15 @@ impl OpsService for OpsServiceImpl {
         let open_conflicts = self
             .state
             .store
-            .list_open_conflicts(None, 1000)
+            .conflict_count(None)
             .await
-            .map(|v| v.len() as u64)
-            .unwrap_or(0);
+            .map_err(ConnectError::internal)?;
         let active_wt_rooms = self
             .state
             .store
             .count_watch_together_rooms()
             .await
-            .unwrap_or(0);
+            .map_err(|_| ConnectError::internal("failed counting rooms"))?;
         let active_sessions = self
             .state
             .store
@@ -147,29 +146,30 @@ impl OpsService for OpsServiceImpl {
         _ctx: RequestContext,
         _request: ServiceRequest<'_, ListSyncStatusesRequest>,
     ) -> ServiceResult<impl Encodable<ListSyncStatusesResponse> + Send + use<'a>> {
-        let conflicts = self
-            .state
-            .store
-            .list_open_conflicts(None, 1000)
-            .await
-            .map_err(|e| ConnectError::internal(format!("failed loading sync conflicts: {e}")))?;
-
         let mut trackers = Vec::new();
         for tracker in &self.state.effective_config.config.library_sync.trackers {
-            let open_conflicts = conflicts
-                .iter()
-                .filter(|c| c.plugin_id == tracker.plugin_id)
-                .count() as u64;
+            let open_conflicts = self
+                .state
+                .store
+                .conflict_count(Some(&tracker.plugin_id))
+                .await
+                .map_err(ConnectError::internal)?;
+            let (pending, failed) = self
+                .state
+                .outbox
+                .counts(Some(&tracker.plugin_id))
+                .await
+                .map_err(|_| ConnectError::unavailable("tracker queue unavailable"))?;
             let last_synced = self
                 .state
                 .store
                 .latest_sync_time_for_plugin(&tracker.plugin_id)
                 .await
-                .unwrap_or(None);
+                .map_err(|_| ConnectError::unavailable("sync status unavailable"))?;
             trackers.push(SyncQueueSummary {
                 plugin_id: tracker.plugin_id.clone(),
-                pending_outbox_items: 0,
-                failed_outbox_items: 0,
+                pending_outbox_items: pending as u64,
+                failed_outbox_items: failed as u64,
                 open_conflicts,
                 last_successful_sync_at: last_synced
                     .map(chrono_to_proto_ts)

@@ -84,7 +84,6 @@ impl WatchTogetherService for WatchTogetherServiceImpl {
         );
         let snapshot = snapshot(&self.state, &room).await?;
         save(&self.state, &room, None, &profile).await?;
-        self.state.metrics.active_watch_together_rooms.inc();
         Ok(Response::new(CreateWatchTogetherRoomResponse {
             room: MessageField::some(snapshot),
             ..Default::default()
@@ -144,9 +143,6 @@ impl WatchTogetherService for WatchTogetherServiceImpl {
             let previous = room.revision;
             room.leave(profile.profile_id, OffsetDateTime::now_utc());
             save(&self.state, &room, Some(previous), &profile).await?;
-            if room.participants.is_empty() {
-                self.state.metrics.active_watch_together_rooms.dec();
-            }
         }
         Ok(Response::new(LeaveWatchTogetherRoomResponse::default()))
     }
@@ -236,13 +232,18 @@ async fn save(
     {
         return Err(ConnectError::failed_precondition("room revision changed"));
     }
+    notify(state, room.room_id, room.revision).await;
+    Ok(())
+}
+
+pub(super) async fn notify(state: &CoreState, room_id: Uuid, revision: u64) {
     // Keep NOTIFY under its payload limit. Receivers authenticate and read current state.
     if state
         .event_bus
         .dispatch(EventEnvelope {
             id: Uuid::now_v7(),
-            topic: format!("watch_together.{}", room.room_id),
-            payload: serde_json::json!({"revision":room.revision}),
+            topic: format!("watch_together.{}", room_id),
+            payload: serde_json::json!({"revision":revision}),
             emitted_at: OffsetDateTime::now_utc(),
         })
         .await
@@ -250,7 +251,6 @@ async fn save(
     {
         tracing::warn!("room notification unavailable, sockets will reconcile on heartbeat");
     }
-    Ok(())
 }
 
 fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, ConnectError> {

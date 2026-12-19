@@ -97,8 +97,8 @@ pub async fn require_caller(
         return Err(ConnectError::permission_denied("user account is inactive"));
     }
 
-    let mut roles = user.roles.clone();
-    roles.extend(session.roles.iter().cloned());
+    // A revoked role must not survive in an earlier session snapshot.
+    let roles = user.roles.clone();
 
     Ok(CallerContext {
         session_id: session.session_id,

@@ -12,6 +12,7 @@ pub mod auth_ctx;
 pub mod metrics;
 pub mod ops;
 pub mod registry;
+mod runtime;
 pub mod state;
 pub mod store;
 

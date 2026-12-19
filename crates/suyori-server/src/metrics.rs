@@ -19,6 +19,10 @@ pub struct MetricsRegistry {
     pub playback_resolutions_total: Counter,
     /// Currently open Watch Together rooms.
     pub active_watch_together_rooms: Gauge,
+    /// Queued and in-flight tracker changes across all replicas.
+    pub pending_outbox_items: Gauge,
+    /// Tracker changes that exhausted their retry budget.
+    pub failed_outbox_items: Gauge,
 }
 
 impl MetricsRegistry {
@@ -29,6 +33,18 @@ impl MetricsRegistry {
         let plugin_errors_total = Counter::default();
         let playback_resolutions_total = Counter::default();
         let active_watch_together_rooms = Gauge::default();
+        let pending_outbox_items = Gauge::default();
+        let failed_outbox_items = Gauge::default();
+        registry.register(
+            "suyori_pending_outbox_items",
+            "Pending tracker changes across all replicas",
+            pending_outbox_items.clone(),
+        );
+        registry.register(
+            "suyori_failed_outbox_items",
+            "Dead-lettered tracker changes across all replicas",
+            failed_outbox_items.clone(),
+        );
 
         registry.register(
             "suyori_plugin_requests",
@@ -47,7 +63,7 @@ impl MetricsRegistry {
         );
         registry.register(
             "suyori_active_watch_together_rooms",
-            "Active Watch Together rooms hosted by this replica",
+            "Active Watch Together rooms across all replicas",
             active_watch_together_rooms.clone(),
         );
 
@@ -57,6 +73,8 @@ impl MetricsRegistry {
             plugin_errors_total,
             playback_resolutions_total,
             active_watch_together_rooms,
+            pending_outbox_items,
+            failed_outbox_items,
         }
     }
 

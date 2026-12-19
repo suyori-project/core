@@ -147,7 +147,11 @@ async fn run() -> Result<(), String> {
         None
     };
 
-    wait_for_shutdown_signal().await;
+    let mut workers = state.start_background(shutdown_rx);
+    tokio::select! {
+        _ = wait_for_shutdown_signal() => {},
+        _ = &mut workers => return Err("background runtime stopped unexpectedly".into()),
+    }
     tracing::info!("shutdown signal received; draining listeners");
     let _ = shutdown_tx.send(true);
 
@@ -155,6 +159,7 @@ async fn run() -> Result<(), String> {
     if let Some(task) = ops_task {
         let _ = task.await;
     }
+    workers.await.map_err(|_| "background task failed")?;
     Ok(())
 }
 

@@ -169,7 +169,7 @@ impl Default for MetadataConfig {
 }
 
 /// Library sync scheduler and tracker declarations.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LibrarySyncConfig {
     /// Base polling cadence in seconds.
     #[serde(default = "default_poll_interval")]
@@ -177,6 +177,15 @@ pub struct LibrarySyncConfig {
     /// Declared tracker sync policies.
     #[serde(default)]
     pub trackers: Vec<TrackerSyncConfig>,
+}
+
+impl Default for LibrarySyncConfig {
+    fn default() -> Self {
+        Self {
+            poll_interval_seconds: default_poll_interval(),
+            trackers: Vec::new(),
+        }
+    }
 }
 
 /// Per-tracker sync policy.

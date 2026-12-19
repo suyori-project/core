@@ -19,42 +19,14 @@ impl DataStore {
     ) -> Result<(), String> {
         match self {
             Self::Postgres(pool) => {
-                sqlx::query(
-                    "INSERT INTO library_entries (
-                        profile_id, canonical_media_id, status, progress_count, rewatch_count,
-                        score_normalized, started_at, completed_at, last_watched_at,
-                        notes, is_private, custom_lists, updated_at
-                     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
-                     ON CONFLICT (profile_id, canonical_media_id) DO UPDATE
-                       SET status = EXCLUDED.status,
-                           progress_count = EXCLUDED.progress_count,
-                           rewatch_count = EXCLUDED.rewatch_count,
-                           score_normalized = EXCLUDED.score_normalized,
-                           started_at = EXCLUDED.started_at,
-                           completed_at = EXCLUDED.completed_at,
-                           last_watched_at = COALESCE(EXCLUDED.last_watched_at, library_entries.last_watched_at),
-                           notes = EXCLUDED.notes,
-                           is_private = EXCLUDED.is_private,
-                           custom_lists = EXCLUDED.custom_lists,
-                           updated_at = EXCLUDED.updated_at",
+                upsert_library_entry(
+                    pool,
+                    profile_id,
+                    canonical_media_id,
+                    &entry,
+                    last_watched_at,
                 )
-                .bind(profile_id)
-                .bind(canonical_media_id)
-                .bind(entry.status.as_str())
-                .bind(entry.progress_count as i32)
-                .bind(entry.rewatch_count as i32)
-                .bind(entry.score_normalized.map(i32::from))
-                .bind(entry.started_at)
-                .bind(entry.completed_at)
-                .bind(last_watched_at)
-                .bind(&entry.notes)
-                .bind(entry.is_private)
-                .bind(&entry.custom_lists)
-                .bind(entry.updated_at)
-                .execute(pool)
                 .await
-                .map_err(|e| format!("upsert_library_entry failed: {e}"))?;
-                Ok(())
             }
             #[cfg(test)]
             Self::Memory(lock) => {
@@ -83,20 +55,7 @@ impl DataStore {
         canonical_media_id: Uuid,
     ) -> Result<Option<LibraryEntryState>, String> {
         match self {
-            Self::Postgres(pool) => {
-                let row = sqlx::query(
-                    "SELECT status, progress_count, rewatch_count, score_normalized,
-                            started_at, completed_at, notes, is_private, custom_lists, updated_at
-                     FROM library_entries
-                     WHERE profile_id = $1 AND canonical_media_id = $2",
-                )
-                .bind(profile_id)
-                .bind(canonical_media_id)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| format!("get_library_entry failed: {e}"))?;
-                row.as_ref().map(library_entry_from_row).transpose()
-            }
+            Self::Postgres(pool) => get_library_entry(pool, profile_id, canonical_media_id).await,
             #[cfg(test)]
             Self::Memory(lock) => Ok(lock
                 .read()
@@ -181,15 +140,7 @@ impl DataStore {
     ) -> Result<bool, String> {
         match self {
             Self::Postgres(pool) => {
-                let res = sqlx::query(
-                    "DELETE FROM library_entries WHERE profile_id = $1 AND canonical_media_id = $2",
-                )
-                .bind(profile_id)
-                .bind(canonical_media_id)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("delete_library_entry failed: {e}"))?;
-                Ok(res.rows_affected() > 0)
+                delete_library_entry(pool, profile_id, canonical_media_id).await
             }
             #[cfg(test)]
             Self::Memory(lock) => Ok(lock
@@ -206,30 +157,7 @@ impl DataStore {
     /// Persist episode watch position / completion status.
     pub async fn upsert_watched_episode(&self, rec: WatchedEpisodeRecord) -> Result<(), String> {
         match self {
-            Self::Postgres(pool) => {
-                sqlx::query(
-                    "INSERT INTO watched_episodes (
-                        profile_id, canonical_media_id, canonical_episode_id,
-                        position_seconds, duration_seconds, completed, watched_at
-                     ) VALUES ($1,$2,$3,$4,$5,$6,$7)
-                     ON CONFLICT (profile_id, canonical_episode_id) DO UPDATE
-                       SET position_seconds = EXCLUDED.position_seconds,
-                           duration_seconds = GREATEST(watched_episodes.duration_seconds, EXCLUDED.duration_seconds),
-                           completed = watched_episodes.completed OR EXCLUDED.completed,
-                           watched_at = EXCLUDED.watched_at",
-                )
-                .bind(rec.profile_id)
-                .bind(rec.canonical_media_id)
-                .bind(rec.canonical_episode_id)
-                .bind(rec.position_seconds)
-                .bind(rec.duration_seconds)
-                .bind(rec.completed)
-                .bind(rec.watched_at)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("upsert_watched_episode failed: {e}"))?;
-                Ok(())
-            }
+            Self::Postgres(pool) => upsert_watched_episode(pool, &rec).await,
             #[cfg(test)]
             Self::Memory(lock) => {
                 lock.write()
@@ -249,17 +177,7 @@ impl DataStore {
     ) -> Result<u32, String> {
         match self {
             Self::Postgres(pool) => {
-                let row = sqlx::query(
-                    "SELECT COUNT(*)::int AS cnt FROM watched_episodes
-                     WHERE profile_id = $1 AND canonical_media_id = $2 AND completed = TRUE",
-                )
-                .bind(profile_id)
-                .bind(canonical_media_id)
-                .fetch_one(pool)
-                .await
-                .map_err(|e| format!("count_completed_episodes failed: {e}"))?;
-                let cnt: i32 = row.try_get("cnt").map_err(|e| e.to_string())?;
-                Ok(cnt.max(0) as u32)
+                count_completed_episodes(pool, profile_id, canonical_media_id).await
             }
             #[cfg(test)]
             Self::Memory(lock) => {
@@ -300,4 +218,130 @@ pub(super) fn library_entry_from_row(
             .try_get("updated_at")
             .unwrap_or_else(|_| OffsetDateTime::now_utc()),
     })
+}
+
+pub(super) async fn upsert_library_entry(
+    pool: impl sqlx::PgExecutor<'_>,
+    profile_id: Uuid,
+    canonical_media_id: Uuid,
+    entry: &LibraryEntryState,
+    last_watched_at: Option<OffsetDateTime>,
+) -> Result<(), String> {
+    sqlx::query(
+                    "INSERT INTO library_entries (
+                        profile_id, canonical_media_id, status, progress_count, rewatch_count,
+                        score_normalized, started_at, completed_at, last_watched_at,
+                        notes, is_private, custom_lists, updated_at
+                     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13)
+                     ON CONFLICT (profile_id, canonical_media_id) DO UPDATE
+                       SET status = EXCLUDED.status,
+                           progress_count = EXCLUDED.progress_count,
+                           rewatch_count = EXCLUDED.rewatch_count,
+                           score_normalized = EXCLUDED.score_normalized,
+                           started_at = EXCLUDED.started_at,
+                           completed_at = EXCLUDED.completed_at,
+                           last_watched_at = GREATEST(EXCLUDED.last_watched_at, library_entries.last_watched_at),
+                           notes = EXCLUDED.notes,
+                           is_private = EXCLUDED.is_private,
+                           custom_lists = EXCLUDED.custom_lists,
+                           updated_at = EXCLUDED.updated_at",
+                )
+                .bind(profile_id)
+                .bind(canonical_media_id)
+                .bind(entry.status.as_str())
+                .bind(entry.progress_count as i32)
+                .bind(entry.rewatch_count as i32)
+                .bind(entry.score_normalized.map(i32::from))
+                .bind(entry.started_at)
+                .bind(entry.completed_at)
+                .bind(last_watched_at)
+                .bind(&entry.notes)
+                .bind(entry.is_private)
+                .bind(&entry.custom_lists)
+                .bind(entry.updated_at)
+                .execute(pool)
+                .await
+                .map_err(|e| format!("upsert_library_entry failed: {e}"))?;
+    Ok(())
+}
+
+pub(super) async fn get_library_entry(
+    pool: impl sqlx::PgExecutor<'_>,
+    profile_id: Uuid,
+    canonical_media_id: Uuid,
+) -> Result<Option<LibraryEntryState>, String> {
+    let row = sqlx::query(
+        "SELECT status, progress_count, rewatch_count, score_normalized,
+                            started_at, completed_at, notes, is_private, custom_lists, updated_at
+                     FROM library_entries
+                     WHERE profile_id = $1 AND canonical_media_id = $2",
+    )
+    .bind(profile_id)
+    .bind(canonical_media_id)
+    .fetch_optional(pool)
+    .await
+    .map_err(|e| format!("get_library_entry failed: {e}"))?;
+    row.as_ref().map(library_entry_from_row).transpose()
+}
+
+pub(super) async fn delete_library_entry(
+    pool: impl sqlx::PgExecutor<'_>,
+    profile_id: Uuid,
+    canonical_media_id: Uuid,
+) -> Result<bool, String> {
+    let res = sqlx::query(
+        "DELETE FROM library_entries WHERE profile_id = $1 AND canonical_media_id = $2",
+    )
+    .bind(profile_id)
+    .bind(canonical_media_id)
+    .execute(pool)
+    .await
+    .map_err(|e| format!("delete_library_entry failed: {e}"))?;
+    Ok(res.rows_affected() > 0)
+}
+
+pub(super) async fn upsert_watched_episode(
+    pool: impl sqlx::PgExecutor<'_>,
+    rec: &WatchedEpisodeRecord,
+) -> Result<(), String> {
+    sqlx::query(
+                    "INSERT INTO watched_episodes (
+                        profile_id, canonical_media_id, canonical_episode_id,
+                        position_seconds, duration_seconds, completed, watched_at
+                     ) VALUES ($1,$2,$3,$4,$5,$6,$7)
+                     ON CONFLICT (profile_id, canonical_episode_id) DO UPDATE
+                       SET position_seconds = CASE WHEN EXCLUDED.watched_at >= watched_episodes.watched_at THEN EXCLUDED.position_seconds ELSE watched_episodes.position_seconds END,
+                           duration_seconds = GREATEST(watched_episodes.duration_seconds, EXCLUDED.duration_seconds),
+                           completed = watched_episodes.completed OR EXCLUDED.completed,
+                           watched_at = GREATEST(EXCLUDED.watched_at, watched_episodes.watched_at)",
+                )
+                .bind(rec.profile_id)
+                .bind(rec.canonical_media_id)
+                .bind(rec.canonical_episode_id)
+                .bind(rec.position_seconds)
+                .bind(rec.duration_seconds)
+                .bind(rec.completed)
+                .bind(rec.watched_at)
+                .execute(pool)
+                .await
+                .map_err(|e| format!("upsert_watched_episode failed: {e}"))?;
+    Ok(())
+}
+
+pub(super) async fn count_completed_episodes(
+    pool: impl sqlx::PgExecutor<'_>,
+    profile_id: Uuid,
+    canonical_media_id: Uuid,
+) -> Result<u32, String> {
+    let row = sqlx::query(
+        "SELECT COUNT(*)::int AS cnt FROM watched_episodes
+                     WHERE profile_id = $1 AND canonical_media_id = $2 AND completed = TRUE",
+    )
+    .bind(profile_id)
+    .bind(canonical_media_id)
+    .fetch_one(pool)
+    .await
+    .map_err(|e| format!("count_completed_episodes failed: {e}"))?;
+    let cnt: i32 = row.try_get("cnt").map_err(|e| e.to_string())?;
+    Ok(cnt.max(0) as u32)
 }
