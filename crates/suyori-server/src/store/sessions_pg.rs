@@ -1,34 +1,74 @@
-//! Revocable user sessions and single-use refresh token rotation.
+//! Revocable browser sessions, short-lived bearer tokens and single-use refresh.
 
-use super::{DataStore, SessionRecord};
-use sqlx::Row;
+use super::DataStore;
+use std::collections::BTreeSet;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+/// Credentials persisted together at sign-in and replaced in one conditional write.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionGrants {
+    pub cookie_hash: Vec<u8>,
+    pub bearer_hash: Vec<u8>,
+    pub refresh_hash: Vec<u8>,
+    pub bearer_expires_at: OffsetDateTime,
+    pub expires_at: OffsetDateTime,
+}
+
+/// Session data stored on initial sign-in.
+#[derive(Debug, Clone)]
+pub(crate) struct SessionRecord {
+    pub session_id: Uuid,
+    pub user_id: Uuid,
+    pub identity_plugin_id: String,
+    pub grants: SessionGrants,
+    pub roles: BTreeSet<String>,
+    pub idp_refresh_token_aead: Option<Vec<u8>>,
+    pub idp_refresh_nonce: Option<Vec<u8>>,
+    #[cfg(test)]
+    pub revoked_at: Option<OffsetDateTime>,
+}
+
+/// Only the identifiers are needed to resolve the account and its current permissions.
+pub(crate) struct ActiveSession {
+    pub session_id: Uuid,
+    pub user_id: Uuid,
+}
+
+pub(crate) enum Credential {
+    Cookie,
+    Bearer,
+    Refresh,
+}
+
 impl DataStore {
     /// Persist a newly created user session.
-    pub async fn create_session(&self, session: SessionRecord) -> Result<(), String> {
-        let roles_vec: Vec<String> = session.roles.iter().cloned().collect();
+    pub(crate) async fn create_session(&self, session: SessionRecord) -> Result<(), String> {
         match self {
             Self::Postgres(pool) => {
+                let roles_vec: Vec<String> = session.roles.into_iter().collect();
+                let grants = session.grants;
                 sqlx::query(
                     "INSERT INTO user_sessions (
                         session_id, user_id, identity_plugin_id, access_token_hash,
-                        refresh_token_hash, roles, idp_refresh_token_aead, idp_refresh_nonce, expires_at
-                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9)",
+                        refresh_token_hash, roles, idp_refresh_token_aead, idp_refresh_nonce,
+                        expires_at, bearer_token_hash, bearer_expires_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
                 )
                 .bind(session.session_id)
                 .bind(session.user_id)
-                .bind(&session.identity_plugin_id)
-                .bind(&session.access_token_hash)
-                .bind(&session.refresh_token_hash)
-                .bind(&roles_vec)
-                .bind(&session.idp_refresh_token_aead)
-                .bind(&session.idp_refresh_nonce)
-                .bind(session.expires_at)
+                .bind(session.identity_plugin_id)
+                .bind(grants.cookie_hash)
+                .bind(grants.refresh_hash)
+                .bind(roles_vec)
+                .bind(session.idp_refresh_token_aead)
+                .bind(session.idp_refresh_nonce)
+                .bind(grants.expires_at)
+                .bind(grants.bearer_hash)
+                .bind(grants.bearer_expires_at)
                 .execute(pool)
                 .await
-                .map_err(|e| format!("create_session failed: {e}"))?;
+                .map_err(|_| "create_session failed")?;
                 Ok(())
             }
             #[cfg(test)]
@@ -42,25 +82,36 @@ impl DataStore {
         }
     }
 
-    /// Look up an active (non-revoked, unexpired) session by SHA-256 access token hash.
-    pub async fn get_active_session_by_access_hash(
+    /// Legacy sessions have no separate bearer until their next successful rotation.
+    pub(crate) async fn active_session(
         &self,
-        access_hash: &[u8],
-    ) -> Result<Option<SessionRecord>, String> {
+        kind: Credential,
+        hash: &[u8],
+    ) -> Result<Option<ActiveSession>, String> {
         match self {
             Self::Postgres(pool) => {
-                let row = sqlx::query(
-                    "SELECT session_id, user_id, identity_plugin_id, access_token_hash,
-                            refresh_token_hash, roles, idp_refresh_token_aead, idp_refresh_nonce,
-                            expires_at, revoked_at
-                     FROM user_sessions
-                     WHERE access_token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW()",
-                )
-                .bind(access_hash)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| format!("get_active_session_by_access_hash failed: {e}"))?;
-                row.as_ref().map(session_from_row).transpose()
+                let query = match kind {
+                    Credential::Cookie =>
+                        "SELECT session_id, user_id FROM user_sessions
+                         WHERE access_token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW()",
+                    Credential::Bearer =>
+                        "SELECT session_id, user_id FROM user_sessions
+                         WHERE revoked_at IS NULL AND expires_at > NOW() AND
+                            ((bearer_token_hash = $1 AND bearer_expires_at > NOW())
+                              OR (bearer_token_hash IS NULL AND access_token_hash = $1))",
+                    Credential::Refresh =>
+                        "SELECT session_id, user_id FROM user_sessions
+                         WHERE refresh_token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW()",
+                };
+                let row = sqlx::query_as::<_, (Uuid, Uuid)>(query)
+                    .bind(hash)
+                    .fetch_optional(pool)
+                    .await
+                    .map_err(|_| "session lookup failed")?;
+                Ok(row.map(|(session_id, user_id)| ActiveSession {
+                    session_id,
+                    user_id,
+                }))
             }
             #[cfg(test)]
             Self::Memory(lock) => {
@@ -70,97 +121,65 @@ impl DataStore {
                     .sessions
                     .values()
                     .find(|s| {
-                        s.access_token_hash == access_hash
-                            && s.revoked_at.is_none()
-                            && s.expires_at > now
+                        s.revoked_at.is_none()
+                            && s.grants.expires_at > now
+                            && match kind {
+                                Credential::Cookie => s.grants.cookie_hash == hash,
+                                Credential::Bearer => {
+                                    s.grants.bearer_hash == hash && s.grants.bearer_expires_at > now
+                                }
+                                Credential::Refresh => s.grants.refresh_hash == hash,
+                            }
                     })
-                    .cloned())
+                    .map(|s| ActiveSession {
+                        session_id: s.session_id,
+                        user_id: s.user_id,
+                    }))
             }
         }
     }
 
-    /// Look up an active session by SHA-256 refresh token hash.
-    pub async fn get_active_session_by_refresh_hash(
-        &self,
-        refresh_hash: &[u8],
-    ) -> Result<Option<SessionRecord>, String> {
-        match self {
-            Self::Postgres(pool) => {
-                let row = sqlx::query(
-                    "SELECT session_id, user_id, identity_plugin_id, access_token_hash,
-                            refresh_token_hash, roles, idp_refresh_token_aead, idp_refresh_nonce,
-                            expires_at, revoked_at
-                     FROM user_sessions
-                     WHERE refresh_token_hash = $1 AND revoked_at IS NULL AND expires_at > NOW()",
-                )
-                .bind(refresh_hash)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| format!("get_active_session_by_refresh_hash failed: {e}"))?;
-                row.as_ref().map(session_from_row).transpose()
-            }
-            #[cfg(test)]
-            Self::Memory(lock) => {
-                let store = lock.read().await;
-                Ok(store
-                    .sessions
-                    .values()
-                    .find(|s| {
-                        s.refresh_token_hash.as_deref() == Some(refresh_hash)
-                            && s.revoked_at.is_none()
-                            && s.expires_at > OffsetDateTime::now_utc()
-                    })
-                    .cloned())
-            }
-        }
-    }
-
-    /// Rotate access/refresh token hashes and extend expiry on an active session.
-    pub async fn rotate_session_tokens(
+    /// Consume the refresh token and replace every credential atomically across replicas.
+    pub(crate) async fn rotate_session_tokens(
         &self,
         session_id: Uuid,
-        previous_refresh_hash: Vec<u8>,
-        new_access_hash: Vec<u8>,
-        new_refresh_hash: Vec<u8>,
-        new_expires_at: OffsetDateTime,
-    ) -> Result<(), String> {
+        previous_refresh_hash: &[u8],
+        grants: SessionGrants,
+    ) -> Result<bool, String> {
         match self {
             Self::Postgres(pool) => {
                 let result = sqlx::query(
                     "UPDATE user_sessions
-                     SET access_token_hash = $2,
-                         refresh_token_hash = $3,
-                         expires_at = $4,
-                         last_seen_at = NOW()
-                     WHERE session_id = $1 AND revoked_at IS NULL AND expires_at > NOW() AND refresh_token_hash = $5",
+                     SET access_token_hash = $2, refresh_token_hash = $3, expires_at = $4,
+                         bearer_token_hash = $6, bearer_expires_at = $7, last_seen_at = NOW()
+                     WHERE session_id = $1 AND revoked_at IS NULL
+                         AND expires_at > NOW() AND refresh_token_hash = $5
+                         AND EXISTS (SELECT 1 FROM users u WHERE u.user_id = user_sessions.user_id AND u.active)",
                 )
                 .bind(session_id)
-                .bind(&new_access_hash)
-                .bind(&new_refresh_hash)
-                .bind(new_expires_at)
-                .bind(&previous_refresh_hash)
+                .bind(grants.cookie_hash)
+                .bind(grants.refresh_hash)
+                .bind(grants.expires_at)
+                .bind(previous_refresh_hash)
+                .bind(grants.bearer_hash)
+                .bind(grants.bearer_expires_at)
                 .execute(pool)
                 .await
                 .map_err(|_| "could not rotate session")?;
-                if result.rows_affected() != 1 {
-                    return Err("inactive session".into());
-                }
-                Ok(())
+                Ok(result.rows_affected() == 1)
             }
             #[cfg(test)]
             Self::Memory(lock) => {
-                if let Some(sess) = lock.write().await.sessions.get_mut(&session_id)
-                    && sess.refresh_token_hash.as_ref() == Some(&previous_refresh_hash)
-                    && sess.revoked_at.is_none()
-                    && sess.expires_at > OffsetDateTime::now_utc()
+                let mut store = lock.write().await;
+                if let Some(session) = store.sessions.get_mut(&session_id)
+                    && session.grants.refresh_hash == previous_refresh_hash
+                    && session.revoked_at.is_none()
+                    && session.grants.expires_at > OffsetDateTime::now_utc()
                 {
-                    sess.access_token_hash = new_access_hash;
-                    sess.refresh_token_hash = Some(new_refresh_hash);
-                    sess.expires_at = new_expires_at;
-                } else {
-                    return Err("inactive session".into());
+                    session.grants = grants;
+                    return Ok(true);
                 }
-                Ok(())
+                Ok(false)
             }
         }
     }
@@ -185,30 +204,4 @@ impl DataStore {
             }
         }
     }
-}
-
-fn session_from_row(row: &sqlx::postgres::PgRow) -> Result<SessionRecord, String> {
-    let roles_vec: Vec<String> = row.try_get("roles").unwrap_or_default();
-    Ok(SessionRecord {
-        session_id: row.try_get("session_id").map_err(|e| e.to_string())?,
-        user_id: row.try_get("user_id").map_err(|e| e.to_string())?,
-        identity_plugin_id: row
-            .try_get("identity_plugin_id")
-            .map_err(|e| e.to_string())?,
-        access_token_hash: row
-            .try_get("access_token_hash")
-            .map_err(|e| e.to_string())?,
-        refresh_token_hash: row
-            .try_get("refresh_token_hash")
-            .map_err(|e| e.to_string())?,
-        roles: roles_vec.into_iter().collect(),
-        idp_refresh_token_aead: row
-            .try_get("idp_refresh_token_aead")
-            .map_err(|e| e.to_string())?,
-        idp_refresh_nonce: row
-            .try_get("idp_refresh_nonce")
-            .map_err(|e| e.to_string())?,
-        expires_at: row.try_get("expires_at").map_err(|e| e.to_string())?,
-        revoked_at: row.try_get("revoked_at").map_err(|e| e.to_string())?,
-    })
 }

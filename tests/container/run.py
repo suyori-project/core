@@ -8,6 +8,7 @@ from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 from playback import media, playback
+from sessions import check_sessions
 from stack import ORIGIN, Stack, rpc, wait_for
 from websockets.exceptions import InvalidStatus
 from websockets.sync.client import connect
@@ -216,6 +217,7 @@ def main():
             check_titles(stack)
             check_rooms(stack)
             playback(stack)
+            check_sessions(stack)
     finally:
         providers.shutdown()
         providers.server_close()

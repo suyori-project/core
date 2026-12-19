@@ -1,8 +1,41 @@
 //! Provision accounts, establish their first profile and rotate active sessions.
 
 use super::*;
+use crate::store::{Credential, SessionGrants};
+
+fn bearer_lifetime(session_secs: u64) -> Duration {
+    Duration::seconds((session_secs / 2).min(15 * 60) as i64)
+}
 
 impl AuthServiceImpl {
+    // Cookie and refresh credentials live for the configured session interval.
+    // Keep the cookie independent so copying a bearer to a Cookie header
+    // cannot extend the native token lifetime.
+    fn issue_credentials(&self) -> (SessionGrants, SessionTokens, String) {
+        let config = &self.state.effective_config.config;
+        let ttl = config.identity.session_ttl_seconds.clamp(300, 2_592_000);
+        let now = OffsetDateTime::now_utc();
+        let bearer_expires_at = now + bearer_lifetime(ttl);
+        let cookie_secret = generate_random_token(32);
+        let access_token = generate_random_token(32);
+        let refresh_token = generate_random_token(32);
+        let grants = SessionGrants {
+            cookie_hash: hash_token(&cookie_secret),
+            bearer_hash: hash_token(&access_token),
+            refresh_hash: hash_token(&refresh_token),
+            bearer_expires_at,
+            expires_at: now + Duration::seconds(ttl as i64),
+        };
+        let cookie = build_session_set_cookie(&cookie_secret, ttl, config.server.cookie_secure);
+        let tokens = SessionTokens {
+            access_token,
+            refresh_token,
+            expires_at: MessageField::some(chrono_to_proto_ts(bearer_expires_at)),
+            ..Default::default()
+        };
+        (grants, tokens, cookie)
+    }
+
     pub(super) async fn provision_and_issue_session(
         &self,
         plugin_id: &str,
@@ -83,16 +116,7 @@ impl AuthServiceImpl {
             .await
             .map_err(|_| ConnectError::internal("failed creating default profile"))?;
 
-        let ttl_secs = self
-            .state
-            .effective_config
-            .config
-            .identity
-            .session_ttl_seconds
-            .max(300);
-        let expires_at = OffsetDateTime::now_utc() + Duration::seconds(ttl_secs as i64);
-        let access_token = generate_random_token(32);
-        let refresh_token = generate_random_token(32);
+        let (grants, tokens, cookie) = self.issue_credentials();
         let session_id = Uuid::now_v7();
 
         let (idp_refresh_token_aead, idp_refresh_nonce) =
@@ -116,28 +140,16 @@ impl AuthServiceImpl {
                 session_id,
                 user_id: user.user_id,
                 identity_plugin_id: plugin_id.to_owned(),
-                access_token_hash: hash_token(&access_token),
-                refresh_token_hash: Some(hash_token(&refresh_token)),
+                grants,
                 roles: user.roles.clone(),
                 idp_refresh_token_aead,
                 idp_refresh_nonce,
-                expires_at,
+                #[cfg(test)]
                 revoked_at: None,
             })
             .await
             .map_err(|e| ConnectError::internal(format!("failed creating session: {e}")))?;
 
-        let cookie = build_session_set_cookie(
-            &access_token,
-            ttl_secs,
-            self.state.effective_config.config.server.cookie_secure,
-        );
-        let tokens = SessionTokens {
-            access_token,
-            refresh_token,
-            expires_at: MessageField::some(chrono_to_proto_ts(expires_at)),
-            ..Default::default()
-        };
         Ok((tokens, user, cookie))
     }
 
@@ -153,10 +165,11 @@ impl AuthServiceImpl {
             ));
         }
 
+        let refresh_hash = hash_token(refresh);
         let session = self
             .state
             .store
-            .get_active_session_by_refresh_hash(&hash_token(refresh))
+            .active_session(Credential::Refresh, &refresh_hash)
             .await
             .map_err(|e| ConnectError::internal(format!("session refresh lookup failed: {e}")))?
             .ok_or_else(|| ConnectError::unauthenticated("invalid or revoked refresh token"))?;
@@ -172,41 +185,20 @@ impl AuthServiceImpl {
             return Err(ConnectError::permission_denied("user account is inactive"));
         }
 
-        let ttl_secs = self
+        let (grants, tokens, cookie) = self.issue_credentials();
+        let rotated = self
             .state
-            .effective_config
-            .config
-            .identity
-            .session_ttl_seconds
-            .max(300);
-        let new_expires_at = OffsetDateTime::now_utc() + Duration::seconds(ttl_secs as i64);
-        let new_access = generate_random_token(32);
-        let new_refresh = generate_random_token(32);
-
-        self.state
             .store
-            .rotate_session_tokens(
-                session.session_id,
-                hash_token(refresh),
-                hash_token(&new_access),
-                hash_token(&new_refresh),
-                new_expires_at,
-            )
+            .rotate_session_tokens(session.session_id, &refresh_hash, grants)
             .await
-            .map_err(|_| ConnectError::unauthenticated("unable to refresh session"))?;
-
-        let cookie = build_session_set_cookie(
-            &new_access,
-            ttl_secs,
-            self.state.effective_config.config.server.cookie_secure,
-        );
+            .map_err(|_| ConnectError::internal("session rotation failed"))?;
+        if !rotated {
+            return Err(ConnectError::unauthenticated(
+                "invalid or revoked refresh token",
+            ));
+        }
         let resp = Response::new(RefreshSessionResponse {
-            tokens: MessageField::some(SessionTokens {
-                access_token: new_access,
-                refresh_token: new_refresh,
-                expires_at: MessageField::some(chrono_to_proto_ts(new_expires_at)),
-                ..Default::default()
-            }),
+            tokens: MessageField::some(tokens),
             user: MessageField::some(user_to_proto(
                 &self.state,
                 user.user_id,
@@ -218,5 +210,17 @@ impl AuthServiceImpl {
         });
         resp.try_with_header(http::header::SET_COOKIE, cookie)
             .map_err(|e| ConnectError::internal(format!("failed setting cookie: {e}")))
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn access_deadline_leaves_a_refresh_window() {
+        assert_eq!(bearer_lifetime(300), Duration::seconds(150));
+        assert_eq!(bearer_lifetime(600), Duration::minutes(5));
+        assert_eq!(bearer_lifetime(604_800), Duration::minutes(15));
     }
 }

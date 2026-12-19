@@ -10,6 +10,12 @@ Core server for [Suyori](https://github.com/suyori-project), licensed under `AGP
 - API and plugin wire contracts: [`suyori-project/contracts`](https://github.com/suyori-project/contracts)
 - Contribution guidelines: [`CONTRIBUTING.md`](https://github.com/suyori-project/.github/blob/main/CONTRIBUTING.md)
 
+## Sessions
+
+Native clients use the bearer token until the deadline in `SessionTokens.expires_at`. Its lifetime is 15 minutes or half of `identity.session_ttl_seconds`, whichever is shorter. Keep the refresh token in the platform credential store. Call `RefreshSession` before the session expires and replace both saved tokens together. Each successful refresh consumes the old refresh token, replaces the browser cookie, and starts a new session interval.
+
+Browsers use an independent HttpOnly cookie for the full session interval. Existing sessions retain their previous credentials until refresh, logout or expiry.
+
 ## Profiles and tracker sync
 
 An authenticated user can edit their own profile name, preferred languages and default media domain. The role's `multi_profile` and `max_profiles` settings govern profile creation. To remove a default profile, choose another default first.

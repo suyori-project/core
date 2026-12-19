@@ -61,30 +61,7 @@ pub struct UserRecord {
     pub roles: BTreeSet<String>,
 }
 
-/// Persistent revocable session record.
-#[derive(Debug, Clone)]
-pub struct SessionRecord {
-    /// Session UUIDv7.
-    pub session_id: Uuid,
-    /// Owning user UUID.
-    pub user_id: Uuid,
-    /// Identity plugin ID that authenticated this session.
-    pub identity_plugin_id: String,
-    /// SHA-256 hash of opaque access token.
-    pub access_token_hash: Vec<u8>,
-    /// Optional SHA-256 hash of opaque refresh token.
-    pub refresh_token_hash: Option<Vec<u8>>,
-    /// Resolved RBAC roles captured for this session.
-    pub roles: BTreeSet<String>,
-    /// Optional AEAD-encrypted upstream IdP refresh token.
-    pub idp_refresh_token_aead: Option<Vec<u8>>,
-    /// Optional AEAD nonce for upstream IdP refresh token.
-    pub idp_refresh_nonce: Option<Vec<u8>>,
-    /// Expiration timestamp.
-    pub expires_at: OffsetDateTime,
-    /// Revocation timestamp (`None` while active).
-    pub revoked_at: Option<OffsetDateTime>,
-}
+pub(crate) use sessions_pg::{Credential, SessionGrants, SessionRecord};
 
 /// Pending OIDC PKCE + nonce login state (single-use).
 #[derive(Debug, Clone)]
@@ -281,7 +258,7 @@ pub struct RuntimeStore {
     /// Users keyed by `user_id`.
     pub users: BTreeMap<Uuid, UserRecord>,
     /// Sessions keyed by `session_id`.
-    pub sessions: BTreeMap<Uuid, SessionRecord>,
+    pub(crate) sessions: BTreeMap<Uuid, SessionRecord>,
     /// Pending OIDC auth states keyed by `state`.
     pub oidc_auth_states: HashMap<String, OidcAuthState>,
     /// Pending tracker OAuth states keyed by `state`.
