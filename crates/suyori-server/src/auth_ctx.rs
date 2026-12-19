@@ -7,7 +7,7 @@ use suyori_contracts::connectrpc::{ConnectError, RequestContext};
 use uuid::Uuid;
 
 use crate::state::CoreState;
-use crate::store::{ProfileRecord, hash_token};
+use crate::store::{Credential, ProfileRecord, hash_token};
 
 /// Cookie name used for browser `HttpOnly` sessions.
 pub const SESSION_COOKIE_NAME: &str = "suyori_session";
@@ -31,41 +31,26 @@ pub struct CallerContext {
     pub roles: BTreeSet<String>,
 }
 
-/// Extract an opaque access token from `Authorization: Bearer <token>` or
-/// `Cookie: ... suyori_session=<token>`.
-pub fn extract_session_token(ctx: &RequestContext) -> Option<String> {
-    if let Some(val) = ctx.header(http::header::AUTHORIZATION)
-        && let Ok(raw) = val.to_str()
-    {
-        let trimmed = raw.trim();
-        if let Some(rest) = trimmed
-            .strip_prefix("Bearer ")
-            .or_else(|| trimmed.strip_prefix("bearer "))
-        {
-            let tok = rest.trim();
-            if !tok.is_empty() {
-                return Some(tok.to_owned());
-            }
-        }
+// An explicit authorization header always takes precedence. A malformed or
+// expired bearer must not silently authenticate through an unrelated cookie.
+fn credential(ctx: &RequestContext) -> Option<(Credential, &str)> {
+    if let Some(val) = ctx.header(http::header::AUTHORIZATION) {
+        let (scheme, token) = val.to_str().ok()?.trim().split_once(' ')?;
+        let token = token.trim();
+        return (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty())
+            .then_some((Credential::Bearer, token));
     }
 
-    if let Some(val) = ctx.header(http::header::COOKIE)
-        && let Ok(raw) = val.to_str()
-    {
-        for part in raw.split(';') {
-            let trimmed = part.trim();
-            if let Some((name, value)) = trimmed.split_once('=')
-                && name.trim() == SESSION_COOKIE_NAME
-            {
-                let tok = value.trim();
-                if !tok.is_empty() {
-                    return Some(tok.to_owned());
-                }
-            }
-        }
-    }
-
-    None
+    ctx.header(http::header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            let value = value.trim();
+            (name.trim() == SESSION_COOKIE_NAME && !value.is_empty())
+                .then_some((Credential::Cookie, value))
+        })
 }
 
 /// Authenticate the request against persistent sessions and active users.
@@ -75,13 +60,13 @@ pub async fn require_caller(
     state: &CoreState,
     ctx: &RequestContext,
 ) -> Result<CallerContext, ConnectError> {
-    let token = extract_session_token(ctx)
-        .ok_or_else(|| ConnectError::unauthenticated("authentication required"))?;
-    let token_hash = hash_token(&token);
+    let (kind, token) =
+        credential(ctx).ok_or_else(|| ConnectError::unauthenticated("authentication required"))?;
+    let token_hash = hash_token(token);
 
     let session = state
         .store
-        .get_active_session_by_access_hash(&token_hash)
+        .active_session(kind, &token_hash)
         .await
         .map_err(|err| ConnectError::internal(format!("session lookup failed: {err}")))?
         .ok_or_else(|| ConnectError::unauthenticated("invalid or expired session"))?;
