@@ -33,6 +33,8 @@ jobs:
         run: |
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/run.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/inventory.py
+          "$RUNNER_TEMP/core-tests/bin/python" tests/container/activity.py
+          "$RUNNER_TEMP/core-tests/bin/python" tests/container/notifications.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/features.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/runtime.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/discovery.py

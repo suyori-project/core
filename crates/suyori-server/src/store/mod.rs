@@ -9,6 +9,7 @@ pub(crate) mod library_write;
 pub mod media_pg;
 pub mod oauth_state_pg;
 pub(crate) mod playback_pg;
+pub(crate) mod presence_pg;
 pub mod profiles_pg;
 pub(crate) mod reconcile_pg;
 mod rooms_pg;
@@ -129,6 +130,8 @@ pub struct ProfileRecord {
     pub auto_skip_outro: bool,
     /// Prefer original audio track.
     pub prefer_original_audio: bool,
+    /// Explicit playback sharing destination selected by this profile's owner.
+    pub presence_plugin_id: Option<String>,
     /// Linked external trackers summary (tokens are never exposed).
     pub tracker_links: Vec<TrackerLinkInfo>,
 }
@@ -253,6 +256,8 @@ pub(crate) struct PlaybackPrefsJson {
     pub auto_skip_outro: bool,
     #[serde(default)]
     pub prefer_original_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_plugin_id: Option<String>,
 }
 
 #[cfg(test)]

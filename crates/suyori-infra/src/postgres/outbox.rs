@@ -30,14 +30,8 @@ impl OutboxQueue for PostgresOutbox {
     }
 
     async fn enqueue(&self, topic: &str, payload: serde_json::Value) -> Result<Uuid, InfraError> {
-        let event_id = Uuid::now_v7();
-        sqlx::query("INSERT INTO infra_outbox (event_id, topic, payload_json) VALUES ($1, $2, $3)")
-            .bind(event_id)
-            .bind(topic)
-            .bind(payload)
-            .execute(&self.pool)
-            .await?;
-        Ok(event_id)
+        let mut conn = self.pool.acquire().await?;
+        Self::enqueue_in(&mut conn, topic, payload).await
     }
 
     async fn claim_batch(
@@ -86,7 +80,7 @@ impl OutboxQueue for PostgresOutbox {
 pub enum DeliveryResult {
     /// The provider confirmed this mutation.
     Delivered,
-    /// The tracker is busy with another operation. No delivery was attempted.
+    /// An outstanding operation or open circuit prevented a delivery attempt.
     Busy,
     /// Wait before retrying. Reasons must be static and free of provider details.
     Retry(Duration, &'static str),
@@ -95,6 +89,22 @@ pub enum DeliveryResult {
 }
 
 impl PostgresOutbox {
+    /// Record a standalone event in the transaction that produced it.
+    pub async fn enqueue_in(
+        conn: &mut PgConnection,
+        topic: &str,
+        payload: serde_json::Value,
+    ) -> Result<Uuid, InfraError> {
+        let event_id = Uuid::now_v7();
+        sqlx::query("INSERT INTO infra_outbox (event_id, topic, payload_json) VALUES ($1, $2, $3)")
+            .bind(event_id)
+            .bind(topic)
+            .bind(payload)
+            .execute(conn)
+            .await?;
+        Ok(event_id)
+    }
+
     async fn claim(
         &self,
         topic: &str,
@@ -248,6 +258,27 @@ impl PostgresOutbox {
         item: &OutboxItem,
         result: DeliveryResult,
     ) -> Result<bool, InfraError> {
+        Self::settle_claim(conn, item, result, true).await
+    }
+
+    /// Fence standalone events by claim and topic, including after lease expiry.
+    pub async fn settle_event(
+        &self,
+        item: &OutboxItem,
+        result: DeliveryResult,
+    ) -> Result<(), InfraError> {
+        let mut conn = self.pool.acquire().await?;
+        Self::settle_claim(&mut conn, item, result, false)
+            .await
+            .map(|_| ())
+    }
+
+    async fn settle_claim(
+        conn: &mut PgConnection,
+        item: &OutboxItem,
+        result: DeliveryResult,
+        tracker: bool,
+    ) -> Result<bool, InfraError> {
         let (delivered, busy, delay, error, dead) = match result {
             DeliveryResult::Delivered => (true, false, 0.0, None, false),
             DeliveryResult::Busy => (false, true, 1.0, None, false),
@@ -263,7 +294,8 @@ impl PostgresOutbox {
                 last_error=CASE WHEN attempts>0 THEN $5 END,
                 available_at=CASE WHEN attempts>0 THEN NOW()+make_interval(secs=>$6) ELSE NOW() END,
                 attempts=CASE WHEN $7 THEN GREATEST(attempts-1,0) ELSE attempts END
-             WHERE event_id=$1 AND claim_id=$2 AND profile_id IS NOT NULL AND completed_at IS NULL RETURNING completed_at IS NOT NULL",
+             WHERE event_id=$1 AND claim_id=$2 AND (profile_id IS NOT NULL)=$8 AND topic=$9
+                 AND completed_at IS NULL RETURNING completed_at IS NOT NULL",
         )
         .bind(item.event_id)
         .bind(item.claim_id)
@@ -272,6 +304,8 @@ impl PostgresOutbox {
         .bind(error)
         .bind(delay)
         .bind(busy)
+        .bind(tracker)
+        .bind(&item.topic)
         .fetch_optional(conn)
         .await?;
         Ok(settled == Some(true))

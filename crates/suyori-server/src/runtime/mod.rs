@@ -1,5 +1,7 @@
 //! Supervise independent per-plugin workers and the shared expiry pass.
 
+pub(crate) mod notices;
+pub(crate) mod presence;
 mod reaper;
 
 use std::future::Future;
@@ -30,6 +32,20 @@ impl CoreState {
                 .filter(|p| p.enabled)
             {
                 tasks.spawn(recover_loop(self.clone(), plugin.id.clone(), stop.clone()));
+                if plugin
+                    .categories
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case("presence"))
+                {
+                    tasks.spawn(presence::run(self.clone(), plugin.id.clone(), stop.clone()));
+                }
+                if plugin
+                    .categories
+                    .iter()
+                    .any(|c| c.eq_ignore_ascii_case("notifications"))
+                {
+                    tasks.spawn(notices::run(self.clone(), plugin.id.clone(), stop.clone()));
+                }
             }
             for binding in &self.effective_config.config.library_sync.trackers {
                 tasks.spawn(poll_loop(self.clone(), binding.clone(), stop.clone()));
@@ -60,7 +76,11 @@ async fn recover_loop(state: Arc<CoreState>, plugin: String, mut stop: watch::Re
         tokio::select! {
             biased;
             _ = stop.changed() => return,
-            _ = async {ticks.tick().await;state.plugins.recheck_unhealthy(&plugin).await;} => {}
+            _ = ticks.tick() => {
+                if let Err(reason) = notices::observe_health(&state, &plugin).await {
+                    tracing::warn!(plugin_id=%plugin, reason, "plugin health observation failed");
+                }
+            }
         }
     }
 }

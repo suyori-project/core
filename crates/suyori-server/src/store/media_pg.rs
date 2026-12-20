@@ -14,7 +14,8 @@ use suyori_domain::media::{CanonicalEpisode, CanonicalMedia, MediaDomain};
 use uuid::Uuid;
 
 use super::DataStore;
-use rows::{episode_from_row, load_external_ids, load_relations, media_from_row};
+pub(super) use rows::episode_from_row;
+use rows::{load_external_ids, load_relations, media_from_row};
 
 impl DataStore {
     /// Look up canonical media UUID by `(provider, domain, external_value)`.

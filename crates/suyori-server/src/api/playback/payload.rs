@@ -49,8 +49,11 @@ pub(super) async fn materialize(
     state
         .plugins
         .execute_guarded(&route.indexer, |cfg| async move {
-            let client =
-                IndexerPluginServiceClient::new(PluginRegistry::http_client_for(&cfg)?, cfg);
+            let client = IndexerPluginServiceClient::new(
+                PluginRegistry::http_client_for(&cfg)?,
+                // Bound the decoded protobuf before buffering payload bytes.
+                cfg.with_default_max_message_size(MAX_BYTES + 1024),
+            );
             let response = client
                 .fetch_release_payload(req)
                 .await
@@ -146,6 +149,30 @@ mod tests {
         assert!(parse(nzb, "application/x-bittorrent", xml).is_none());
         assert!(parse(nzb, "application/x-nzb", &[]).is_none());
         assert!(parse(RELEASE_PROTOCOL_BITTORRENT, "text/html", b"bad gateway").is_none());
+    }
+
+    #[test]
+    fn rejects_over_limit_source_payloads() {
+        for (protocol, mime) in [
+            (RELEASE_PROTOCOL_USENET_NZB, "application/x-nzb"),
+            (RELEASE_PROTOCOL_BITTORRENT, "application/x-bittorrent"),
+        ] {
+            let oversized = FetchReleasePayloadResponse {
+                content_type: mime.into(),
+                payload: vec![0; MAX_BYTES + 1],
+                ..Default::default()
+            };
+            assert!(
+                validated(
+                    ReleaseCandidate {
+                        protocol: protocol.into(),
+                        ..Default::default()
+                    },
+                    oversized
+                )
+                .is_none()
+            );
+        }
     }
 
     #[test]

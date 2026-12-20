@@ -129,6 +129,10 @@ impl CoreState {
                  WHERE profile_id=$1 AND plugin_id=$2 AND canonical_media_id=$3 AND completed_at IS NULL")
                 .bind(profile).bind(plugin).bind(media).execute(&mut *tx).await.map_err(|_|"cannot retire pending review")?;
         }
+        if !change.conflicts.is_empty() {
+            use crate::runtime::notices::{Notice, targets};
+            Notice::Conflict.enqueue(&mut tx, &targets(self)).await?;
+        }
         for conflict in change.conflicts {
             sync_pg::insert_sync_conflict(&mut *tx, &conflict).await?;
             if let Baseline::Review(Some(restored)) = &change.baseline {

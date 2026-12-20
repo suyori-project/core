@@ -129,6 +129,32 @@ impl<'a> LibraryEdit<'a> {
         })
     }
 
+    /// Publish a desired activity only when this exact history edit commits.
+    pub(crate) async fn activity(
+        &mut self,
+        id: super::playback_pg::PlaybackId,
+        plugin: &str,
+        episode: Option<Uuid>,
+        progress: &suyori_contracts::suyori::api::v1::ReportPlaybackProgressRequest,
+    ) -> Result<(), String> {
+        match &mut self.write {
+            Write::Postgres(tx) => {
+                super::presence_pg::record(
+                    tx,
+                    &self.state.secrets.cipher,
+                    id,
+                    plugin,
+                    self.media.canonical_id,
+                    episode,
+                    progress,
+                )
+                .await
+            }
+            #[cfg(test)]
+            Write::Memory => Ok(()),
+        }
+    }
+
     pub async fn watched(&mut self, rec: WatchedEpisodeRecord) -> Result<(), String> {
         if rec.profile_id != self.profile
             || rec.canonical_media_id != self.media.canonical_id

@@ -100,6 +100,28 @@ pub(super) async fn report_playback_progress_impl(
             ..Default::default()
         }));
     }
+    if let Some(plugin) = profile.presence_plugin_id.as_deref()
+        && let Ok(session) = uuid::Uuid::parse_str(req.playback_session_id.trim())
+        && state
+            .plugins
+            .by_category("presence")
+            .iter()
+            .any(|p| p.config.id == plugin)
+    {
+        let id = crate::store::playback_pg::PlaybackId {
+            user: caller.user_id,
+            profile: profile.profile_id,
+            id: session,
+        };
+        edit.activity(
+            id,
+            plugin,
+            event.as_ref().map(|e| e.canonical_episode_id),
+            &req,
+        )
+        .await
+        .map_err(|_| ConnectError::internal("cannot store playback activity"))?;
+    }
     if let Some(rec) = event {
         edit.watched(rec)
             .await

@@ -73,6 +73,18 @@ Setting `prewarm_threshold_percent` enables one best-effort hint for the next re
 
 For Watch Together, create or join a room through `WatchTogetherService` before connecting to `/ws/watch-together/{room_id}?profile_id={profile_id}`. Set `server.cors_allowed_origins` to the exact browser origins. Browser connections use the session cookie. Native clients can send a bearer header. Send one ProtoJSON `WatchTogetherEnvelope` per text frame. The server sends an initial snapshot, then revisioned events. The host sends sync requests using the last observed revision. Multiple replicas require shared PostgreSQL event and presence backends.
 
+## Notifications and playback sharing
+
+Configure [notification endpoints](https://github.com/suyori-project/plugin-notify-webhook) with `categories: [notifications]`. Core sends `sync.conflict`, `playback.failed` and `plugin.health_degraded` to endpoints that advertise those events. Messages omit profile IDs, titles, tracker values and stream URLs. A health alert identifies the affected plugin. Core sends one alert per outage until a successful probe confirms recovery.
+
+PostgreSQL queues each delivery independently. A timeout or rejected delivery retries with backoff, up to eight attempts. A receiver can see the same event again after a restart or lost acknowledgement. Deduplicate by `event_id`. Keep webhook URLs and signing keys on the notification plugin.
+
+For [desktop presence](https://github.com/suyori-project/plugin-presence-discord), configure an endpoint with `categories: [presence]` and bind it to a single profile. Sharing starts off. The owner can choose a destination from `ListProfiles` using `playback_preferences.presence_plugin_id`. Send an explicit empty string to turn it off. An omitted field leaves the current choice unchanged. A newly created profile always starts with sharing off.
+
+Report progress for the active session, media and episode while watching, and report pause and resume changes. Core sends the title, episode and progress only to the selected endpoint after checking its binding. Reports more than 30 seconds old or over 5 seconds ahead of the server clock cannot publish activity. Session stop, expiry, revocation or profile deletion queues a clear. If heartbeats stop for 90 seconds, Core also schedules a clear. Delivery can take longer when the endpoint is offline.
+
+For [NNTP playback](https://github.com/suyori-project/plugin-source-nntp), configure the source and its indexer and allow `usenet_nzb` in the ranking profile. An unsampled release requires `cached_only: false`. Core fetches the selected NZB through its original indexer and rejects empty, mismatched or oversized payloads. The limit is 16 MiB.
+
 ## Building and Testing
 
 ```bash
@@ -81,11 +93,13 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-The Linux integration suite runs two Core containers, PostgreSQL with TLS, a plugin runner and a transform worker. It uses loopback host networking and needs Docker, Python 3.11+ with `websockets` 15+, OpenSSL, FFmpeg with libass, x264 and x265, Fontconfig, and DejaVu Sans. Run it from the repository root with the Rust toolchain available.
+The Linux integration suite runs two Core containers, PostgreSQL with TLS, a plugin runner and a transform worker. It uses loopback host networking and a separate bridge network for the HTTPS receiver. It needs Docker, Python 3.11+ with `websockets` 15+, OpenSSL, FFmpeg with libass, x264 and x265, Fontconfig, and DejaVu Sans. Run it from the repository root with the Rust toolchain available.
 
 ```bash
 docker build -t suyori-core:test .
 python3 tests/container/run.py
+python3 tests/container/activity.py
+python3 tests/container/notifications.py
 python3 tests/container/features.py
 python3 tests/container/runtime.py
 ```
