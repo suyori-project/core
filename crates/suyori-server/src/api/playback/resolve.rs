@@ -34,7 +34,12 @@ impl Trace<'_> {
     async fn save(&self, trace: FallbackTraceRecord) -> Result<(), ConnectError> {
         self.state
             .store
-            .record_playback_trace(Some(self.profile), Some(self.media), trace)
+            .record_trace(
+                Some(self.profile),
+                Some(self.media),
+                trace,
+                &crate::runtime::notices::targets(self.state),
+            )
             .await
             .map_err(|_| ConnectError::internal("playback trace persistence failed"))
     }
@@ -93,7 +98,6 @@ pub(super) async fn resolve_playback_impl(
     };
     let capabilities = req.client.into_option().unwrap_or_default();
     let client = options::profile(&capabilities);
-    let config = &state.effective_config.config;
     let policy = match options::policy(state, &ctx, &profile, &capabilities) {
         Ok(policy) => policy,
         Err(error) => {
@@ -244,15 +248,13 @@ pub(super) async fn resolve_playback_impl(
         )
         .await;
         trace_store.save(trace).await?;
-        if config.prewarm_threshold_percent.is_some()
-            && let Some(episode) = &episode
-        {
-            pending.resources.context = Some(PlaybackContext {
-                media: media_id,
-                episode: episode.canonical_episode_id,
-                variant_id: policy.variant_id,
-            });
-        }
+        // Encrypted session coordinates authorize later progress. A resolve
+        // alone never publishes activity (including preloads and HTTP HEAD).
+        pending.resources.context = Some(PlaybackContext {
+            media: media_id,
+            episode: episode.as_ref().map(|e| e.canonical_episode_id),
+            variant_id: policy.variant_id,
+        });
         pending.register(expires).await?;
         return Ok(Response::new(response));
     }

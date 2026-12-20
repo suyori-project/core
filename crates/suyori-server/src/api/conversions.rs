@@ -113,6 +113,7 @@ pub(crate) fn profile_to_proto(state: &CoreState, rec: &ProfileRecord) -> ProtoP
             auto_skip_intro: rec.auto_skip_intro,
             auto_skip_outro: rec.auto_skip_outro,
             prefer_original_audio: rec.prefer_original_audio,
+            presence_plugin_id: rec.presence_plugin_id.clone(),
             ..Default::default()
         }),
         tracker_links,

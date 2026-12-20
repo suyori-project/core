@@ -20,6 +20,7 @@ pub(super) async fn reap(state: &CoreState) -> Result<(), &'static str> {
         return Ok(());
     }
     let pool = state.store.pg_pool().ok_or("missing PostgreSQL")?;
+    crate::store::presence_pg::expire(pool).await?;
     // Limit each pass and skip rows currently locked for consumption or renewal.
     for (table, expiry) in [
         (

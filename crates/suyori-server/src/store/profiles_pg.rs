@@ -19,7 +19,7 @@ impl DataStore {
                     "SELECT p.profile_id, p.user_id, p.name, p.is_default, p.default_domain, p.playback_prefs_json, u.roles
                      FROM profiles p
                      JOIN users u ON u.user_id = p.user_id
-                     WHERE p.user_id = $1
+                     WHERE p.user_id = $1 AND u.active
                      ORDER BY p.is_default DESC, p.created_at ASC",
                 )
                 .bind(user_id)
@@ -59,7 +59,7 @@ impl DataStore {
                     "SELECT p.profile_id, p.user_id, p.name, p.is_default, p.default_domain, p.playback_prefs_json, u.roles
                      FROM profiles p
                      JOIN users u ON u.user_id = p.user_id
-                     WHERE p.profile_id = $1 AND p.user_id = $2",
+                     WHERE p.profile_id = $1 AND p.user_id = $2 AND u.active",
                 )
                 .bind(profile_id)
                 .bind(user_id)
@@ -111,6 +111,7 @@ fn profile_from_row(row: &sqlx::postgres::PgRow) -> Result<ProfileRecord, String
         auto_skip_intro: prefs.auto_skip_intro,
         auto_skip_outro: prefs.auto_skip_outro,
         prefer_original_audio: prefs.prefer_original_audio,
+        presence_plugin_id: prefs.presence_plugin_id.filter(|id| !id.is_empty()),
         tracker_links: Vec::new(),
     })
 }
@@ -133,6 +134,7 @@ impl ProfileRecord {
             auto_skip_intro: false,
             auto_skip_outro: false,
             prefer_original_audio: true,
+            presence_plugin_id: None,
             tracker_links: Vec::new(),
         }
     }
@@ -144,6 +146,7 @@ impl ProfileRecord {
             auto_skip_intro: self.auto_skip_intro,
             auto_skip_outro: self.auto_skip_outro,
             prefer_original_audio: self.prefer_original_audio,
+            presence_plugin_id: self.presence_plugin_id.clone(),
         }
     }
 }
@@ -153,6 +156,7 @@ pub(crate) struct ProfileChange {
     pub name: Option<String>,
     pub make_default: bool,
     pub preferences: Option<PlaybackPrefsJson>,
+    pub expected_presence: Option<Option<String>>,
     pub default_domain: Option<Option<MediaDomain>>,
 }
 
@@ -171,6 +175,11 @@ impl ProfileChange {
             current.auto_skip_intro = p.auto_skip_intro;
             current.auto_skip_outro = p.auto_skip_outro;
             current.prefer_original_audio = p.prefer_original_audio;
+            // Older clients omit this optional field. Only an explicit empty
+            // selection turns sharing off during a preference replacement.
+            if let Some(id) = p.presence_plugin_id {
+                current.presence_plugin_id = (!id.is_empty()).then_some(id);
+            }
         }
     }
 }
@@ -275,7 +284,18 @@ impl DataStore {
                     .await
                     .map_err(|_| "default switch failed")?;
                 }
+                let prior = current.presence_plugin_id.clone();
+                if change
+                    .expected_presence
+                    .as_ref()
+                    .is_some_and(|id| id != &prior)
+                {
+                    return Err("stale presence selection".into());
+                }
                 change.apply(&mut current);
+                if prior != current.presence_plugin_id && prior.is_some() {
+                    super::presence_pg::clear(&mut tx, id, None).await?;
+                }
                 sqlx::query("UPDATE profiles SET name=$3,is_default=$4,default_domain=$5,
                          playback_prefs_json=$6,updated_at=NOW() WHERE profile_id=$1 AND user_id=$2")
                     .bind(id).bind(user).bind(&current.name).bind(current.is_default)
@@ -331,6 +351,7 @@ impl DataStore {
                 {
                     return Ok(Removal::ActivePlayback);
                 }
+                super::presence_pg::clear(&mut tx, id, None).await?;
                 let rooms = super::rooms_pg::detach_profile(&mut tx, id).await?;
                 sqlx::query("DELETE FROM profiles WHERE profile_id=$1 AND user_id=$2")
                     .bind(id)

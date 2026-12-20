@@ -17,8 +17,20 @@ impl DataStore {
         canonical_media_id: Option<Uuid>,
         trace: FallbackTraceRecord,
     ) -> Result<(), String> {
+        self.record_trace(profile_id, canonical_media_id, trace, &[])
+            .await
+    }
+
+    pub(crate) async fn record_trace(
+        &self,
+        profile_id: Option<Uuid>,
+        canonical_media_id: Option<Uuid>,
+        trace: FallbackTraceRecord,
+        destinations: &[String],
+    ) -> Result<(), String> {
         match self {
             Self::Postgres(pool) => {
+                let mut tx = pool.begin().await.map_err(|_| "cannot start trace")?;
                 let decisions_json =
                     serde_json::to_value(&trace.decisions).map_err(|e| e.to_string())?;
                 sqlx::query(
@@ -36,10 +48,17 @@ impl DataStore {
                 .bind(decisions_json)
                 .bind(trace.evaluated_at)
                 .bind(&trace.selected_hw_accel)
-                .execute(pool)
+                .execute(&mut *tx)
                 .await
-                .map_err(|e| format!("record_playback_trace failed: {e}"))?;
-                Ok(())
+                .map_err(|_| "cannot persist playback trace")?;
+                if trace.selected_mode == DeliveryMode::Unavailable {
+                    crate::runtime::notices::Notice::Playback
+                        .enqueue(&mut tx, destinations)
+                        .await?;
+                }
+                tx.commit()
+                    .await
+                    .map_err(|_| "cannot commit playback trace".into())
             }
             #[cfg(test)]
             Self::Memory(lock) => {

@@ -1,13 +1,12 @@
 //! `suyori.api.v1.ProfileService` — strictly scoped to `caller.user_id` with AEAD-encrypted
 //! external tracker OAuth credentials persisted in PostgreSQL.
 
-use std::sync::Arc;
+use std::{collections::HashMap, sync::Arc};
 
 use suyori_contracts::buffa::MessageField;
 use suyori_contracts::connectrpc::{
     ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
 };
-use suyori_contracts::suyori::api::v1::PlaybackPreferences;
 use suyori_contracts::suyori::api::v1::{
     CompleteProfileTrackerOAuthRequest, CompleteProfileTrackerOAuthResponse, CreateProfileRequest,
     CreateProfileResponse, DeleteProfileRequest, DeleteProfileResponse, ListProfilesRequest,
@@ -16,11 +15,13 @@ use suyori_contracts::suyori::api::v1::{
     UpdatePlaybackPreferencesRequest, UpdatePlaybackPreferencesResponse, UpdateProfileRequest,
     UpdateProfileResponse,
 };
+use suyori_contracts::suyori::api::v1::{PlaybackPreferences, Profile};
 use suyori_infra::PresenceStore;
 use uuid::Uuid;
 
 use super::conversions::{profile_to_proto, proto_domain_to_domain};
 use crate::auth_ctx::{require_caller, require_owned_profile};
+use crate::runtime::presence::{BindingCheck, bindings};
 use crate::state::CoreState;
 use crate::store::{
     PlaybackPrefsJson, ProfileRecord,
@@ -46,6 +47,7 @@ fn preferences(p: PlaybackPreferences) -> PlaybackPrefsJson {
         auto_skip_intro: p.auto_skip_intro,
         auto_skip_outro: p.auto_skip_outro,
         prefer_original_audio: p.prefer_original_audio,
+        presence_plugin_id: p.presence_plugin_id,
     }
 }
 
@@ -59,20 +61,71 @@ pub struct ProfileServiceImpl {
 }
 
 impl ProfileServiceImpl {
+    fn public_profile(
+        &self,
+        saved: &ProfileRecord,
+        available: &mut HashMap<Uuid, Vec<String>>,
+    ) -> Profile {
+        let mut profile = profile_to_proto(&self.state, saved);
+        profile.available_presence_plugin_ids =
+            available.remove(&saved.profile_id).unwrap_or_default();
+        profile
+    }
+
     async fn update(
         &self,
         user: Uuid,
         raw: &str,
-        change: ProfileChange,
-    ) -> Result<ProfileRecord, ConnectError> {
+        mut change: ProfileChange,
+    ) -> Result<Profile, ConnectError> {
         let id = Uuid::parse_str(raw.trim())
             .map_err(|_| ConnectError::invalid_argument("profile_id must be a valid UUID"))?;
-        self.state
+        let selection = change
+            .preferences
+            .as_ref()
+            .and_then(|prefs| prefs.presence_plugin_id.as_deref());
+        let revoked = selection == Some("");
+        let mut checked = None;
+        if let Some(choice) = selection.filter(|id| !id.is_empty()) {
+            let current = self
+                .state
+                .store
+                .get_owned_profile(id, user)
+                .await
+                .map_err(|_| ConnectError::internal("profile lookup failed"))?
+                .ok_or_else(not_owned)?;
+            let available = bindings(&self.state, BindingCheck::Probe).await;
+            if current.presence_plugin_id.as_deref() != Some(choice)
+                && !available
+                    .get(&id)
+                    .is_some_and(|ids| ids.iter().any(|value| value == choice))
+            {
+                return Err(ConnectError::invalid_argument(
+                    "presence destination unavailable for this profile",
+                ));
+            }
+            change.expected_presence = Some(current.presence_plugin_id);
+            checked = Some(available);
+        }
+        let saved = self
+            .state
             .store
             .update_profile(user, id, change)
             .await
-            .map_err(|_| ConnectError::internal("profile update failed"))?
-            .ok_or_else(not_owned)
+            .map_err(|reason| {
+                if reason == "stale presence selection" {
+                    ConnectError::failed_precondition("presence selection changed")
+                } else {
+                    ConnectError::internal("profile update failed")
+                }
+            })?
+            .ok_or_else(not_owned)?;
+        let mut available = match checked {
+            Some(available) => available,
+            None if revoked => bindings(&self.state, BindingCheck::Revocation).await,
+            None => bindings(&self.state, BindingCheck::Probe).await,
+        };
+        Ok(self.public_profile(&saved, &mut available))
     }
 
     pub(crate) fn new(state: Arc<CoreState>) -> Self {
@@ -99,12 +152,13 @@ impl ProfileService for ProfileServiceImpl {
                     name: req.name.map(name).transpose()?,
                     make_default: req.make_default,
                     default_domain: req.default_domain.map(proto_domain_to_domain),
+                    expected_presence: None,
                     preferences: req.playback_preferences.into_option().map(preferences),
                 },
             )
             .await?;
         Ok(Response::new(UpdateProfileResponse {
-            profile: Some(profile_to_proto(&self.state, &saved)).into(),
+            profile: MessageField::some(saved),
             ..Default::default()
         }))
     }
@@ -173,11 +227,12 @@ impl ProfileService for ProfileServiceImpl {
             .await
             .map_err(|e| ConnectError::internal(format!("failed listing profiles: {e}")))?;
 
+        let mut available = bindings(&self.state, BindingCheck::Probe).await;
         Ok(Response::new(ListProfilesResponse {
             available_trackers: oauth::available_trackers(&self.state).await,
             profiles: profiles
                 .iter()
-                .map(|p| profile_to_proto(&self.state, p))
+                .map(|p| self.public_profile(p, &mut available))
                 .collect(),
             ..Default::default()
         }))
@@ -212,8 +267,9 @@ impl ProfileService for ProfileServiceImpl {
                 ConnectError::permission_denied("profile limit reached for current role")
             })?;
 
+        let mut available = bindings(&self.state, BindingCheck::Probe).await;
         Ok(Response::new(CreateProfileResponse {
-            profile: MessageField::some(profile_to_proto(&self.state, &saved)),
+            profile: MessageField::some(self.public_profile(&saved, &mut available)),
             ..Default::default()
         }))
     }
@@ -237,7 +293,7 @@ impl ProfileService for ProfileServiceImpl {
             .await?;
 
         Ok(Response::new(UpdatePlaybackPreferencesResponse {
-            profile: MessageField::some(profile_to_proto(&self.state, &saved)),
+            profile: MessageField::some(saved),
             ..Default::default()
         }))
     }

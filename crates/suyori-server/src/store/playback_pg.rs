@@ -33,7 +33,7 @@ pub(crate) struct Resources {
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct PlaybackContext {
     pub media: Uuid,
-    pub episode: Uuid,
+    pub episode: Option<Uuid>,
     pub variant_id: Option<String>,
 }
 
@@ -45,7 +45,7 @@ pub(crate) struct PlaybackId {
 }
 
 impl PlaybackId {
-    fn aad(&self) -> Vec<u8> {
+    pub(super) fn aad(&self) -> Vec<u8> {
         format!("playback:{}:{}:{}", self.user, self.profile, self.id).into_bytes()
     }
 }
@@ -138,13 +138,32 @@ impl DataStore {
                      WHERE s.session_id=$1 AND s.profile_id=$2 AND p.user_id=$3
                      AND s.expires_at>NOW() AND s.stopping_until IS NULL"
                 };
-                sqlx::query_as(query)
+                let statement = sqlx::query_as(query)
                     .bind(id.id)
                     .bind(id.profile)
-                    .bind(id.user)
-                    .fetch_optional(pool)
-                    .await
-                    .map_err(|_| "playback session lookup failed")?
+                    .bind(id.user);
+                if stop {
+                    let mut tx = pool
+                        .begin()
+                        .await
+                        .map_err(|_| "cannot start playback stop")?;
+                    let claimed = statement
+                        .fetch_optional(&mut *tx)
+                        .await
+                        .map_err(|_| "playback session lookup failed")?;
+                    if claimed.is_some() {
+                        super::presence_pg::clear(&mut tx, id.profile, Some(id.id)).await?;
+                    }
+                    tx.commit()
+                        .await
+                        .map_err(|_| "cannot commit playback stop")?;
+                    claimed
+                } else {
+                    statement
+                        .fetch_optional(pool)
+                        .await
+                        .map_err(|_| "playback session lookup failed")?
+                }
             }
             #[cfg(test)]
             Self::Memory(lock) => lock

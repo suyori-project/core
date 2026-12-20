@@ -81,7 +81,7 @@ async fn prewarm(
         .await
         .ok()??;
     let context = resources.context.as_ref()?;
-    if context.media != media_id || context.episode != episode {
+    if context.media != media_id || context.episode != Some(episode) {
         return None;
     }
     let profile = state

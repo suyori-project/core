@@ -125,7 +125,9 @@ pub(super) fn media_from_row(row: &sqlx::postgres::PgRow) -> Result<CanonicalMed
     })
 }
 
-pub(super) fn episode_from_row(row: &sqlx::postgres::PgRow) -> Result<CanonicalEpisode, String> {
+pub(in crate::store) fn episode_from_row(
+    row: &sqlx::postgres::PgRow,
+) -> Result<CanonicalEpisode, String> {
     let kind_raw: String = row.try_get("kind").unwrap_or_default();
     let kind = match kind_raw.as_str() {
         "special" => EpisodeKind::Special,
