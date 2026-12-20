@@ -5,7 +5,7 @@
 Key upstream dependencies (audited via `deny.toml` and `cargo-deny` in CI):
 - `suyori-contracts` (`MIT OR Apache-2.0`) — Generated Protobuf and ConnectRPC v1 contracts
 - `connectrpc`, `buffa`, `buffa-types` (`Apache-2.0`) — ConnectRPC runtime and Protobuf engine
-- `tokio`, `hyper`, `tower`, `http` (`MIT`) — Async runtime and HTTP/2 stack
+- `tokio`, `tokio-stream`, `hyper`, `tower`, `http` (`MIT`) — Async runtime and HTTP/2 stack
 - `axum`, `tokio-tungstenite`, `tungstenite` (`MIT`, `MIT OR Apache-2.0`) — HTTP and WebSocket transport
 - `sqlx` (`MIT OR Apache-2.0`) — Async PostgreSQL driver and migrations
 - `jsonschema` (`MIT`) — Draft 2020-12 JSON Schema validation

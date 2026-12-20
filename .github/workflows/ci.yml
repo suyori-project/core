@@ -24,11 +24,24 @@ jobs:
       - name: Install media and WebSocket test clients
         run: |
           sudo apt-get update
-          sudo apt-get install -y ffmpeg openssl fontconfig fonts-dejavu-core python3-venv
+          sudo apt-get install -y ffmpeg openssl fontconfig fonts-dejavu-core python3-venv zstd
           python3 -m venv "$RUNNER_TEMP/core-tests"
           "$RUNNER_TEMP/core-tests/bin/pip" install websockets==15.0.1
       - name: Build the Core release image
         run: docker build -t suyori-core:test .
+      - name: Check out the independent archive verifier
+        uses: actions/checkout@v4
+        with:
+          repository: suyori-project/cli
+          ref: a955ad0591368f381b33e08805cc5733ed152104
+          path: target/portable-cli
+          persist-credentials: false
+      - name: Verify streaming exports and restores on disposable PostgreSQL clusters
+        run: |
+          mkdir "$RUNNER_TEMP/portable-cli"
+          cp -R target/portable-cli/{Cargo.toml,Cargo.lock,src,schemas} "$RUNNER_TEMP/portable-cli/"
+          cargo build --locked --manifest-path "$RUNNER_TEMP/portable-cli/Cargo.toml" --target-dir "$PWD/target" --bin suyori
+          SUYORI_CLI="$PWD/target/debug/suyori" "$RUNNER_TEMP/core-tests/bin/python" tests/container/portability.py
       - name: Test PostgreSQL TLS persistence, auth, media delivery and multi-replica sync
         run: |
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/run.py
