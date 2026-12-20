@@ -9,6 +9,26 @@ fn hash() -> String {
 pub(super) async fn search(peer: &Catalog) -> SearchByIdsResponse {
     let name = &peer.manifest.id;
     peer.log(&format!("search {name}"));
+    if peer.mode() != "parallel" {
+        return SearchByIdsResponse {
+            candidates: (0..50)
+                .map(|i| ReleaseCandidate {
+                    candidate_id: format!("row-{i}"),
+                    title: format!("Example {name} {i} 240p H264 SDR AAC.mp4"),
+                    protocol: ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT.into(),
+                    size_bytes: 200_000,
+                    payload_uri: format!("{}/primary.mp4", peer.origin),
+                    content_identity: Some(if i == 0 {
+                        "shared".into()
+                    } else {
+                        format!("{name}-{i}")
+                    }),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        };
+    }
     let first = name == "alpha";
     let delay = if name == "slow" { 4000 } else { 480 };
     tokio::time::sleep(Duration::from_millis(delay)).await;
@@ -53,12 +73,33 @@ pub(super) fn verify(candidates: &[ReleaseCandidate]) {
 pub(super) async fn availability(
     peer: &Catalog,
     req: CheckAvailabilityRequest,
-) -> CheckAvailabilityResponse {
+) -> Result<CheckAvailabilityResponse, ConnectError> {
+    if peer.mode() != "parallel" {
+        let count = req.candidates.len();
+        let uri = format!("{}/primary.mp4", peer.origin);
+        assert!(req.candidates.iter().all(|item| item.payload_uri == uri));
+        peer.log(&format!("source_batch {count}"));
+        if peer.mode() == "partial" && count < 100 {
+            return Err(ConnectError::unavailable("late source failure"));
+        }
+        return Ok(CheckAvailabilityResponse {
+            items: req
+                .candidates
+                .into_iter()
+                .map(|item| CandidateAvailability {
+                    candidate_id: item.candidate_id,
+                    state: AvailabilityState::AVAILABILITY_STATE_INSTANT_CACHED.into(),
+                    ..Default::default()
+                })
+                .collect(),
+            ..Default::default()
+        });
+    }
     verify(&req.candidates);
     peer.log("availability");
     tokio::time::sleep(Duration::from_millis(180)).await;
     peer.log("available");
-    CheckAvailabilityResponse {
+    Ok(CheckAvailabilityResponse {
         items: vec![CandidateAvailability {
             candidate_id: req.candidates[0].candidate_id.clone(),
             state: AvailabilityState::AVAILABILITY_STATE_INSTANT_CACHED.into(),
@@ -71,7 +112,7 @@ pub(super) async fn availability(
             ..Default::default()
         }],
         ..Default::default()
-    }
+    })
 }
 
 impl ReleaseIntelligencePluginService for Catalog {
@@ -92,6 +133,27 @@ impl ReleaseIntelligencePluginService for Catalog {
         req: ServiceRequest<'_, AnalyzeCandidatesRequest>,
     ) -> ServiceResult<impl Encodable<AnalyzeCandidatesResponse> + Send + use<'a>> {
         let req = req.to_owned_message();
+        if self.mode() != "parallel" {
+            assert!(
+                req.candidates
+                    .iter()
+                    .all(|item| item.payload_uri.is_empty())
+            );
+            self.log(&format!("intel_batch {}", req.candidates.len()));
+            return Ok(Response::new(AnalyzeCandidatesResponse {
+                signals: req
+                    .candidates
+                    .into_iter()
+                    .map(|item| CandidateSignal {
+                        candidate_id: item.candidate_id,
+                        signal_key: "preferred".into(),
+                        badges: vec!["Batch".into()],
+                        ..Default::default()
+                    })
+                    .collect(),
+                ..Default::default()
+            }));
+        }
         verify(&req.candidates);
         self.log("analyze");
         tokio::time::sleep(Duration::from_millis(180)).await;

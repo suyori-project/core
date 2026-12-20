@@ -178,6 +178,27 @@ def check_discovery(stack):
     print("Bypass, client, episode, profile, one-second expiry and disabled cache passed", flush=True)
 
 
+def check_batches(stack):
+    for mode, expected in [("bulk", 148), ("partial", 100)]:
+        (stack.catalog / "mode").write_text(mode)
+        start = len(stack.events())
+        result = rpc(stack.a, LIST, stack.request(2), stack.actors[2][2])
+        events = stack.events()[start:]
+        for category in ["source_batch", "intel_batch"]:
+            assert [e for e in events if e.startswith(category)] == [f"{category} 100", f"{category} 48"]
+        options = result["options"]
+        assert len(options) == len({o["optionId"] for o in options}) == expected
+        assert all("Batch" in option["badges"] for option in options)
+        assert "http:" not in json.dumps(result)
+        if mode == "bulk":
+            assert sum(o["mergedIndexerIds"] == ["alpha", "bravo", "slow"] for o in options) == 1
+        else:
+            assert any(step.get("candidateId") == "source" and step["outcome"] == "rejected"
+                       for step in result["trace"]["decisions"])
+    print("150 hits merged to 148 releases in batches of 100 and 48, first batch survived a later failure",
+          flush=True)
+
+
 def check_valkey(stack):
     address = port()
     stack.start("valkey", VALKEY, "valkey-server", "--bind", "127.0.0.1", "--port", str(address))
@@ -205,6 +226,7 @@ def main():
                 stack.seed()
                 check_preferences(stack)
                 check_discovery(stack)
+                check_batches(stack)
             check_valkey(stack)
         finally:
             server.shutdown()

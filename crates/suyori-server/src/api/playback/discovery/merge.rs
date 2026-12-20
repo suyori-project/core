@@ -157,8 +157,8 @@ pub(super) fn merge(
 }
 
 /// A plugin may use a local identifier to recognize its own release. Only
-/// disambiguate collisions in the analysis batch, never in a payload lookup.
-pub(super) fn analysis(releases: &[Release]) -> Vec<ReleaseCandidate> {
+/// disambiguate wire collisions here, never in a payload lookup.
+pub(super) fn availability(releases: &[Release]) -> Vec<ReleaseCandidate> {
     let mut used = HashSet::new();
     releases
         .iter()
@@ -207,7 +207,7 @@ mod tests {
             let distinct = gather(a.clone(), a.clone());
             assert_eq!(distinct.len(), 2);
             assert_ne!(distinct[0].option("source"), distinct[1].option("source"));
-            let batch = analysis(&distinct);
+            let batch = availability(&distinct);
             assert_ne!(batch[0].candidate_id, batch[1].candidate_id);
             assert_eq!(distinct[1].candidate.candidate_id, "same");
         }
@@ -235,7 +235,7 @@ mod tests {
         assert_eq!(release.candidate.candidate_id, "second-id");
         assert_eq!(release.candidate.info_hash, b.info_hash);
         assert_eq!(release.candidate.payload_uri, b.payload_uri);
-        assert!(analysis(&merged)[0].payload_uri.is_empty());
+        assert!(availability(&merged)[0].payload_uri.is_empty());
         assert_ne!(release.option("a"), release.option("b"));
         let changed = gather(b.clone(), b);
         assert_eq!(release.option("a"), changed[0].option("a"));

@@ -79,6 +79,8 @@ A profile's `stream_selection_mode` defaults to `AUTO_BEST`. Use `ALWAYS_CHOOSE`
 
 Call `ListPlaybackOptions` with the owned profile, title, optional episode and client capabilities to browse ranked releases. This opens no streams, starts no downloads and leaves watch progress and presence unchanged. Releases with the same content identity share a single option per source. `merged_indexer_ids` lists the contributing indexers.
 
+Core searches up to 50 releases per indexer, merges matching identities, then checks availability and release signals in batches of up to 100 unique releases. Direct HTTP URLs go to sources for availability checks. Release analysis receives no payload URIs.
+
 Remote discovery results are reused for 180 seconds by default. Set `ranking_profiles.<id>.discovery_cache_ttl_seconds` to zero to disable reuse. Use `bypass_discovery_cache` on a list or resolve request to refresh availability after a failure. Storage listings stay live. To limit a slow search, configure `ranking_profiles.<id>.indexer_budgets.<indexer_id>.timeout_ms`. The shorter of this budget and the plugin deadline applies.
 
 `ResolvePlayback` returns ranked `alternative_options`, including the active `selected_option_id`. Pass an opaque `preferred_option_id` to try that choice first. Core releases unsuccessful sessions before trying the next ranked option. A transformed stream may include chapters, a preview sheet and signed subtitle and font URLs on the worker origin. For tracks without a URL, call `FetchSubtitle`.

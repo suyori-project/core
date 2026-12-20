@@ -1,6 +1,7 @@
 //! Search concurrently, merge identities, then check each source and analyst
 //! once per batch. Arrival order must never decide provenance or score.
 use super::super::helpers::{protocol_name, safe_label};
+use super::batch;
 use super::merge::{self, Release};
 use super::{Candidates, Refs, ReleaseRoute};
 use crate::registry::{PluginCallError, PluginRegistry};
@@ -78,8 +79,43 @@ pub(in crate::api::playback) async fn remote(
     if releases.is_empty() {
         return results;
     }
-    let batch = merge::analysis(&releases);
-    let input = batch.as_slice();
+    let candidates = merge::availability(&releases);
+    let budget = batch::budget(refs);
+    let mut offset = 0;
+    while offset < candidates.len() {
+        let count = batch::count(&candidates[offset..], budget);
+        if count == 0 {
+            results.reject(
+                "guardrail",
+                &releases[offset].option("indexer"),
+                "candidate exceeds plugin request limit",
+            );
+            offset += 1;
+            continue;
+        }
+        let end = offset + count;
+        observe(
+            plugins,
+            refs,
+            &candidates[offset..end],
+            &releases[offset..end],
+            prewarm,
+            &mut results,
+        )
+        .await;
+        offset = end;
+    }
+    results
+}
+
+async fn observe(
+    plugins: &PluginRegistry,
+    refs: &Refs,
+    input: &[ReleaseCandidate],
+    releases: &[Release],
+    prewarm: bool,
+    results: &mut Candidates,
+) {
     let sources = stream::iter(plugins.by_category("source"))
         .map(|plugin| async move {
             let id = &plugin.config.id;
@@ -99,7 +135,7 @@ pub(in crate::api::playback) async fn remote(
                         .analyze_candidates(AnalyzeCandidatesRequest {
                             media: Some(refs.media.clone()).into(),
                             episode: refs.episode.clone().into(),
-                            candidates: input.to_vec(),
+                            candidates: batch::analysis(input),
                             ..Default::default()
                         })
                         .await
@@ -149,7 +185,7 @@ pub(in crate::api::playback) async fn remote(
             .into_iter()
             .map(|a| (a.candidate_id.clone(), a))
             .collect();
-        for (candidate, release) in batch.iter().zip(&releases) {
+        for (candidate, release) in input.iter().zip(releases) {
             let Some(item) = by_id.remove(&candidate.candidate_id) else {
                 continue;
             };
@@ -180,7 +216,6 @@ pub(in crate::api::playback) async fn remote(
             );
         }
     }
-    results
 }
 
 async fn check(

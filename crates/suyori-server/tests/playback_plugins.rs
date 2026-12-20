@@ -102,7 +102,7 @@ impl IndexerPluginService for Catalog {
         req: ServiceRequest<'_, SearchByIdsRequest>,
     ) -> ServiceResult<impl Encodable<SearchByIdsResponse> + Send + use<'a>> {
         let n = req.to_owned_message().episode.episode_number;
-        if self.mode() == "parallel" {
+        if self.dir.join("parallel").exists() {
             return Ok(Response::new(discovery::search(self).await));
         }
         self.log(&format!("search {n}"));
@@ -178,8 +178,8 @@ impl SourcePluginService for Catalog {
     ) -> ServiceResult<impl Encodable<CheckAvailabilityResponse> + Send + use<'a>> {
         let req = request.to_owned_message();
         let n = req.episode.episode_number;
-        if self.mode() == "parallel" {
-            return Ok(Response::new(discovery::availability(self, req).await));
+        if self.dir.join("parallel").exists() {
+            return Ok(Response::new(discovery::availability(self, req).await?));
         }
         self.log(&format!("availability {n}"));
         let state = if n == 2 && self.mode() == "uncached" {

@@ -1,4 +1,5 @@
 //! Storage and source discovery. Signed URLs are requested only for the selected item.
+mod batch;
 mod cache;
 mod matcher;
 mod merge;
