@@ -1,7 +1,14 @@
 //! Discover, rank, open, enrich and commit a playback session.
 
+mod acquisition;
 mod failover;
+mod recovery;
 use super::options;
+use crate::store::ProfileRecord;
+pub(super) use recovery::report_failure;
+use std::collections::BTreeSet;
+use suyori_contracts::suyori::common::v1::ClientCapabilities;
+use suyori_domain::playback::{PlaybackPolicy, RankedCandidate};
 #[cfg(test)]
 mod tests;
 
@@ -42,13 +49,13 @@ impl Trace<'_> {
             .map_err(|_| ConnectError::internal("playback trace persistence failed"))
     }
 
-    async fn failure(
+    async fn failure<T>(
         &self,
         mut decisions: Vec<FallbackDecisionRecord>,
         source: &str,
         reason: &'static str,
         error: ConnectError,
-    ) -> ServiceResult<ResolvePlaybackResponse> {
+    ) -> Result<T, ConnectError> {
         decisions.push(FallbackDecisionRecord {
             step: "resolution".into(),
             candidate_id: String::new(),
@@ -76,12 +83,12 @@ pub(super) async fn resolve_playback_impl(
 ) -> ServiceResult<ResolvePlaybackResponse> {
     let caller = require_caller(state, &ctx).await?;
     let profile = require_owned_profile(state, &caller, &req.profile_id).await?;
-    if req.acquire_uncached
-        || req.acquisition_session_id.is_some()
-        || !req.exclude_option_ids.is_empty()
+    let excluded = recovery::validate(&req.exclude_option_ids, req.preferred_option_id.as_deref())?;
+    if (req.acquire_uncached || req.acquisition_session_id.is_some())
+        && req.client.as_option().is_none()
     {
-        return Err(ConnectError::unimplemented(
-            "asynchronous acquisition and client exclusions are unavailable",
+        return Err(ConnectError::invalid_argument(
+            "client is required for acquisition",
         ));
     }
     let target = Target::load(state, &req.canonical_media_id, &req.canonical_episode_id).await?;
@@ -91,7 +98,7 @@ pub(super) async fn resolve_playback_impl(
         profile: profile.profile_id,
         media: media_id,
     };
-    let capabilities = req.client.into_option().unwrap_or_default();
+    let capabilities = req.client.as_option().cloned().unwrap_or_default();
 
     let policy = match options::policy(state, &ctx, &profile, &capabilities) {
         Ok(policy) => policy,
@@ -102,99 +109,223 @@ pub(super) async fn resolve_playback_impl(
         }
     };
 
-    state.metrics.playback_resolutions_total.inc();
-    let Selection {
-        candidates,
-        refs,
-        client,
-        ranked,
-        mut decisions,
-    } = target
-        .select(
-            state,
-            &profile,
-            &capabilities,
-            &policy,
-            req.bypass_discovery_cache,
-        )
-        .await;
-    if ranked.is_empty() {
-        return trace_store.failure(decisions, "", "no eligible candidates",
-            ConnectError::not_found("no playable media candidates matched ranking guardrails for this title/episode")).await;
+    let session = Session {
+        state: state.clone(),
+        profile,
+        target,
+        policy,
+        capabilities,
+        excluded,
+    };
+    let response = if req.acquire_uncached || req.acquisition_session_id.is_some() {
+        session.acquire(req).await?
+    } else {
+        session.play(req, None).await?
+    };
+    Ok(Response::new(response))
+}
+
+struct Session {
+    state: Arc<CoreState>,
+    profile: ProfileRecord,
+    target: Target,
+    policy: PlaybackPolicy,
+    capabilities: ClientCapabilities,
+    excluded: BTreeSet<String>,
+}
+
+impl Session {
+    fn trace(&self) -> Trace<'_> {
+        Trace {
+            state: &self.state,
+            profile: self.profile.profile_id,
+            media: self.target.media.canonical_id,
+        }
     }
 
-    let worker = !state.plugins.by_category("playback_transform").is_empty();
-    let preferred = req
-        .preferred_option_id
-        .as_deref()
-        .map(str::trim)
-        .filter(|s| !s.is_empty());
-    let first = select_candidate_index(&ranked, preferred, worker);
-    if preferred.is_some_and(|id| ranked[first].candidate.candidate_id != id) {
-        return trace_store
-            .failure(
-                decisions,
-                "",
-                "preferred option unavailable",
-                ConnectError::not_found("preferred option is not available for this profile"),
+    fn context(&self, option: &str) -> PlaybackContext {
+        PlaybackContext {
+            media: self.target.media.canonical_id,
+            episode: self.target.episode.as_ref().map(|e| e.canonical_episode_id),
+            variant_id: self.policy.variant_id.clone(),
+            client: Some(super::capabilities::summary(&self.capabilities)),
+            option: option.to_owned(),
+            excluded: self.excluded.clone(),
+        }
+    }
+
+    async fn play(
+        mut self,
+        req: ResolvePlaybackRequest,
+        failure: Option<FallbackDecisionRecord>,
+    ) -> Result<ResolvePlaybackResponse, ConnectError> {
+        let state = &self.state;
+        let profile = &self.profile;
+        let policy = &self.policy;
+        let capabilities = &self.capabilities;
+        let target = &self.target;
+        let trace_store = Trace {
+            state,
+            profile: profile.profile_id,
+            media: target.media.canonical_id,
+        };
+        state.metrics.playback_resolutions_total.inc();
+        let Selection {
+            candidates,
+            refs,
+            client,
+            mut ranked,
+            mut decisions,
+        } = target
+            .select(
+                state,
+                profile,
+                capabilities,
+                policy,
+                req.bypass_discovery_cache,
             )
             .await;
-    }
-    if preferred.is_some() || first > 0 {
-        let (step, reason) = if preferred.is_some() {
-            (
-                "preferred_option",
-                "try the viewer's preferred option first",
-            )
-        } else {
-            (
-                "direct_play_preference",
-                "try a directly playable option before an unavailable transform",
-            )
-        };
-        decisions.push(FallbackDecisionRecord {
-            step: step.into(),
-            candidate_id: ranked[first].candidate.candidate_id.clone(),
-            outcome: "selected".into(),
-            reason: reason.into(),
-        });
-    }
-    let attempt = Attempt {
-        state,
-        candidates: &candidates,
-        refs: &refs,
-        policy: &policy,
-        capabilities: &capabilities,
-        client: &client,
-    };
-    let mut last = Rejection::Source;
-    let mut last_source = "";
-    for index in std::iter::once(first).chain((0..ranked.len()).filter(|&i| i != first)) {
-        let chosen = &ranked[index];
-        last_source = &chosen.candidate.source_plugin_id;
-        if first != index {
+        let recovering = failure.is_some() || !self.excluded.is_empty();
+        decisions.splice(0..0, failure);
+        ranked.retain(|item| {
+            let option = &item.candidate.candidate_id;
+            if !self.excluded.contains(option) {
+                return true;
+            }
             decisions.push(FallbackDecisionRecord {
-                step: "failover".into(),
-                candidate_id: chosen.candidate.candidate_id.clone(),
-                outcome: "attempted".into(),
-                reason: format!("trying next ranked option from {last_source}"),
+                step: "exclude_option".into(),
+                candidate_id: option.clone(),
+                outcome: "skipped".into(),
+                reason: "excluded by this playback attempt".into(),
+            });
+            false
+        });
+        if ranked.is_empty() && recovering {
+            return trace_store
+                .failure(
+                    decisions,
+                    "",
+                    "no alternatives remain",
+                    recovery::exhausted(),
+                )
+                .await;
+        }
+        if ranked.is_empty() {
+            return trace_store.failure(decisions, "", "no eligible candidates",
+            ConnectError::not_found("no playable media candidates matched ranking guardrails for this title/episode")).await;
+        }
+
+        let worker = !state.plugins.by_category("playback_transform").is_empty();
+        let preferred = req
+            .preferred_option_id
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let first = select_candidate_index(&ranked, preferred, worker);
+        if preferred.is_some_and(|id| ranked[first].candidate.candidate_id != id) {
+            return trace_store
+                .failure(
+                    decisions,
+                    "",
+                    "preferred option unavailable",
+                    ConnectError::not_found("preferred option is not available for this profile"),
+                )
+                .await;
+        }
+        if preferred.is_some() || first > 0 {
+            let (step, reason) = if preferred.is_some() {
+                (
+                    "preferred_option",
+                    "try the viewer's preferred option first",
+                )
+            } else {
+                (
+                    "direct_play_preference",
+                    "try a directly playable option before an unavailable transform",
+                )
+            };
+            decisions.push(FallbackDecisionRecord {
+                step: step.into(),
+                candidate_id: ranked[first].candidate.candidate_id.clone(),
+                outcome: "selected".into(),
+                reason: reason.into(),
             });
         }
-        let mut pending = PendingPlayback::new(state, caller.user_id, profile.profile_id);
+        let attempt = Attempt {
+            state,
+            candidates: &candidates,
+            refs: &refs,
+            policy,
+            capabilities,
+            client: &client,
+        };
+        let mut last = Rejection::Source;
+        let mut last_source = "";
+        for index in std::iter::once(first).chain((0..ranked.len()).filter(|&i| i != first)) {
+            let chosen = &ranked[index];
+            last_source = &chosen.candidate.source_plugin_id;
+            if first != index {
+                decisions.push(FallbackDecisionRecord {
+                    step: "failover".into(),
+                    candidate_id: chosen.candidate.candidate_id.clone(),
+                    outcome: "attempted".into(),
+                    reason: format!("trying next ranked option from {last_source}"),
+                });
+            }
+            let mut pending = PendingPlayback::new(state, profile.user_id, profile.profile_id);
+            let opened = match attempt.open(chosen, &mut pending, &mut decisions).await {
+                Ok(opened) => opened,
+                Err(rejection) => {
+                    self.excluded.insert(chosen.candidate.candidate_id.clone());
+                    last = rejection;
+                    if last == Rejection::Cleanup {
+                        break;
+                    }
+                    continue;
+                }
+            };
+            let prepared = attempt
+                .prepare(opened, &mut pending, profile, &ranked, chosen)
+                .await;
+            trace_store.save(prepared.trace).await?;
+            pending.resources.context = Some(self.context(&chosen.candidate.candidate_id));
+            pending.register(prepared.expires).await?;
+            return Ok(prepared.response);
+        }
+        let error = match last {
+            Rejection::Source if recovering => recovery::exhausted(),
+            Rejection::Delivery => {
+                ConnectError::failed_precondition("no compatible delivery path for ranked options")
+            }
+            Rejection::Source => ConnectError::unavailable("sources failed to deliver a stream"),
+            Rejection::Cleanup => ConnectError::unavailable("upstream session release pending"),
+        };
+        trace_store
+            .failure(decisions, last_source, "no candidate delivered", error)
+            .await
+    }
+}
+
+struct Prepared {
+    response: ResolvePlaybackResponse,
+    trace: FallbackTraceRecord,
+    expires: OffsetDateTime,
+}
+
+impl Attempt<'_> {
+    async fn prepare(
+        &self,
+        opened: Opened,
+        pending: &mut PendingPlayback,
+        profile: &ProfileRecord,
+        ranked: &[RankedCandidate],
+        chosen: &RankedCandidate,
+    ) -> Prepared {
         let Opened {
             mut stream,
             trace,
             mut response,
-        } = match attempt.open(chosen, &mut pending, &mut decisions).await {
-            Ok(opened) => opened,
-            Err(rejection) => {
-                last = rejection;
-                if last == Rejection::Cleanup {
-                    break;
-                }
-                continue;
-            }
-        };
+        } = opened;
         let expires = stream
             .expires_at
             .as_option()
@@ -205,7 +336,7 @@ pub(super) async fn resolve_playback_impl(
         response
             .selected_option_id
             .clone_from(&chosen.candidate.candidate_id);
-        response.alternative_options = options::choices(&ranked, &candidates);
+        response.alternative_options = options::choices(ranked, self.candidates);
         response.fallback_options = response
             .alternative_options
             .iter()
@@ -214,34 +345,19 @@ pub(super) async fn resolve_playback_impl(
             .collect();
         response.trace = Some(trace_to_proto(&trace)).into();
         enrich(
-            state,
-            &profile,
-            &refs,
-            &candidates,
+            self.state,
+            profile,
+            self.refs,
+            self.candidates,
             chosen,
-            &mut pending,
+            pending,
             &mut response,
         )
         .await;
-        trace_store.save(trace).await?;
-        // Encrypted session coordinates authorize later progress. A resolve
-        // alone never publishes activity (including preloads and HTTP HEAD).
-        pending.resources.context = Some(PlaybackContext {
-            media: media_id,
-            episode: target.episode.as_ref().map(|e| e.canonical_episode_id),
-            variant_id: policy.variant_id,
-        });
-        pending.register(expires).await?;
-        return Ok(Response::new(response));
-    }
-    let error = match last {
-        Rejection::Delivery => {
-            ConnectError::failed_precondition("no compatible delivery path for ranked options")
+        Prepared {
+            response,
+            trace,
+            expires,
         }
-        Rejection::Source => ConnectError::unavailable("sources failed to deliver a stream"),
-        Rejection::Cleanup => ConnectError::unavailable("upstream session release pending"),
-    };
-    trace_store
-        .failure(decisions, last_source, "no candidate delivered", error)
-        .await
+    }
 }

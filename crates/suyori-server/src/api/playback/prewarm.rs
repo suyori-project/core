@@ -5,7 +5,7 @@ use std::sync::Arc;
 use suyori_contracts::suyori::api::v1::ReportPlaybackProgressRequest;
 use suyori_contracts::suyori::plugin::v1::{PrewarmCandidateRequest, SourcePluginServiceClient};
 use suyori_domain::media::{CanonicalEpisode, EpisodeKind};
-use suyori_domain::playback::{ClientProfile, effective_policy, rank_candidates};
+use suyori_domain::playback::{effective_policy, rank_candidates};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -14,7 +14,7 @@ use super::discovery::{Refs, remote};
 use crate::api::conversions::proto_ts_to_offset;
 use crate::registry::PluginRegistry;
 use crate::state::CoreState;
-use crate::store::playback_pg::{Handle, PlaybackId};
+use crate::store::playback_pg::{Access, Handle, PlaybackId};
 
 pub(super) fn on_progress(
     state: &Arc<CoreState>,
@@ -77,13 +77,15 @@ async fn prewarm(
     let cipher = &state.secrets.cipher;
     let mut resources = state
         .store
-        .playback_resources(id, cipher, false)
+        .playback_resources(id, cipher, Access::Read)
         .await
         .ok()??;
     let context = resources.context.as_ref()?;
     if context.media != media_id || context.episode != Some(episode) {
         return None;
     }
+    let capabilities = context.client.as_ref()?;
+    let client = super::options::profile(capabilities);
     let profile = state
         .store
         .get_owned_profile(id.profile, id.user)
@@ -109,10 +111,12 @@ async fn prewarm(
         &candidates.inputs,
         &candidates.signals,
         &policy.ranking,
-        &ClientProfile::default(),
+        &client,
         &policy.delivery,
     );
-    let first = ranked.first()?;
+    let first = ranked
+        .iter()
+        .find(|c| super::capabilities::compatible(&c.parsed, &client, capabilities))?;
     let route = candidates.releases.get(&first.candidate.candidate_id)?;
     let plugin = &route.source;
     let (candidate, raw_payload) = super::payload::materialize(state, route).await.ok()?;
@@ -127,7 +131,7 @@ async fn prewarm(
     // Discovery may have outlived the player or a concurrent stop.
     state
         .store
-        .playback_resources(id, cipher, false)
+        .playback_resources(id, cipher, Access::Read)
         .await
         .ok()??;
     let response = state

@@ -1,7 +1,10 @@
 //! Per-profile playback leases shared by all replicas. Upstream session IDs and
 //! provider track references are sealed with the server key and never logged.
 
+use super::acquisition_pg::Acquisition;
 use serde::{Deserialize, Serialize};
+use std::collections::BTreeSet;
+use suyori_contracts::suyori::common::v1::ClientCapabilities;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -28,6 +31,8 @@ pub(crate) struct Resources {
     pub context: Option<PlaybackContext>,
     #[serde(default)]
     pub prewarm: Option<Handle>,
+    #[serde(default)]
+    pub acquisition: Option<Box<Acquisition>>,
 }
 
 #[derive(Clone, Serialize, Deserialize)]
@@ -35,6 +40,20 @@ pub(crate) struct PlaybackContext {
     pub media: Uuid,
     pub episode: Option<Uuid>,
     pub variant_id: Option<String>,
+    #[serde(default)]
+    pub client: Option<ClientCapabilities>,
+    #[serde(default)]
+    pub option: String,
+    #[serde(default)]
+    pub excluded: BTreeSet<String>,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Access {
+    Read,
+    Stop,
+    Fail,
+    Expire,
 }
 
 #[derive(Clone, Copy)]
@@ -60,7 +79,7 @@ pub(crate) struct MemorySession {
     prewarm_started: bool,
 }
 
-fn seal(
+pub(super) fn seal(
     id: PlaybackId,
     cipher: &SecretCipher,
     handles: &Resources,
@@ -73,7 +92,7 @@ impl DataStore {
     pub(crate) async fn active_playback_count(&self) -> Result<u64, String> {
         match self {
             Self::Postgres(pool) => sqlx::query_scalar::<_,i64>(
-                "SELECT COUNT(*) FROM playback_sessions WHERE expires_at>NOW() AND stopping_until IS NULL"
+                "SELECT COUNT(*) FROM playback_sessions WHERE expires_at>NOW() AND stopping_until IS NULL AND NOT acquiring"
             ).fetch_one(pool).await.map(|n|n as u64).map_err(|_| "playback count failed".into()),
             #[cfg(test)]
             Self::Memory(lock) => Ok(lock.read().await.playback_sessions.values()
@@ -121,27 +140,42 @@ impl DataStore {
         &self,
         id: PlaybackId,
         cipher: &SecretCipher,
-        stop: bool,
+        access: Access,
     ) -> Result<Option<Resources>, String> {
+        let stop = access != Access::Read;
         let data: Option<(Vec<u8>, Vec<u8>)> = match self {
             Self::Postgres(pool) => {
-                let query = if stop {
+                let query = if access == Access::Fail {
+                    // Reporting can consume a live stream once. Stale sessions and
+                    // pending acquisitions must never initiate a replacement.
+                    "UPDATE playback_sessions s SET stopping_until=NOW()+INTERVAL '5 minutes'
+                     FROM profiles p WHERE s.session_id=$1 AND s.profile_id=$2
+                     AND p.profile_id=s.profile_id AND p.user_id=$3
+                     AND NOT s.acquiring AND s.stopping_until IS NULL AND s.expires_at>NOW()
+                     RETURNING s.resources_aead,s.nonce"
+                } else if stop {
                     // Only one replica owns cleanup. If it exits, the next attempt can reclaim.
                     "UPDATE playback_sessions s SET stopping_until=NOW()+INTERVAL '5 minutes'
                      FROM profiles p WHERE s.session_id=$1 AND s.profile_id=$2
                      AND p.profile_id=s.profile_id AND p.user_id=$3
                      AND (s.stopping_until IS NULL OR s.stopping_until<=NOW())
+                     AND (NOT $4 OR s.expires_at<=NOW())
                      RETURNING s.resources_aead,s.nonce"
                 } else {
                     "SELECT s.resources_aead,s.nonce FROM playback_sessions s
                      JOIN profiles p ON p.profile_id=s.profile_id
                      WHERE s.session_id=$1 AND s.profile_id=$2 AND p.user_id=$3
-                     AND s.expires_at>NOW() AND s.stopping_until IS NULL"
+                     AND s.expires_at>NOW() AND s.stopping_until IS NULL AND NOT s.acquiring"
                 };
                 let statement = sqlx::query_as(query)
                     .bind(id.id)
                     .bind(id.profile)
                     .bind(id.user);
+                let statement = if matches!(access, Access::Stop | Access::Expire) {
+                    statement.bind(access == Access::Expire)
+                } else {
+                    statement
+                };
                 if stop {
                     let mut tx = pool
                         .begin()
@@ -174,7 +208,11 @@ impl DataStore {
                 .filter(|s| {
                     !s.stopping
                         && s.profile == id.profile
-                        && (stop || s.expires_at > OffsetDateTime::now_utc())
+                        && match access {
+                            Access::Stop => true,
+                            Access::Expire => s.expires_at <= OffsetDateTime::now_utc(),
+                            _ => s.expires_at > OffsetDateTime::now_utc(),
+                        }
                 })
                 .map(|s| {
                     s.stopping = stop;
@@ -243,7 +281,7 @@ impl DataStore {
                      FROM profiles p WHERE s.session_id=$1 AND s.profile_id=$2
                      AND p.profile_id=s.profile_id AND p.user_id=$3
                      AND s.prewarm_started_at IS NULL
-                     AND s.expires_at>NOW() AND s.stopping_until IS NULL",
+                     AND s.expires_at>NOW() AND s.stopping_until IS NULL AND NOT s.acquiring",
             )
             .bind(id.id)
             .bind(id.profile)
@@ -283,7 +321,7 @@ impl DataStore {
                      FROM profiles p WHERE s.session_id=$1 AND s.profile_id=$2
                      AND p.profile_id=s.profile_id AND p.user_id=$3
                      AND s.prewarm_started_at IS NOT NULL
-                     AND s.expires_at>NOW() AND s.stopping_until IS NULL",
+                     AND s.expires_at>NOW() AND s.stopping_until IS NULL AND NOT s.acquiring",
             )
             .bind(id.id)
             .bind(id.profile)

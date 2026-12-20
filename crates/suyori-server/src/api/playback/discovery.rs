@@ -5,7 +5,7 @@ mod matcher;
 mod merge;
 mod remote;
 mod storage;
-pub(super) use remote::remote;
+pub(super) use remote::{remote, valid_progress};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 pub(super) use storage::Intent;
@@ -90,6 +90,8 @@ pub(super) struct Candidates {
     pub signals: Vec<IntelSignal>,
     pub diagnostics: Vec<FallbackDecisionRecord>,
     pub acquisition_sources: HashSet<String>,
+    #[serde(default)]
+    pub async_options: HashSet<String>,
     #[serde(skip)]
     pub storage: HashMap<String, StorageMatch>,
     pub releases: HashMap<String, ReleaseRoute>,

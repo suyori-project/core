@@ -57,7 +57,7 @@ pub(super) async fn reap(state: &CoreState) -> Result<(), &'static str> {
     .await
     .map_err(|_| "playback expiry lookup failed")?;
     for (user, profile, id) in sessions {
-        if playback::stop(state, PlaybackId { user, profile, id })
+        if playback::expire(state, PlaybackId { user, profile, id })
             .await
             .is_err()
         {

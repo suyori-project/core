@@ -57,6 +57,10 @@ impl Target {
         })
     }
 
+    pub fn refs(&self) -> Refs {
+        Refs::new(&self.media, self.episode.as_ref(), &self.episodes)
+    }
+
     pub async fn select(
         &self,
         state: &CoreState,
@@ -65,7 +69,7 @@ impl Target {
         policy: &PlaybackPolicy,
         bypass: bool,
     ) -> Selection {
-        let refs = Refs::new(&self.media, self.episode.as_ref(), &self.episodes);
+        let refs = self.refs();
         let search = Search {
             profile,
             policy,

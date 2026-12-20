@@ -1,6 +1,7 @@
 //! Authoritative persistence layer backed by PostgreSQL (`DataStore::Postgres`),
 //! with an explicit in-memory implementation reserved strictly for unit tests.
 
+pub(crate) mod acquisition_pg;
 pub(crate) mod catalog_pg;
 mod conflicts;
 pub mod crypto;

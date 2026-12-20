@@ -44,13 +44,6 @@ impl Attempt<'_> {
         pending: &mut PendingPlayback,
         decisions: &mut Vec<FallbackDecisionRecord>,
     ) -> Result<Opened, Rejection> {
-        let plugin = &chosen.candidate.source_plugin_id;
-        let record = |step: &str, outcome: &str, reason: String| FallbackDecisionRecord {
-            step: step.into(),
-            candidate_id: chosen.candidate.candidate_id.clone(),
-            outcome: outcome.into(),
-            reason,
-        };
         let source = source::open(
             self.state,
             self.candidates,
@@ -61,6 +54,50 @@ impl Attempt<'_> {
             &mut pending.resources,
         )
         .await;
+        let failure = match self.deliver(chosen, source, pending, decisions).await {
+            Ok(opened) => return Ok(opened),
+            Err(failure) => failure,
+        };
+        let record = |step: &str, outcome: &str, reason: String| FallbackDecisionRecord {
+            step: step.into(),
+            candidate_id: chosen.candidate.candidate_id.clone(),
+            outcome: outcome.into(),
+            reason,
+        };
+        let has_handles =
+            pending.resources.source.is_some() || pending.resources.transform.is_some();
+        if !pending.rollback().await {
+            decisions.push(record(
+                "release_session",
+                "pending",
+                "upstream cleanup pending".into(),
+            ));
+            return Err(Rejection::Cleanup);
+        }
+        if has_handles {
+            decisions.push(record(
+                "release_session",
+                "released",
+                "released opened provider sessions".into(),
+            ));
+        }
+        Err(failure)
+    }
+
+    pub async fn deliver(
+        &self,
+        chosen: &RankedCandidate,
+        source: Result<MediaStreamDescriptor, ()>,
+        pending: &mut PendingPlayback,
+        decisions: &mut Vec<FallbackDecisionRecord>,
+    ) -> Result<Opened, Rejection> {
+        let plugin = &chosen.candidate.source_plugin_id;
+        let record = |step: &str, outcome: &str, reason: String| FallbackDecisionRecord {
+            step: step.into(),
+            candidate_id: chosen.candidate.candidate_id.clone(),
+            outcome: outcome.into(),
+            reason,
+        };
         let failure = match source {
             Err(()) => {
                 decisions.push(record(
@@ -107,23 +144,6 @@ impl Attempt<'_> {
                 }
             }
         };
-        let has_handles =
-            pending.resources.source.is_some() || pending.resources.transform.is_some();
-        if !pending.rollback().await {
-            decisions.push(record(
-                "release_session",
-                "pending",
-                "upstream cleanup pending".into(),
-            ));
-            return Err(Rejection::Cleanup);
-        }
-        if has_handles {
-            decisions.push(record(
-                "release_session",
-                "released",
-                "released opened provider sessions".into(),
-            ));
-        }
         Err(failure)
     }
 }

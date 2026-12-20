@@ -15,7 +15,7 @@ use suyori_contracts::suyori::plugin::v1::{
     AnalyzeCandidatesRequest, AvailabilityState, CandidateAvailability, CandidateSignal,
     CheckAvailabilityRequest, GetSourceCapabilitiesRequest, IndexerPluginServiceClient,
     ReleaseCandidate, ReleaseIntelligencePluginServiceClient, SearchByIdsRequest,
-    SourcePluginServiceClient,
+    SourceCapabilities, SourcePluginServiceClient,
 };
 use suyori_domain::playback::{CandidateAvailabilityState, CandidateInput, IntelSignal};
 
@@ -177,7 +177,7 @@ async fn observe(
         }
     }
     for (source, response) in checked {
-        let Ok((availability, acquire)) = response else {
+        let Ok((availability, acquire, capabilities)) = response else {
             results.reject(
                 "check_availability",
                 &source,
@@ -210,6 +210,13 @@ async fn observe(
                 }
                 _ => CandidateAvailabilityState::Unavailable,
             };
+            if state == CandidateAvailabilityState::UncachedDownloadRequired
+                && capabilities
+                    .as_ref()
+                    .is_some_and(|caps| super::super::source::can_acquire(caps, candidate))
+            {
+                results.async_options.insert(release.option(&source));
+            }
             let hints = signals
                 .get(&candidate.candidate_id)
                 .map(Vec::as_slice)
@@ -231,7 +238,7 @@ async fn check(
     refs: &Refs,
     batch: &[ReleaseCandidate],
     prewarm: bool,
-) -> Result<(Vec<CandidateAvailability>, bool), PluginCallError> {
+) -> Result<(Vec<CandidateAvailability>, bool, Option<SourceCapabilities>), PluginCallError> {
     plugins
         .execute_guarded(source, |cfg| async move {
             let http = PluginRegistry::http_client_for(&cfg)?;
@@ -247,12 +254,12 @@ async fn check(
                     .to_owned_message()
                     .capabilities;
                 if !caps.supports_prewarm {
-                    return Ok((Vec::new(), false));
+                    return Ok((Vec::new(), false, None));
                 }
                 acquire = caps.supports_uncached_acquisition;
                 candidates.retain(|c| caps.supported_protocols.contains(&c.protocol));
                 if candidates.is_empty() {
-                    return Ok((Vec::new(), false));
+                    return Ok((Vec::new(), false, None));
                 }
             }
             let resp = client
@@ -263,7 +270,23 @@ async fn check(
                 })
                 .await
                 .map_err(|_| "source availability failed".to_string())?;
-            Ok((resp.into_view().to_owned_message().items, acquire))
+            let items = resp.into_view().to_owned_message().items;
+            let caps = if !prewarm
+                && items.iter().any(|item| {
+                    item.state.as_known()
+                        == Some(AvailabilityState::AVAILABILITY_STATE_UNCACHED_DOWNLOAD_REQUIRED)
+                }) {
+                // A failed capability lookup cannot authorize acquisition or
+                // hide the source's other, immediately playable results.
+                client
+                    .get_source_capabilities(GetSourceCapabilitiesRequest::default())
+                    .await
+                    .ok()
+                    .and_then(|r| r.into_view().to_owned_message().capabilities.into_option())
+            } else {
+                None
+            };
+            Ok((items, acquire, caps))
         })
         .await
 }
@@ -316,7 +339,7 @@ impl Candidates {
     }
 }
 
-fn valid_progress(progress: &CacheProgress) -> bool {
+pub(in crate::api::playback) fn valid_progress(progress: &CacheProgress) -> bool {
     if progress.progress_percent.is_some_and(|p| p > 100) {
         return false;
     }

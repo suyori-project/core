@@ -1,8 +1,9 @@
 //! `suyori.api.v1.PlaybackService` — Live storage/indexer/intel/source/subtitle resolution,
 //! direct-play-first negotiation, sidecar/plugin subtitles, progress sync, and session cleanup.
 
+mod capabilities;
 mod cleanup;
-pub(crate) use cleanup::stop;
+pub(crate) use cleanup::{expire, stop};
 mod discovery;
 mod enrichment;
 mod helpers;
@@ -53,13 +54,10 @@ impl PlaybackService for PlaybackServiceImpl {
 
     async fn report_playback_failure<'a>(
         &'a self,
-        _: RequestContext,
-        _: ServiceRequest<'_, ReportPlaybackFailureRequest>,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ReportPlaybackFailureRequest>,
     ) -> ServiceResult<impl Encodable<ReportPlaybackFailureResponse> + Send + use<'a>> {
-        use suyori_contracts::connectrpc::{ConnectError, Response};
-        Err::<Response<ReportPlaybackFailureResponse>, _>(ConnectError::unimplemented(
-            "client failover is unavailable",
-        ))
+        resolve::report_failure(&self.state, ctx, request.to_owned_message()).await
     }
 
     async fn resolve_playback<'a>(
