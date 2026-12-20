@@ -5,6 +5,8 @@
 mod discovery;
 #[path = "playback_plugins/ranking.rs"]
 mod ranking;
+#[path = "playback_plugins/recovery.rs"]
+mod recovery;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -26,6 +28,7 @@ struct Catalog {
     dir: PathBuf,
     origin: String,
     manifest: PluginManifest,
+    ledger: Arc<std::sync::Mutex<recovery::Ledger>>,
 }
 
 impl Catalog {
@@ -108,7 +111,12 @@ impl IndexerPluginService for Catalog {
             return Ok(Response::new(discovery::search(self).await));
         }
         self.log(&format!("search {n}"));
-        let color = if self.mode() == "hdr" {
+        while self.dir.join("hold-search").exists() {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+        }
+        let color = if self.mode() == "device" && n == 2 {
+            "HEVC SDR"
+        } else if self.mode() == "hdr" {
             "HEVC HDR10"
         } else {
             "H264 SDR"
@@ -158,13 +166,19 @@ impl SourcePluginService for Catalog {
         self.log("capabilities");
         Ok(Response::new(GetSourceCapabilitiesResponse {
             capabilities: Some(SourceCapabilities {
-                supported_protocols: vec![
-                    PROTOCOL.into(),
-                    ReleaseProtocol::RELEASE_PROTOCOL_BITTORRENT.into(),
-                    ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB.into(),
-                ],
+                supported_protocols: if self.dir.join("deny-protocol").exists() {
+                    vec![ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB.into()]
+                } else {
+                    vec![
+                        PROTOCOL.into(),
+                        ReleaseProtocol::RELEASE_PROTOCOL_BITTORRENT.into(),
+                        ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB.into(),
+                    ]
+                },
                 supports_instant_cache_check: true,
-                supports_uncached_acquisition: true,
+                supports_uncached_acquisition: !self.dir.join("deny-uncached").exists(),
+                supports_async_acquisition: self.mode() == "acquire"
+                    && !self.dir.join("deny-async").exists(),
                 supports_prewarm: self.mode() != "unsupported",
                 ..Default::default()
             })
@@ -184,7 +198,7 @@ impl SourcePluginService for Catalog {
             return Ok(Response::new(discovery::availability(self, req).await?));
         }
         self.log(&format!("availability {n}"));
-        let state = if n == 2 && self.mode() == "uncached" {
+        let state = if self.mode() == "acquire" || (n == 2 && self.mode() == "uncached") {
             AvailabilityState::AVAILABILITY_STATE_UNCACHED_DOWNLOAD_REQUIRED
         } else {
             AvailabilityState::AVAILABILITY_STATE_INSTANT_CACHED
@@ -196,7 +210,9 @@ impl SourcePluginService for Catalog {
         let items = req
             .candidates
             .into_iter()
-            .filter(|c| releases || c.candidate_id == PRIMARY)
+            .filter(|c| {
+                releases || c.candidate_id == PRIMARY || (self.mode() == "device" && n == 2)
+            })
             .map(|c| CandidateAvailability {
                 candidate_id: c.candidate_id,
                 state: state.into(),
@@ -216,6 +232,13 @@ impl SourcePluginService for Catalog {
     ) -> ServiceResult<impl Encodable<ResolveStreamResponse> + Send + use<'a>> {
         let req = request.to_owned_message();
         self.capture(&req.candidate, &req.raw_payload);
+        if req.acquisition_key.is_some() || req.acquisition_session_id.is_some() {
+            let reply = self.acquire(req)?;
+            while self.dir.join("hold").exists() {
+                tokio::time::sleep(Duration::from_millis(25)).await;
+            }
+            return Ok(reply);
+        }
         self.log(&format!("resolve {}", req.allow_uncached));
         let mode = self.mode();
         if mode == "unavailable" {
@@ -261,7 +284,15 @@ impl SourcePluginService for Catalog {
         request: ServiceRequest<'_, PrewarmCandidateRequest>,
     ) -> ServiceResult<impl Encodable<PrewarmCandidateResponse> + Send + use<'a>> {
         let req = request.to_owned_message();
-        self.capture(&req.candidate, &req.raw_payload);
+        if self.mode() == "device" {
+            self.log(if req.candidate.candidate_id == "fallback-reference" {
+                "hint compatible"
+            } else {
+                "hint primary"
+            });
+        } else {
+            self.capture(&req.candidate, &req.raw_payload);
+        }
         self.log(&format!(
             "hint {} {}",
             req.episode.episode_number, req.allow_uncached
@@ -287,11 +318,7 @@ impl SourcePluginService for Catalog {
         _: RequestContext,
         request: ServiceRequest<'_, ReleaseSourceSessionRequest>,
     ) -> ServiceResult<impl Encodable<ReleaseSourceSessionResponse> + Send + use<'a>> {
-        match request.to_owned_message().session_id.as_str() {
-            "warm-source" => self.log("released reservation"),
-            "opened-source" => self.log("released playback"),
-            _ => return Err(ConnectError::invalid_argument("unrecognized test session")),
-        }
+        self.release(&request.to_owned_message().session_id)?;
         Ok(Response::new(ReleaseSourceSessionResponse::default()))
     }
 }
@@ -314,6 +341,7 @@ async fn serve_test_catalog() {
         dir: dir.clone(),
         origin,
         manifest,
+        ledger: Default::default(),
     };
     if dir.join("parallel").exists() {
         let mut peers = tokio::task::JoinSet::new();

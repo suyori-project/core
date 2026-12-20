@@ -31,26 +31,7 @@ impl DataStore {
         match self {
             Self::Postgres(pool) => {
                 let mut tx = pool.begin().await.map_err(|_| "cannot start trace")?;
-                let decisions_json =
-                    serde_json::to_value(&trace.decisions).map_err(|e| e.to_string())?;
-                sqlx::query(
-                    "INSERT INTO playback_traces (
-                        trace_id, profile_id, canonical_media_id, selected_mode,
-                        selected_source_plugin_id, transform_worker_plugin_id, decisions_json, evaluated_at, selected_hw_accel
-                     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
-                )
-                .bind(trace.trace_id)
-                .bind(profile_id)
-                .bind(canonical_media_id)
-                .bind(delivery_mode_str(trace.selected_mode))
-                .bind(&trace.selected_source_plugin_id)
-                .bind(&trace.transform_worker_plugin_id)
-                .bind(decisions_json)
-                .bind(trace.evaluated_at)
-                .bind(&trace.selected_hw_accel)
-                .execute(&mut *tx)
-                .await
-                .map_err(|_| "cannot persist playback trace")?;
+                insert_trace(&mut tx, profile_id, canonical_media_id, &trace).await?;
                 if trace.selected_mode == DeliveryMode::Unavailable {
                     crate::runtime::notices::Notice::Playback
                         .enqueue(&mut tx, destinations)
@@ -188,4 +169,32 @@ fn parse_delivery_mode(raw: &str) -> DeliveryMode {
         "direct_stream" => DeliveryMode::DirectStream,
         _ => DeliveryMode::Unavailable,
     }
+}
+
+pub(super) async fn insert_trace(
+    tx: &mut sqlx::Transaction<'_, sqlx::Postgres>,
+    profile_id: Option<Uuid>,
+    canonical_media_id: Option<Uuid>,
+    trace: &FallbackTraceRecord,
+) -> Result<(), String> {
+    let decisions_json = serde_json::to_value(&trace.decisions).map_err(|e| e.to_string())?;
+    sqlx::query(
+                    "INSERT INTO playback_traces (
+                        trace_id, profile_id, canonical_media_id, selected_mode,
+                        selected_source_plugin_id, transform_worker_plugin_id, decisions_json, evaluated_at, selected_hw_accel
+                     ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)",
+                )
+                .bind(trace.trace_id)
+                .bind(profile_id)
+                .bind(canonical_media_id)
+                .bind(delivery_mode_str(trace.selected_mode))
+                .bind(&trace.selected_source_plugin_id)
+                .bind(&trace.transform_worker_plugin_id)
+                .bind(decisions_json)
+                .bind(trace.evaluated_at)
+                .bind(&trace.selected_hw_accel)
+                .execute(&mut **tx)
+                .await
+                .map_err(|_| "cannot persist playback trace")?;
+    Ok(())
 }

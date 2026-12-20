@@ -14,7 +14,7 @@ use uuid::Uuid;
 use crate::auth_ctx::{require_caller, require_owned_profile};
 use crate::registry::PluginRegistry;
 use crate::state::CoreState;
-use crate::store::playback_pg::{Handle, PlaybackId, Resources};
+use crate::store::playback_pg::{Access, Handle, PlaybackId, Resources};
 
 pub(super) struct PendingPlayback {
     state: Arc<CoreState>,
@@ -79,10 +79,13 @@ impl Drop for PendingPlayback {
 }
 
 impl CoreState {
-    async fn release_uncommitted(&self, id: PlaybackId, handles: &mut Resources) -> bool {
+    async fn release_uncommitted(&self, mut id: PlaybackId, handles: &mut Resources) -> bool {
         if release(self, handles).await {
             return true;
         }
+        // An uncommitted stream may be replacing an existing reservation.
+        // Persist orphaned handles independently of the still-owned row.
+        id.id = Uuid::now_v7();
         if self
             .store
             .register_playback(id, &self.secrets.cipher, handles, OffsetDateTime::now_utc())
@@ -119,15 +122,32 @@ pub(super) async fn stop_playback_session_impl(
 }
 
 pub(crate) async fn stop(state: &CoreState, id: PlaybackId) -> Result<bool, ConnectError> {
+    close(state, id, Access::Stop).await
+}
+
+pub(crate) async fn expire(state: &CoreState, id: PlaybackId) -> Result<bool, ConnectError> {
+    close(state, id, Access::Expire).await
+}
+
+async fn close(state: &CoreState, id: PlaybackId, access: Access) -> Result<bool, ConnectError> {
     let cipher = &state.secrets.cipher;
-    let Some(mut handles) = state
+    let Some(handles) = state
         .store
-        .playback_resources(id, cipher, true)
+        .playback_resources(id, cipher, access)
         .await
         .map_err(|_| ConnectError::internal("failed to claim playback session"))?
     else {
         return Ok(false);
     };
+    finish_claimed(state, id, handles).await
+}
+
+pub(super) async fn finish_claimed(
+    state: &CoreState,
+    id: PlaybackId,
+    mut handles: Resources,
+) -> Result<bool, ConnectError> {
+    let cipher = &state.secrets.cipher;
     let released = release(state, &mut handles).await;
     state
         .store
@@ -160,6 +180,7 @@ async fn release(state: &CoreState, handles: &mut Resources) -> bool {
     }
     handles.subtitles.clear();
     handles.context = None;
+    handles.acquisition = None;
     handles.transform.is_none() && handles.source.is_none() && handles.prewarm.is_none()
 }
 
@@ -169,14 +190,14 @@ async fn release_one(state: &CoreState, handle: &Handle, transform: bool) -> boo
         .plugins
         .execute_guarded(&handle.plugin, |config| async move {
             let http = PluginRegistry::http_client_for(&config)?;
-            if transform {
+            let released = if transform {
                 PlaybackTransformPluginServiceClient::new(http, config)
                     .stop_transform_session(StopTransformSessionRequest {
                         transform_session_id: id,
                         ..Default::default()
                     })
                     .await
-                    .map_err(|_| "transform stop failed".to_string())?;
+                    .map(|_| ())
             } else {
                 SourcePluginServiceClient::new(http, config)
                     .release_source_session(ReleaseSourceSessionRequest {
@@ -184,9 +205,14 @@ async fn release_one(state: &CoreState, handle: &Handle, transform: bool) -> boo
                         ..Default::default()
                     })
                     .await
-                    .map_err(|_| "source release failed".to_string())?;
+                    .map(|_| ())
+            };
+            match released {
+                Ok(()) => Ok(()),
+                // A source or worker may have reaped the slot before Core.
+                Err(err) if err.code == suyori_contracts::connectrpc::ErrorCode::NotFound => Ok(()),
+                Err(_) => Err("upstream release failed".to_owned()),
             }
-            Ok(())
         })
         .await;
     if result.is_err() {

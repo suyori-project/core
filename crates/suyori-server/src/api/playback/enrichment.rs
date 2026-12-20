@@ -19,7 +19,7 @@ use crate::registry::PluginRegistry;
 use crate::state::CoreState;
 use crate::store::{
     ProfileRecord,
-    playback_pg::{Handle, PlaybackId, SubtitleRef},
+    playback_pg::{Access, Handle, PlaybackId, SubtitleRef},
 };
 
 use super::cleanup::PendingPlayback;
@@ -167,7 +167,7 @@ pub(super) async fn fetch_subtitle_impl(
     };
     let handles = state
         .store
-        .playback_resources(id, &state.secrets.cipher, false)
+        .playback_resources(id, &state.secrets.cipher, Access::Read)
         .await
         .map_err(|_| ConnectError::internal("subtitle session lookup failed"))?
         .ok_or_else(missing)?;

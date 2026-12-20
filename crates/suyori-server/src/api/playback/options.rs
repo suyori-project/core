@@ -126,6 +126,7 @@ pub(super) fn choices(
                     .content_identity
                     .clone_from(&release.content_identity);
                 option.cache_progress = candidates.progress.get(&option.option_id).cloned().into();
+                option.acquisition_allowed = candidates.async_options.contains(&option.option_id);
             }
             option
         })

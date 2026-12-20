@@ -4,7 +4,8 @@ use suyori_config::{DeliveryPolicyConfig, RankingProfileConfig};
 use suyori_contracts::suyori::common::v1::{DeliveryMode, HdrProfile};
 use suyori_contracts::suyori::plugin::v1::{
     GetStorageDirectUrlRequest, GetStorageDirectUrlResponse, MediaStreamDescriptor,
-    ResolveStreamRequest, SourcePluginServiceClient, StoragePluginServiceClient,
+    ReleaseCandidate, ResolveStreamRequest, ResolveStreamResponse, SourceCapabilities,
+    SourcePluginServiceClient, StoragePluginServiceClient,
 };
 use suyori_domain::playback::RankedCandidate;
 
@@ -107,26 +108,48 @@ pub(super) async fn open(
         prefer_direct_redirect: delivery.prefer_direct_redirect,
         ..Default::default()
     };
-    let stream = state
+    let response = resolve(state, plugin, request).await?.ok_or(())?;
+    let stream = response.stream.into_option().ok_or(())?;
+    accept(plugin, stream, ranking, resources)
+}
+
+pub(super) fn can_acquire(caps: &SourceCapabilities, candidate: &ReleaseCandidate) -> bool {
+    caps.supports_async_acquisition
+        && caps.supports_uncached_acquisition
+        && caps.supported_protocols.contains(&candidate.protocol)
+}
+
+pub(super) async fn resolve(
+    state: &CoreState,
+    plugin: &str,
+    request: ResolveStreamRequest,
+) -> Result<Option<ResolveStreamResponse>, ()> {
+    state
         .plugins
         .execute_guarded(plugin, |cfg| async move {
             let client =
                 SourcePluginServiceClient::new(PluginRegistry::http_client_for(&cfg)?, cfg);
-            client
-                .resolve_stream(request)
-                .await
-                .map_err(|_| "source ResolveStream failed".to_string())?
-                .into_view()
-                .to_owned_message()
-                .stream
-                .into_option()
-                .ok_or_else(|| "empty stream".into())
+            match client.resolve_stream(request).await {
+                Ok(r) => Ok(Some(r.into_view().to_owned_message())),
+                Err(err) if err.code == suyori_contracts::connectrpc::ErrorCode::NotFound => {
+                    Ok(None)
+                }
+                Err(_) => Err("source ResolveStream failed".to_owned()),
+            }
         })
         .await
-        .map_err(|_| ())?;
+        .map_err(|_| ())
+}
+
+pub(super) fn accept(
+    plugin: &str,
+    stream: MediaStreamDescriptor,
+    ranking: &RankingProfileConfig,
+    resources: &mut Resources,
+) -> Result<MediaStreamDescriptor, ()> {
     if !stream.session_id.trim().is_empty() {
         resources.source = Some(Handle {
-            plugin: plugin.clone(),
+            plugin: plugin.to_owned(),
             id: stream.session_id.clone(),
         });
     }

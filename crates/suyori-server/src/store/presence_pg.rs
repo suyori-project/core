@@ -39,7 +39,7 @@ pub(super) async fn record(
          JOIN profiles p ON s.profile_id=p.profile_id JOIN users u ON u.user_id=p.user_id
          WHERE p.user_id=$1 AND u.active AND p.profile_id=$2 AND s.session_id=$3
            AND p.playback_prefs_json->>'presence_plugin_id'=$4 AND s.expires_at>NOW()
-           AND s.stopping_until IS NULL FOR UPDATE OF s",
+           AND s.stopping_until IS NULL AND NOT s.acquiring FOR UPDATE OF s",
     )
     .bind(id.user)
     .bind(id.profile)

@@ -277,8 +277,9 @@ def check_prewarm(stack):
     )
 
 
-def main():
-    with PolicyStack(
+@contextmanager
+def policy_stack(stack_type=PolicyStack):
+    with stack_type(
         runner_plugins="""
   - kind: source_http
     config: {allowed_hosts: ["127.0.0.1"], allow_private_hosts: true}
@@ -316,11 +317,16 @@ rules:
                 font = fixtures(stack)
                 stack.launch(origin)
                 stack.seed()
-                check_policy(stack, font)
-                check_prewarm(stack)
+                yield stack, font
         finally:
             providers.shutdown()
             providers.server_close()
+
+
+def main():
+    with policy_stack() as (stack, font):
+        check_policy(stack, font)
+        check_prewarm(stack)
 
 
 if __name__ == "__main__":
