@@ -1,6 +1,7 @@
 """Malformed archive, isolation, atomicity and reference reconciliation checks."""
 
 import json
+import select
 import tarfile
 import uuid
 from concurrent.futures import ThreadPoolExecutor
@@ -21,7 +22,7 @@ from portable_wire import (
     restore,
     send,
 )
-from stack import rpc, run, wait_for
+from stack import rpc, run
 
 INVALID = "invalid_argument"
 DENIED = "permission_denied"
@@ -144,15 +145,16 @@ def isolation(stack, archive, one):
 
 
 def revoked_upload(stack, archive):
-    # Hold both upload slots after the first complete envelope. A third
-    # request confirms that both calls authenticated before revocation.
+    # Race three identical uploads. Exactly one capacity error means two
+    # authenticated calls hold permits. A separate export could claim a
+    # permit ahead of either upload and disturb the condition it checks.
     user, profile, token = stack.actors[2]
     owner = stack.actors[0][2]
     head = encode([{"options": {"mergePolicy": PREFER, "profileId": profile}}])
     body = encode(chunks(archive))
     with ExitStack() as cleanup:
-        pending = []
-        for _ in range(2):
+        pending = {}
+        for _ in range(3):
             connection = HTTPConnection(stack.a, timeout=20)
             cleanup.callback(connection.close)
             connection.putrequest("POST", "/suyori.api.v1.DataPortabilityService/ImportUserData")
@@ -161,18 +163,14 @@ def revoked_upload(stack, archive):
             connection.putheader("Authorization", "Bearer " + token)
             connection.putheader("Content-Length", str(len(head) + len(body)))
             connection.endheaders(head)
-            pending.append(connection)
+            pending[connection.sock] = connection
 
-        def occupied():
-            try:
-                export(stack.a, owner, expected="resource_exhausted")
-                return True
-            except AssertionError:
-                return False
-
-        wait_for(occupied, timeout=8)
+        ready, _, _ = select.select(list(pending), [], [], 12)
+        assert len(ready) == 1, "expected one rejection while two uploads were incomplete"
+        rejected = pending.pop(ready[0])
+        receive(rejected.getresponse(), "ImportUserData", "resource_exhausted")
         stack.sql(f"UPDATE user_sessions SET revoked_at=now() WHERE user_id='{user}'")
-        for connection in pending:
+        for connection in pending.values():
             connection.send(body)
             receive(connection.getresponse(), "ImportUserData", "unauthenticated")
     assert stack.sql(f"SELECT count(*) FROM library_entries WHERE profile_id='{profile}'") == "0"
