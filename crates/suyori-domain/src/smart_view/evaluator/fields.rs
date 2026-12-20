@@ -41,11 +41,11 @@ pub(super) fn eval_field_predicate(
         "library.score" | "library.score_normalized" => {
             entry.and_then(|e| e.score_normalized).map(Value::from)
         }
-        "library.has_unwatched_aired_episodes" => Some(Value::Bool(entry.is_some_and(|e| {
-            media
-                .total_episodes
-                .is_none_or(|total| e.progress_count < total)
-        }))),
+        "library.has_unwatched_aired_episodes" => {
+            Some(Value::Bool(entry.is_some_and(|e| {
+                u64::from(e.progress_count) < airing::aired(media, dataset)
+            })))
+        }
         "library.days_since_last_watched" => entry.map(|e| {
             let ref_ts = dataset
                 .last_watched

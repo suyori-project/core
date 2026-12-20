@@ -1,5 +1,6 @@
 //! Supervise independent per-plugin workers and the shared expiry pass.
 
+mod airing;
 pub(crate) mod notices;
 pub(crate) mod presence;
 mod reaper;
@@ -24,6 +25,9 @@ impl CoreState {
         tokio::spawn(async move {
             let mut tasks = JoinSet::new();
             tasks.spawn(expire_loop(self.clone(), stop.clone()));
+            if !notices::targets(&self).is_empty() {
+                tasks.spawn(airing::run(self.clone(), stop.clone()));
+            }
             for plugin in self
                 .effective_config
                 .config

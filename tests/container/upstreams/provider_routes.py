@@ -51,7 +51,14 @@ def tmdb(path, q):
     if path == "configuration":
         return 200, DATA["tmdb_config"]
     if path in DATA["tmdb"]:
-        return 200, DATA["tmdb"][path][lang]
+        detail = DATA["tmdb"][path][lang]
+        if path == "tv/1399":
+            detail = {
+                **detail,
+                "status": "Returning Series",
+                "next_episode_to_air": {"air_date": "2032-01-02", "season_number": 2, "episode_number": 2},
+            }
+        return 200, detail
     if path in ("movie/1", "tv/1"):
         return 410, TM_MISSING
 

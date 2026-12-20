@@ -31,8 +31,6 @@ use std::sync::Arc;
 use serde::{Deserialize, Serialize};
 use sqlx::PgPool;
 #[cfg(test)]
-use suyori_domain::media::CanonicalEpisode;
-#[cfg(test)]
 use suyori_domain::playback::FallbackTraceRecord;
 #[cfg(test)]
 use suyori_domain::smart_view::InMemoryDataset;
@@ -285,8 +283,8 @@ pub(crate) struct PlaybackPrefsJson {
 pub struct RuntimeStore {
     /// Canonical media + library dataset.
     pub dataset: InMemoryDataset,
-    /// Canonical episodes keyed by `canonical_media_id`.
-    pub episodes_by_media: HashMap<Uuid, Vec<CanonicalEpisode>>,
+    /// Per-field episode metadata origins for the reference store.
+    pub(crate) episode_fields: HashMap<Uuid, std::collections::BTreeMap<String, String>>,
     /// Ingestion provenance for isolated store tests.
     pub(crate) metadata: HashMap<Uuid, media_pg::MetadataRecord>,
     /// Watched episodes keyed by `(profile_id, canonical_episode_id)`.

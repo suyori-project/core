@@ -20,6 +20,9 @@ fn smart_view_missed_sequels_compiles_parameterized_sql_and_evaluates_shelves() 
         release_year: Some(2024),
         started_at: None,
         ended_at: None,
+        backdrop_url: None,
+        next_airing_episode: None,
+        next_airing_at: None,
         total_episodes: Some(12),
         runtime_seconds: Some(1440),
         genres: vec!["Action".into()],
@@ -215,6 +218,9 @@ fn smart_view_supports_schema_fields_in_library_score_and_unwatched() {
             release_year: Some(2025),
             started_at: Some(now - Duration::days(30)),
             ended_at: None,
+            backdrop_url: None,
+            next_airing_episode: None,
+            next_airing_at: None,
             total_episodes: Some(total_eps),
             runtime_seconds: Some(1440),
             genres: vec!["Drama".into()],
@@ -242,6 +248,9 @@ fn smart_view_supports_schema_fields_in_library_score_and_unwatched() {
         make_anime(outside_id, "Gamma", 24, ReleaseStatus::Releasing),
     );
 
+    dataset
+        .episodes
+        .insert(high_id, airing::season(high_id, 12, 6));
     let mut lib = std::collections::HashMap::new();
     lib.insert(
         high_id,

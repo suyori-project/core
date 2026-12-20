@@ -92,6 +92,26 @@ fn compile_view(
             "continue_watching"=>"l.status IN ('watching','rewatching') AND l.progress_count>0",
             "next_up"=>"l.status IN ('watching','rewatching') AND (m.total_episodes IS NULL OR l.progress_count<m.total_episodes)",
             "plan_to_watch"=>"l.status='plan_to_watch'",
+            "sequels_you_missed"=>
+                "(l.status IS NULL OR l.status='plan_to_watch')
+                 AND m.release_status NOT IN ('not_yet_released','cancelled')
+                 AND (m.started_at IS NULL OR m.started_at<=NOW())
+                 AND (EXISTS (SELECT FROM canonical_episodes e WHERE e.canonical_media_id=m.canonical_id
+                                AND e.kind='regular' AND e.aired_at<=NOW())
+                      OR (m.release_status IN ('releasing','finished')
+                          AND NOT EXISTS (SELECT FROM canonical_episodes e
+                                          WHERE e.canonical_media_id=m.canonical_id
+                                            AND e.kind='regular' AND e.aired_at>NOW())))
+                 AND EXISTS (
+                    SELECT FROM media_relations r
+                    JOIN canonical_media pre ON pre.canonical_id=r.source_id AND pre.domain=m.domain
+                    JOIN library_entries rl ON rl.canonical_media_id=pre.canonical_id AND rl.profile_id=$1
+                    WHERE r.target_id=m.canonical_id AND r.relation_type='sequel'
+                      AND (rl.status='completed' OR
+                           (rl.status='watching' AND pre.total_episodes>0
+                            AND rl.progress_count>=pre.total_episodes
+                            AND NOT EXISTS (SELECT FROM canonical_episodes e WHERE e.canonical_media_id=pre.canonical_id
+                                            AND e.kind='regular' AND e.aired_at>NOW()))))",
             "missed_sequels"|"sequels_missed"=>
                 "(l.status IS NULL OR l.status='plan_to_watch') AND EXISTS (
                     SELECT 1 FROM media_relations r

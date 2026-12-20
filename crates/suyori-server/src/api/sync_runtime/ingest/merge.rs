@@ -153,6 +153,22 @@ async fn combine(
                 .contains(&ProviderId::new(&e.provider, &e.value))
         });
         if domain == MediaDomain::Anime
+            && let Some(number) = metadata.next_airing_episode
+        {
+            metadata.next_airing_episode = numbering
+                .to_canonical(
+                    &source.native_id,
+                    suyori_domain::media::numbering::Coordinate {
+                        season: None,
+                        number,
+                    },
+                )
+                .map(|c| c.number);
+            if metadata.next_airing_episode.is_none() {
+                metadata.next_airing_at = None;
+            }
+        }
+        if domain == MediaDomain::Anime
             && let Some(total) = metadata.total_episodes
             && total <= MAX_SYNTHESIZED_EPISODES
             && numbering.anchor.as_ref() != Some(&source.native_id)

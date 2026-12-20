@@ -41,7 +41,14 @@ fn resolve_whitelisted_column(
         }
         "library.has_unwatched_aired_episodes" => (
             format!(
-                "({l_alias}.status IS NOT NULL AND ({m_alias}.total_episodes IS NULL OR {l_alias}.progress_count < {m_alias}.total_episodes))"
+                "({l_alias}.status IS NOT NULL AND {l_alias}.progress_count < (
+                    SELECT COUNT(*) FILTER (WHERE air.aired_at <= NOW()) +
+                        CASE WHEN {m_alias}.release_status='finished' THEN
+                            GREATEST(COUNT(*), COALESCE({m_alias}.total_episodes,0)) - COUNT(air.aired_at)
+                        ELSE 0 END
+                    FROM canonical_episodes air
+                    WHERE air.canonical_media_id={m_alias}.canonical_id AND air.kind='regular'
+                ))"
             ),
             FieldKind::Bool,
         ),

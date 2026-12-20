@@ -50,11 +50,13 @@
           },
           "builtin": {
             "type": "string",
+            "description": "Use sequels_you_missed for aired same-domain sequels of completed entries or entries watched through their final episode. Include only unadded or planned sequels. Existing preset names retain their behavior.",
             "enum": [
               "continue_watching",
               "next_up",
               "missed_sequels",
               "sequels_missed",
+              "sequels_you_missed",
               "plan_to_watch"
             ]
           },

@@ -1,5 +1,7 @@
 //! PostgreSQL persistence (with unit-test memory mirror) for canonical media, episodes, and view projection.
 
+mod airing;
+pub(crate) use airing::{AiringKey, AiringQuery};
 mod dataset;
 mod library;
 pub(crate) use dataset::{CatalogMembers, PresentedMedia};
@@ -69,7 +71,8 @@ impl DataStore {
                     "SELECT canonical_id, domain, anime_format, release_status, primary_title,
                             titles_json, synopses_json, release_year, started_at, ended_at,
                             total_episodes, runtime_seconds, genres, tags, studios,
-                            community_score, artwork_json, is_adult, franchise_root_id, updated_at
+                            community_score, artwork_json, is_adult, franchise_root_id, updated_at,
+                            backdrop_url, next_airing_episode, next_airing_at
                      FROM canonical_media WHERE canonical_id = $1",
                 )
                 .bind(canonical_id)
@@ -98,7 +101,8 @@ impl DataStore {
             Self::Postgres(pool) => {
                 let rows = sqlx::query(
                     "SELECT canonical_episode_id, canonical_media_id, kind, season_number,
-                            episode_number, absolute_number, titles_json, aired_at, runtime_seconds
+                            episode_number, absolute_number, titles_json, aired_at, runtime_seconds,
+                            still_url, is_filler, is_recap, external_ids_json
                      FROM canonical_episodes
                      WHERE canonical_media_id = $1
                      ORDER BY season_number ASC NULLS FIRST, episode_number ASC",
@@ -113,7 +117,8 @@ impl DataStore {
             Self::Memory(lock) => Ok(lock
                 .read()
                 .await
-                .episodes_by_media
+                .dataset
+                .episodes
                 .get(&canonical_media_id)
                 .cloned()
                 .unwrap_or_default()),
@@ -135,7 +140,8 @@ impl DataStore {
                         "SELECT canonical_id, domain, anime_format, release_status, primary_title,
                                 titles_json, synopses_json, release_year, started_at, ended_at,
                                 total_episodes, runtime_seconds, genres, tags, studios,
-                                community_score, artwork_json, is_adult, franchise_root_id, updated_at
+                                community_score, artwork_json, is_adult, franchise_root_id, updated_at,
+                            backdrop_url, next_airing_episode, next_airing_at
                          FROM canonical_media
                          WHERE domain = $1 AND (primary_title ILIKE $2 OR titles_json::text ILIKE $2)
                          ORDER BY community_score DESC NULLS LAST, primary_title ASC
@@ -152,7 +158,8 @@ impl DataStore {
                         "SELECT canonical_id, domain, anime_format, release_status, primary_title,
                                 titles_json, synopses_json, release_year, started_at, ended_at,
                                 total_episodes, runtime_seconds, genres, tags, studios,
-                                community_score, artwork_json, is_adult, franchise_root_id, updated_at
+                                community_score, artwork_json, is_adult, franchise_root_id, updated_at,
+                            backdrop_url, next_airing_episode, next_airing_at
                          FROM canonical_media
                          WHERE primary_title ILIKE $1 OR titles_json::text ILIKE $1
                          ORDER BY community_score DESC NULLS LAST, primary_title ASC
