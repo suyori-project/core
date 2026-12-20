@@ -113,9 +113,12 @@ async fn prewarm(
         &policy.delivery,
     );
     let first = ranked.first()?;
-    let (plugin, candidate) = candidates.releases.get(&first.candidate.candidate_id)?;
+    let route = candidates.releases.get(&first.candidate.candidate_id)?;
+    let plugin = &route.source;
+    let (candidate, raw_payload) = super::payload::materialize(state, route).await.ok()?;
     let req = PrewarmCandidateRequest {
-        candidate: Some(candidate.clone()).into(),
+        candidate: Some(candidate).into(),
+        raw_payload,
         episode: refs.episode.into(),
         allow_uncached: !policy.ranking.cached_only
             && candidates.acquisition_sources.contains(plugin),

@@ -163,8 +163,8 @@ pub(super) fn reconcile_both(
                 ConflictPolicy::ManualReview => {
                     conflicts.push(SyncConflictRecord {
                         field_name: "score_normalized".into(),
-                        local_value: format!("{:?}", loc.score_normalized),
-                        remote_value: format!("{:?}", rem.score_normalized),
+                        local_value: score_label(loc.score_normalized),
+                        remote_value: score_label(rem.score_normalized),
                     });
                 }
             }
@@ -193,25 +193,53 @@ pub(super) fn reconcile_both(
                 ConflictPolicy::ManualReview => {
                     conflicts.push(SyncConflictRecord {
                         field_name: "custom_lists".into(),
-                        local_value: loc.custom_lists.join(","),
-                        remote_value: rem.custom_lists.join(","),
+                        local_value: serde_json::Value::from(loc.custom_lists.clone()).to_string(),
+                        remote_value: serde_json::Value::from(rem.custom_lists.clone()).to_string(),
                     });
                 }
             }
         }
     }
 
-    let should_update_local = merged.status != loc.status
-        || merged.progress_count != loc.progress_count
-        || merged.rewatch_count != loc.rewatch_count
-        || merged.score_normalized != loc.score_normalized
-        || merged.custom_lists != loc.custom_lists;
+    if caps.supports_notes && loc.notes != rem.notes && base.is_none_or(|b| b.notes != rem.notes) {
+        if base.is_some_and(|b| b.notes == loc.notes)
+            || policy.conflict_policy == ConflictPolicy::PreferRemote
+        {
+            merged.notes = rem.notes.clone();
+        } else if policy.conflict_policy != ConflictPolicy::PreferLocal {
+            conflicts.push(SyncConflictRecord {
+                field_name: "notes".into(),
+                local_value: loc.notes.clone(),
+                remote_value: rem.notes.clone(),
+            });
+        }
+    }
+    if caps.supports_private_flag
+        && loc.is_private != rem.is_private
+        && base.is_none_or(|b| b.is_private != rem.is_private)
+    {
+        if base.is_some_and(|b| b.is_private == loc.is_private)
+            || policy.conflict_policy == ConflictPolicy::PreferRemote
+        {
+            merged.is_private = rem.is_private;
+        } else if policy.conflict_policy == ConflictPolicy::ManualReview {
+            conflicts.push(SyncConflictRecord {
+                field_name: "is_private".into(),
+                local_value: loc.is_private.to_string(),
+                remote_value: rem.is_private.to_string(),
+            });
+        } else if policy.conflict_policy == ConflictPolicy::NonRegressiveMerge {
+            merged.is_private |= rem.is_private;
+        }
+    }
+    let should_update_local = !entry_semantically_eq(&merged, loc);
 
     if should_update_local {
         merged.updated_at = now;
     }
 
-    let remote_push = if policy.role == SyncRole::Bidirectional
+    let remote_push = if conflicts.is_empty()
+        && policy.role == SyncRole::Bidirectional
         && caps.supports_push
         && !remote_matches_projected(&merged, rem, caps, policy)
     {
@@ -220,6 +248,8 @@ pub(super) fn reconcile_both(
         let non_status_diff = merged.progress_count != rem.progress_count
             || (caps.supports_rewatch_count && merged.rewatch_count != rem.rewatch_count)
             || (caps.score_max > 0 && merged.score_normalized != rem.score_normalized)
+            || (caps.supports_notes && merged.notes != rem.notes)
+            || (caps.supports_private_flag && merged.is_private != rem.is_private)
             || (caps.supports_custom_lists && merged.custom_lists != rem.custom_lists);
         if payload.status.is_some() || non_status_diff {
             Some(payload)
@@ -262,5 +292,14 @@ fn remote_matches_projected(
         .custom_lists
         .as_ref()
         .is_none_or(|expected| &remote.custom_lists == expected);
-    status_ok && progress_ok && rewatch_ok && score_ok && lists_ok
+    let notes_ok = projected
+        .notes
+        .as_ref()
+        .is_none_or(|notes| notes == &remote.notes);
+    let privacy_ok = projected.is_private.is_none_or(|v| v == remote.is_private);
+    status_ok && progress_ok && rewatch_ok && score_ok && lists_ok && notes_ok && privacy_ok
+}
+
+fn score_label(value: Option<u8>) -> String {
+    value.map_or_else(|| "unset".into(), |n| n.to_string())
 }

@@ -31,6 +31,10 @@ pub enum ConfigError {
         errors: Vec<String>,
     },
 
+    /// Invalid or ambiguous reference across declarative presentation bundles.
+    #[error("invalid presentation: {0}")]
+    InvalidPresentation(String),
+
     /// A playback binding does not identify an installed policy.
     #[error("invalid playback binding: {0}")]
     InvalidPlaybackBinding(String),

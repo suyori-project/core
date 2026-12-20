@@ -2,20 +2,19 @@
 //! real PostgreSQL HA infrastructure, plugin registry, AEAD cipher, and persistent `DataStore`.
 
 mod backends;
+mod presentation;
 mod realtime;
 use backends::{ActiveBackends, ActiveCache, ActiveLeases, ActiveOutbox};
+pub use presentation::LoadedPresentation;
+pub(crate) use presentation::visible as shelf_visible;
 pub use realtime::{ActiveEventBus, ActivePresence};
 
-use std::collections::{BTreeMap, BTreeSet};
-use std::path::Path;
+use std::collections::BTreeSet;
 use std::sync::Arc;
 use std::time::Duration;
 
 use sqlx::PgPool;
-use suyori_config::{
-    CatalogBundle, CatalogDefinition, ConfigError, EffectiveConfig, InfraBackendKind,
-    LayoutDefinition, ShelfBundle, ShelfPolicy, SmartViewBundle, SmartViewDefinition,
-};
+use suyori_config::{EffectiveConfig, InfraBackendKind};
 use suyori_domain::media::{CanonicalEpisode, CanonicalMedia};
 use suyori_domain::playback::FallbackTraceRecord;
 use suyori_domain::sync::LibraryEntryState;
@@ -37,93 +36,6 @@ use uuid::Uuid;
 use crate::metrics::MetricsRegistry;
 use crate::registry::PluginRegistry;
 use crate::store::{DataStore, SecretCipher};
-
-/// Loaded presentation bundles (Catalogs, SmartViews, Shelves).
-#[derive(Debug, Clone)]
-pub struct LoadedPresentation {
-    /// Raw catalog definitions keyed by ID.
-    pub catalogs: BTreeMap<String, CatalogDefinition>,
-    /// SmartView AST definitions keyed by ID.
-    pub smart_views: BTreeMap<String, SmartViewDefinition>,
-    /// Placement layouts keyed by placement name (`home`, `anime_home`, etc.).
-    pub layouts: BTreeMap<String, LayoutDefinition>,
-    /// Operator shelf override policy.
-    pub shelf_policy: ShelfPolicy,
-}
-
-impl Default for LoadedPresentation {
-    fn default() -> Self {
-        Self {
-            catalogs: BTreeMap::new(),
-            smart_views: BTreeMap::new(),
-            layouts: BTreeMap::new(),
-            shelf_policy: ShelfPolicy {
-                allow_profile_overrides: true,
-                locked_shelf_ids: Vec::new(),
-            },
-        }
-    }
-}
-
-impl LoadedPresentation {
-    /// Load and JSON-Schema validate every presentation YAML bundle referenced in config.
-    pub fn load_from_paths(
-        base_dir: &Path,
-        catalog_files: &[String],
-        smart_view_files: &[String],
-        shelf_files: &[String],
-    ) -> Result<Self, ConfigError> {
-        let mut loaded = Self::default();
-
-        for rel in catalog_files {
-            let full = resolve_path(base_dir, rel);
-            let raw = std::fs::read_to_string(&full).map_err(|source| ConfigError::Io {
-                path: full.display().to_string(),
-                source,
-            })?;
-            let bundle = CatalogBundle::from_yaml_str(&raw)?;
-            for cat in bundle.catalogs {
-                loaded.catalogs.insert(cat.id.clone(), cat);
-            }
-        }
-
-        for rel in smart_view_files {
-            let full = resolve_path(base_dir, rel);
-            let raw = std::fs::read_to_string(&full).map_err(|source| ConfigError::Io {
-                path: full.display().to_string(),
-                source,
-            })?;
-            let bundle = SmartViewBundle::from_yaml_str(&raw)?;
-            for view in bundle.views {
-                loaded.smart_views.insert(view.id.clone(), view);
-            }
-        }
-
-        for rel in shelf_files {
-            let full = resolve_path(base_dir, rel);
-            let raw = std::fs::read_to_string(&full).map_err(|source| ConfigError::Io {
-                path: full.display().to_string(),
-                source,
-            })?;
-            let bundle = ShelfBundle::from_yaml_str(&raw)?;
-            loaded.shelf_policy = bundle.policy;
-            for layout in bundle.layouts {
-                loaded.layouts.insert(layout.placement.clone(), layout);
-            }
-        }
-
-        Ok(loaded)
-    }
-}
-
-fn resolve_path(base_dir: &Path, path_str: &str) -> std::path::PathBuf {
-    let p = Path::new(path_str);
-    if p.is_absolute() {
-        p.to_path_buf()
-    } else {
-        base_dir.join(p)
-    }
-}
 
 /// Runtime secrets loaded strictly from `file://` URIs at startup.
 #[derive(Clone)]

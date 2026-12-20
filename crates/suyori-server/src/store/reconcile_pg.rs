@@ -7,6 +7,7 @@ use suyori_infra::postgres::DeliveryResult;
 use time::OffsetDateTime;
 use uuid::Uuid;
 
+use super::library_write::Clears;
 use super::{
     DataStore, OpenSyncConflict, StoredTrackerLink, SyncSnapshotRecord, library_pg, sync_pg,
 };
@@ -21,7 +22,8 @@ pub(crate) enum LocalChange {
 pub(crate) enum Baseline {
     Save(Box<SyncSnapshotRecord>),
     Remove,
-    Queue,
+    Queue(Clears),
+    Review(Option<Box<LibraryEntryState>>),
 }
 
 pub(crate) struct Reconciliation<'a> {
@@ -29,11 +31,13 @@ pub(crate) struct Reconciliation<'a> {
     pub expected: Option<&'a LibraryEntryState>,
     pub local: LocalChange,
     pub baseline: Baseline,
+    pub review: bool,
     pub conflicts: Vec<OpenSyncConflict>,
 }
 
 pub(crate) enum Applied {
     Superseded,
+    Changed(Option<Box<LibraryEntryState>>),
     Saved,
     Queued(Uuid),
 }
@@ -74,7 +78,8 @@ impl CoreState {
                             .delete_sync_snapshot(profile, plugin, media)
                             .await?
                     }
-                    Baseline::Queue => return Err("durable delivery requires PostgreSQL".into()),
+                    Baseline::Review(_) => {}
+                    Baseline::Queue(_) => return Err("durable delivery requires PostgreSQL".into()),
                 }
                 return Ok(Applied::Saved);
             }
@@ -91,27 +96,46 @@ impl CoreState {
         .fetch_one(&mut *tx)
         .await
         .map_err(|_| "tracker link changed")?;
-        let pending = sqlx::query_scalar::<_, bool>(
-            "SELECT EXISTS(
-            SELECT 1 FROM infra_outbox WHERE profile_id=$1 AND plugin_id=$2
-            AND canonical_media_id=$3 AND completed_at IS NULL)",
+        // Freeze the disputed title until its owner decides. A scheduled
+        // rescan must not advance its baseline, duplicate or erase the inbox.
+        let frozen = sqlx::query_scalar::<_, bool>(
+            "SELECT EXISTS(SELECT 1 FROM sync_conflicts WHERE profile_id=$1
+             AND canonical_media_id=$2 AND NOT resolved AND plugin_id=$3)",
         )
         .bind(profile)
-        .bind(plugin)
         .bind(media)
+        .bind(plugin)
         .fetch_one(&mut *tx)
         .await
-        .map_err(|_| "outbox unavailable")?;
-        if pending
-            || library_pg::get_library_entry(&mut *tx, profile, media)
-                .await?
-                .as_ref()
-                != change.expected
-        {
+        .map_err(|_| "inbox unavailable")?;
+        let pending=sqlx::query_scalar::<_,bool>(
+            "SELECT COALESCE(payload_json->'reviewed'='true'::jsonb,FALSE) FROM infra_outbox
+             WHERE profile_id=$1 AND plugin_id=$2 AND canonical_media_id=$3 AND completed_at IS NULL FOR UPDATE"
+        ).bind(profile).bind(plugin).bind(media).fetch_optional(&mut *tx).await.map_err(|_|"outbox unavailable")?;
+        if frozen || pending.is_some_and(|approved| approved || !change.review) {
             return Ok(Applied::Superseded);
+        }
+        let latest = library_pg::get_library_entry(&mut *tx, profile, media).await?;
+        if latest.as_ref() != change.expected {
+            return Ok(Applied::Changed(latest.map(Box::new)));
+        }
+        if pending.is_some() && !matches!(change.baseline, Baseline::Queue(_)) {
+            // The review either converged without a push or suspended it
+            // in the inbox. No prior claim may bypass the decision.
+            sqlx::query("UPDATE infra_outbox SET completed_at=NOW(), locked_until=NULL, claim_id=NULL
+                 WHERE profile_id=$1 AND plugin_id=$2 AND canonical_media_id=$3 AND completed_at IS NULL")
+                .bind(profile).bind(plugin).bind(media).execute(&mut *tx).await.map_err(|_|"cannot retire pending review")?;
         }
         for conflict in change.conflicts {
             sync_pg::insert_sync_conflict(&mut *tx, &conflict).await?;
+            if let Baseline::Review(Some(restored)) = &change.baseline {
+                sqlx::query("UPDATE sync_conflicts SET remote_entry_json=$2 WHERE conflict_id=$1")
+                    .bind(conflict.conflict_id)
+                    .bind(serde_json::to_value(restored).map_err(|_| "cannot encode tracker edit")?)
+                    .execute(&mut *tx)
+                    .await
+                    .map_err(|_| "cannot preserve tracker edit")?;
+            }
         }
         match change.local {
             LocalChange::Keep => {}
@@ -128,11 +152,16 @@ impl CoreState {
             Baseline::Remove => {
                 sync_pg::delete_sync_snapshot(&mut *tx, profile, plugin, media).await?
             }
-            Baseline::Queue => {
+            Baseline::Review(_) => {}
+            Baseline::Queue(clears) => {
+                let mut flags = clears.flags();
+                if change.review {
+                    flags["reviewed"] = true.into();
+                }
                 let id = self
                     .outbox
                     .postgres()?
-                    .enqueue_tracker_in(&mut tx, profile, plugin, media, serde_json::json!({}))
+                    .enqueue_tracker_in(&mut tx, profile, plugin, media, flags)
                     .await
                     .map_err(|_| "outbox unavailable")?
                     .ok_or("missing tracker link")?;
@@ -208,5 +237,22 @@ impl CoreState {
             .await
             .map_err(|_| "cannot commit tracker delivery")?;
         Ok(confirmed)
+    }
+}
+
+impl DataStore {
+    // Include locally deleted titles which won't occur in either full list.
+    pub(crate) async fn review_targets(
+        &self,
+        link: &StoredTrackerLink,
+        domain: suyori_domain::media::MediaDomain,
+    ) -> Result<Vec<Uuid>, String> {
+        let pool = self.pg_pool().ok_or("a persistent store is required")?;
+        sqlx::query_scalar(
+            "SELECT o.canonical_media_id FROM infra_outbox o JOIN canonical_media m ON o.canonical_media_id=m.canonical_id
+              JOIN profile_tracker_links l ON l.profile_id=o.profile_id AND l.plugin_id=o.plugin_id
+             WHERE o.profile_id=$1 AND o.plugin_id=$2 AND l.aead_nonce=$3 AND m.domain=$4 AND o.completed_at IS NULL"
+        ).bind(link.profile_id).bind(&link.plugin_id).bind(&link.aead_nonce).bind(domain.as_str())
+            .fetch_all(pool).await.map_err(|_|"review targets unavailable".into())
     }
 }

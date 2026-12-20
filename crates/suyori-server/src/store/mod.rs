@@ -1,6 +1,8 @@
 //! Authoritative persistence layer backed by PostgreSQL (`DataStore::Postgres`),
 //! with an explicit in-memory implementation reserved strictly for unit tests.
 
+pub(crate) mod catalog_pg;
+mod conflicts;
 pub mod crypto;
 pub mod library_pg;
 pub(crate) mod library_write;
@@ -10,6 +12,7 @@ pub(crate) mod playback_pg;
 pub mod profiles_pg;
 pub(crate) mod reconcile_pg;
 mod rooms_pg;
+mod rotation;
 pub mod runtime_pg;
 mod sessions_pg;
 pub mod sync_pg;
@@ -83,7 +86,7 @@ pub struct OidcAuthState {
 /// Pending profile tracker OAuth state (single-use).
 #[derive(Debug, Clone)]
 pub struct TrackerOAuthState {
-    /// Random OAuth state string.
+    /// One-way digest of the random state sent to the client.
     pub state: String,
     /// Owning profile UUID.
     pub profile_id: Uuid,
@@ -93,6 +96,10 @@ pub struct TrackerOAuthState {
     pub plugin_id: String,
     /// Bound redirect URI.
     pub redirect_uri: String,
+    /// Encrypted per-flow verifier, including the authentication tag.
+    pub flow_ciphertext: Vec<u8>,
+    /// Unique AEAD nonce for the verifier.
+    pub flow_nonce: Vec<u8>,
     /// Expiration timestamp.
     pub expires_at: OffsetDateTime,
 }
@@ -161,8 +168,11 @@ pub struct StoredTrackerLink {
 }
 
 /// Plaintext OAuth credentials serialized before AEAD encryption (never persisted in plaintext).
-#[derive(Debug, Clone, Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub struct TrackerTokenSecret {
+    /// Exact callback registered during linking, also needed to rotate some grants.
+    #[serde(default)]
+    pub redirect_uri: String,
     /// Access token issued by external tracker.
     pub access_token: String,
     /// Optional refresh token.

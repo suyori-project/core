@@ -192,46 +192,9 @@ impl DataStore {
             }
         }
     }
-
-    /// Mark an open sync conflict resolved and return its record.
-    pub async fn resolve_sync_conflict(
-        &self,
-        conflict_id: Uuid,
-        profile_id: Uuid,
-    ) -> Result<Option<OpenSyncConflict>, String> {
-        match self {
-            Self::Postgres(pool) => {
-                let row = sqlx::query(
-                    "UPDATE sync_conflicts SET resolved = TRUE, resolved_at = NOW()
-                     WHERE conflict_id = $1 AND profile_id = $2 AND NOT resolved
-                     RETURNING conflict_id, profile_id, canonical_media_id, plugin_id,
-                               field_name, local_value, remote_value, detected_at",
-                )
-                .bind(conflict_id)
-                .bind(profile_id)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| format!("resolve_sync_conflict failed: {e}"))?;
-                row.as_ref().map(conflict_from_row).transpose()
-            }
-            #[cfg(test)]
-            Self::Memory(lock) => {
-                let mut store = lock.write().await;
-                if store
-                    .open_conflicts
-                    .get(&conflict_id)
-                    .is_some_and(|c| c.profile_id == profile_id)
-                {
-                    Ok(store.open_conflicts.remove(&conflict_id))
-                } else {
-                    Ok(None)
-                }
-            }
-        }
-    }
 }
 
-fn conflict_from_row(row: &sqlx::postgres::PgRow) -> Result<OpenSyncConflict, String> {
+pub(super) fn conflict_from_row(row: &sqlx::postgres::PgRow) -> Result<OpenSyncConflict, String> {
     Ok(OpenSyncConflict {
         conflict_id: row.try_get("conflict_id").map_err(|e| e.to_string())?,
         profile_id: row.try_get("profile_id").map_err(|e| e.to_string())?,

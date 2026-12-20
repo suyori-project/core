@@ -48,6 +48,8 @@ pub struct CandidateInput {
 /// Advisory signal contributed by a `release_intelligence` plugin.
 #[derive(Debug, Clone)]
 pub struct IntelSignal {
+    /// Originating rule pack. Independent analyst signals have no pack.
+    pub pack_id: Option<String>,
     /// Target candidate ID.
     pub candidate_id: String,
     /// Machine-readable signal key (e.g., `verified_release_best`, `hdr_dv_only`).

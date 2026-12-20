@@ -2,12 +2,9 @@
 
 use std::collections::{HashMap, HashSet};
 
-use suyori_contracts::buffa::{EnumValue, MessageField};
+use suyori_contracts::buffa::EnumValue;
 use suyori_contracts::suyori::common::v1::{ExternalId, MediaDomain as ProtoMediaDomain};
-use suyori_contracts::suyori::plugin::v1::{
-    GetEpisodesMetadataRequest, GetMediaMetadataRequest, MappingPluginServiceClient,
-    MediaMetadata as ProtoMediaMetadata, MetadataPluginServiceClient, ResolveIdsRequest,
-};
+use suyori_contracts::suyori::plugin::v1::MediaMetadata as ProtoMediaMetadata;
 use suyori_domain::media::{
     CanonicalEpisode, CanonicalMedia, EpisodeKind, ExternalId as DomainExternalId, MediaDomain,
     ReleaseStatus,
@@ -16,11 +13,14 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 use crate::ops::to_proto_domain;
-use crate::registry::PluginRegistry;
+mod single;
+pub use single::resolve_or_ingest_media;
+#[cfg(test)]
+mod tests;
 use crate::state::CoreState;
 
 use super::super::conversions::{
-    deterministic_episode_uuid, proto_episode_to_canonical, proto_metadata_to_canonical,
+    deterministic_episode_uuid, proto_domain_to_domain, proto_metadata_to_canonical,
 };
 use super::ingest_rpc::{enrich_pending_with_mappers, fetch_pending_metadata_batches};
 
@@ -43,6 +43,51 @@ pub async fn resolve_or_ingest_media_batch(
     domain: MediaDomain,
     ext_ids: &[ExternalId],
 ) -> Result<HashMap<(String, String), Uuid>, String> {
+    ingest_batch(state, domain, ext_ids, false).await
+}
+
+/// Discovery never substitutes a provider ID for missing title metadata.
+pub(crate) async fn hydrate_catalog(
+    state: &CoreState,
+    domain: MediaDomain,
+    ext_ids: &[ExternalId],
+) -> Result<Vec<Uuid>, String> {
+    let resolved = ingest_batch(state, domain, ext_ids, true).await?;
+    let mut ids = Vec::new();
+    let mut seen = HashSet::new();
+    for ext in ext_ids {
+        let id = *resolved
+            .get(&(ext.provider.to_ascii_lowercase(), ext.value.clone()))
+            .ok_or("missing catalog metadata")?;
+        if seen.insert(id) {
+            ids.push(id)
+        }
+    }
+    Ok(ids)
+}
+
+pub(super) fn in_domain(id: &ExternalId, domain: MediaDomain) -> bool {
+    proto_domain_to_domain(id.domain) == Some(domain)
+        && !id.provider.trim().is_empty()
+        && !id.value.trim().is_empty()
+}
+
+pub(crate) fn valid_metadata(meta: &ProtoMediaMetadata, domain: MediaDomain) -> bool {
+    proto_domain_to_domain(meta.domain) == Some(domain)
+        && !meta.external_ids.is_empty()
+        && meta.external_ids.iter().all(|id| in_domain(id, domain))
+        && meta
+            .titles
+            .iter()
+            .any(|title| !title.value.trim().is_empty())
+}
+
+async fn ingest_batch(
+    state: &CoreState,
+    domain: MediaDomain,
+    ext_ids: &[ExternalId],
+    catalog: bool,
+) -> Result<HashMap<(String, String), Uuid>, String> {
     let mut resolved: HashMap<(String, String), Uuid> = HashMap::new();
     if ext_ids.is_empty() {
         return Ok(resolved);
@@ -52,6 +97,9 @@ pub async fn resolve_or_ingest_media_batch(
     let mut pending: Vec<PendingIngest> = Vec::new();
 
     for ext_id in ext_ids {
+        if !in_domain(ext_id, domain) {
+            return Err("invalid identifier domain".into());
+        }
         let provider = ext_id.provider.to_ascii_lowercase();
         let key = (provider.clone(), ext_id.value.clone());
         if !seen_keys.insert(key.clone()) {
@@ -133,13 +181,20 @@ pub async fn resolve_or_ingest_media_batch(
         }
 
         let canonical_id = item.existing_id.unwrap_or_else(Uuid::now_v7);
-        let (final_media, episodes) = if let Some((pid, meta)) = item.fetched_meta {
+        let (final_media, episodes) = if let Some((pid, meta)) =
+            item.fetched_meta.filter(|(_, m)| valid_metadata(m, domain))
+        {
             let mut m = proto_metadata_to_canonical(canonical_id, &meta, &pid);
             normalize_canonical_domain(&mut m, domain);
             merge_proto_external_ids(&mut m, &item.all_ext_ids, domain, &pid);
 
             let episodes = match m.total_episodes {
-                Some(total) if total > 0 && total <= MAX_SYNTHESIZED_EPISODES => {
+                Some(total)
+                    if !catalog
+                        && domain == MediaDomain::Anime
+                        && total > 0
+                        && total <= MAX_SYNTHESIZED_EPISODES =>
+                {
                     let has_existing = if item.existing_id.is_some() {
                         !state
                             .store
@@ -159,6 +214,8 @@ pub async fn resolve_or_ingest_media_batch(
                 _ => Vec::new(),
             };
             (m, episodes)
+        } else if catalog {
+            return Err("incomplete catalog metadata".into());
         } else {
             let m =
                 build_placeholder_media(canonical_id, domain, &item.primary_ext, &item.all_ext_ids);
@@ -181,156 +238,6 @@ pub async fn resolve_or_ingest_media_batch(
     }
 
     Ok(resolved)
-}
-
-/// Resolve an external ID to an existing canonical media UUID or ingest fresh metadata + episodes.
-pub async fn resolve_or_ingest_media(
-    state: &CoreState,
-    domain: MediaDomain,
-    ext_id: &ExternalId,
-) -> Result<Uuid, String> {
-    let provider = ext_id.provider.to_ascii_lowercase();
-    let normalized_ext = ensure_ext_id_domain(ext_id, domain);
-    let mut existing_placeholder_id: Option<Uuid> = None;
-    let mut all_ext_ids = vec![normalized_ext.clone()];
-
-    if let Some(existing) = state
-        .store
-        .find_media_by_external_id(&provider, domain, &ext_id.value)
-        .await?
-    {
-        match state.store.get_media(existing).await? {
-            Some(existing_media)
-                if is_placeholder_media(&existing_media, &provider, &ext_id.value) =>
-            {
-                existing_placeholder_id = Some(existing);
-                merge_stored_external_ids(&mut all_ext_ids, &existing_media);
-            }
-            Some(_) => return Ok(existing),
-            None => {
-                existing_placeholder_id = Some(existing);
-            }
-        }
-    }
-
-    // 1. Enrich external IDs through configured `mapping` plugins (best-effort).
-    for mapper in state.plugins.by_category("mapping") {
-        let pid = mapper.config.id.clone();
-        let query_id = normalized_ext.clone();
-        if let Ok(resolved) = state
-            .plugins
-            .execute_guarded(&pid, |cfg| async move {
-                let http = PluginRegistry::http_client_for(&cfg)?;
-                let client = MappingPluginServiceClient::new(http, cfg);
-                let resp = client
-                    .resolve_ids(ResolveIdsRequest {
-                        source: MessageField::some(query_id),
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|e| e.to_string())?;
-                Ok(resp
-                    .into_view()
-                    .to_owned_message()
-                    .result
-                    .into_option()
-                    .map(|r| r.resolved)
-                    .unwrap_or_default())
-            })
-            .await
-        {
-            for r in resolved {
-                let r_provider = r.provider.to_ascii_lowercase();
-                if let Ok(Some(existing)) = state
-                    .store
-                    .find_media_by_external_id(&r_provider, domain, &r.value)
-                    .await
-                    && existing_placeholder_id != Some(existing)
-                {
-                    match state.store.get_media(existing).await? {
-                        Some(existing_media)
-                            if is_placeholder_media(&existing_media, &r_provider, &r.value) =>
-                        {
-                            existing_placeholder_id.get_or_insert(existing);
-                        }
-                        Some(_) => return Ok(existing),
-                        None => {}
-                    }
-                }
-                push_unique_ext_id(&mut all_ext_ids, ensure_ext_id_domain(&r, domain));
-            }
-        }
-    }
-
-    let canonical_id = existing_placeholder_id.unwrap_or_else(Uuid::now_v7);
-    let mut canonical: Option<CanonicalMedia> = None;
-    let mut episodes: Vec<CanonicalEpisode> = Vec::new();
-
-    // 2. Fetch canonical metadata & episodes from configured `metadata` plugins (best-effort).
-    'meta_ingest: for meta_plugin in state.plugins.by_category("metadata") {
-        let pid = meta_plugin.config.id.clone();
-        for ext_candidate in &all_ext_ids {
-            let ext_for_meta = ext_candidate.clone();
-            if let Ok(Some(meta)) = state
-                .plugins
-                .execute_guarded(&pid, |cfg| async move {
-                    let http = PluginRegistry::http_client_for(&cfg)?;
-                    let client = MetadataPluginServiceClient::new(http, cfg);
-                    let resp = client
-                        .get_media_metadata(GetMediaMetadataRequest {
-                            external_id: MessageField::some(ext_for_meta),
-                            preferred_languages: vec!["en".into(), "ja".into()],
-                            ..Default::default()
-                        })
-                        .await
-                        .map_err(|e| e.to_string())?;
-                    Ok(resp.into_view().to_owned_message().metadata.into_option())
-                })
-                .await
-            {
-                let mut m = proto_metadata_to_canonical(canonical_id, &meta, &pid);
-                normalize_canonical_domain(&mut m, domain);
-                merge_proto_external_ids(&mut m, &all_ext_ids, domain, &pid);
-                canonical = Some(m);
-
-                let ext_for_eps = ext_candidate.clone();
-                if let Ok(ep_list) = state
-                    .plugins
-                    .execute_guarded(&pid, |cfg| async move {
-                        let http = PluginRegistry::http_client_for(&cfg)?;
-                        let client = MetadataPluginServiceClient::new(http, cfg);
-                        let resp = client
-                            .get_episodes_metadata(GetEpisodesMetadataRequest {
-                                external_id: MessageField::some(ext_for_eps),
-                                preferred_languages: vec!["en".into(), "ja".into()],
-                                ..Default::default()
-                            })
-                            .await
-                            .map_err(|e| e.to_string())?;
-                        Ok(resp.into_view().to_owned_message().episodes)
-                    })
-                    .await
-                {
-                    episodes = ep_list
-                        .iter()
-                        .map(|ep| proto_episode_to_canonical(canonical_id, ep))
-                        .collect();
-                }
-                break 'meta_ingest;
-            }
-        }
-    }
-
-    // 3. Fallback minimal canonical record if metadata plugins are offline (availability resilience).
-    let final_media = canonical.unwrap_or_else(|| {
-        build_placeholder_media(canonical_id, domain, &normalized_ext, &all_ext_ids)
-    });
-
-    state
-        .store
-        .upsert_canonical_media(final_media, episodes)
-        .await?;
-    Ok(canonical_id)
 }
 
 pub(super) fn is_placeholder_media(media: &CanonicalMedia, provider: &str, value: &str) -> bool {
@@ -486,74 +393,4 @@ pub(super) fn ensure_ext_id_domain(ext: &ExternalId, domain: MediaDomain) -> Ext
         cloned.domain = EnumValue::from(to_proto_domain(domain));
     }
     cloned
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use suyori_domain::media::{Artwork, LocalizedText};
-
-    fn sample_placeholder(provider: &str, value: &str) -> CanonicalMedia {
-        let primary = ExternalId {
-            provider: provider.into(),
-            domain: EnumValue::from(to_proto_domain(MediaDomain::Anime)),
-            value: value.into(),
-            confidence: 1.0,
-            ..Default::default()
-        };
-        build_placeholder_media(
-            Uuid::now_v7(),
-            MediaDomain::Anime,
-            &primary,
-            std::slice::from_ref(&primary),
-        )
-    }
-
-    #[test]
-    fn placeholder_detection_identifies_minimal_fallback_only() {
-        let placeholder = sample_placeholder("anilist", "154587");
-        assert!(is_placeholder_media(&placeholder, "anilist", "154587"));
-        assert!(is_placeholder_media(&placeholder, "AniList", "154587"));
-
-        let mut with_title = placeholder.clone();
-        with_title.primary_title = "Frieren: Beyond Journey's End".into();
-        assert!(!is_placeholder_media(&with_title, "anilist", "154587"));
-
-        let mut with_artwork = placeholder.clone();
-        with_artwork.artwork.push(Artwork {
-            kind: "poster".into(),
-            url: "https://img.example.invalid/poster.jpg".into(),
-            width: Some(460),
-            height: Some(650),
-            language: "en".into(),
-            source_plugin_id: "metadata_mock".into(),
-        });
-        assert!(!is_placeholder_media(&with_artwork, "anilist", "154587"));
-
-        let mut with_synopsis = placeholder;
-        with_synopsis.synopses.push(LocalizedText {
-            language: "en".into(),
-            value: "A journey after the demon king falls.".into(),
-        });
-        assert!(!is_placeholder_media(&with_synopsis, "anilist", "154587"));
-    }
-
-    #[test]
-    fn synthesize_regular_episodes_generates_deterministic_numbered_entries() {
-        let media_id = Uuid::now_v7();
-        let eps_a = synthesize_regular_episodes(media_id, 3, Some(1440));
-        let eps_b = synthesize_regular_episodes(media_id, 3, Some(1440));
-
-        assert_eq!(eps_a.len(), 3);
-        assert_eq!(eps_a, eps_b);
-        for (idx, ep) in eps_a.iter().enumerate() {
-            let n = (idx + 1) as u32;
-            assert_eq!(ep.canonical_media_id, media_id);
-            assert_eq!(ep.kind, EpisodeKind::Regular);
-            assert_eq!(ep.season_number, Some(1));
-            assert_eq!(ep.episode_number, n);
-            assert_eq!(ep.absolute_number, Some(n));
-            assert_eq!(ep.runtime_seconds, Some(1440));
-        }
-    }
 }

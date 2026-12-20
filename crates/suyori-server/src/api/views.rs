@@ -1,23 +1,25 @@
-//! `suyori.api.v1.ViewService` — Server-evaluated SmartViews & Shelf layouts
-//! strictly isolated per authenticated profile and backed by PostgreSQL.
-
+//! Authenticated layouts. Compile each visible source once and project only
+//! the bounded page of canonical results selected by PostgreSQL.
+mod selection;
+use std::collections::{BTreeMap, HashSet};
 use std::sync::Arc;
 
+use crate::auth_ctx::{require_caller, require_owned_profile};
+use crate::state::CoreState;
+use crate::store::{ProfileRecord, media_pg::PresentedMedia};
 use suyori_contracts::buffa::MessageField;
 use suyori_contracts::connectrpc::{
     ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
 };
 use suyori_contracts::suyori::api::v1::{
-    EvaluateSmartViewRequest, EvaluateSmartViewResponse, GetLayoutRequest, GetLayoutResponse,
-    RenderedShelf, ViewService,
+    CanonicalMedia, EvaluateSmartViewRequest, EvaluateSmartViewResponse, GetLayoutRequest,
+    GetLayoutResponse, RenderedShelf, ViewService,
 };
 use suyori_contracts::suyori::common::v1::PageResponse;
-use suyori_domain::smart_view::{evaluate_layout, evaluate_smart_view_in_memory};
-
-use crate::auth_ctx::{require_caller, require_owned_profile};
-use crate::state::CoreState;
+use uuid::Uuid;
 
 use super::conversions::media_to_proto;
+use selection::Selection;
 
 /// ConnectRPC `ViewService` handler.
 pub struct ViewServiceImpl {
@@ -27,6 +29,23 @@ pub struct ViewServiceImpl {
 impl ViewServiceImpl {
     pub(crate) fn new(state: Arc<CoreState>) -> Self {
         Self { state }
+    }
+
+    async fn items(
+        &self,
+        profile: &ProfileRecord,
+        ids: &[Uuid],
+    ) -> Result<Vec<CanonicalMedia>, ConnectError> {
+        let rows: Vec<PresentedMedia> = self
+            .state
+            .store
+            .display_media(profile, ids)
+            .await
+            .map_err(|_| ConnectError::internal("cannot load view items"))?;
+        Ok(rows
+            .into_iter()
+            .map(|(m, l)| media_to_proto(&m, profile.profile_id, l.as_ref()))
+            .collect())
     }
 }
 
@@ -39,75 +58,68 @@ impl ViewService for ViewServiceImpl {
         let caller = require_caller(&self.state, &ctx).await?;
         let req = request.to_owned_message();
         let profile = require_owned_profile(&self.state, &caller, &req.profile_id).await?;
-        let placement = if req.placement.trim().is_empty() {
-            "home"
-        } else {
-            req.placement.trim()
+        let placement = match req.placement.trim() {
+            "" => "home",
+            id => id,
         };
-
-        let pres = self.state.presentation.read().await;
-        let Some(layout) = pres.layouts.get(placement) else {
-            return Ok(Response::new(GetLayoutResponse {
-                shelves: Vec::new(),
-                profile_customization_allowed: pres.shelf_policy.allow_profile_overrides,
-                ..Default::default()
-            }));
-        };
-
-        let dataset = self
-            .state
-            .store
-            .load_dataset_for_profile(profile.profile_id)
-            .await
-            .map_err(|e| ConnectError::internal(format!("failed loading view dataset: {e}")))?;
-
-        let rendered = evaluate_layout(
-            layout,
-            &pres.shelf_policy,
-            &profile.roles,
-            &pres.smart_views,
-            &dataset,
-            profile.profile_id,
-            (req.items_per_shelf > 0).then_some(req.items_per_shelf),
-        )
-        .map_err(|e| ConnectError::internal(format!("layout evaluation failed: {e}")))?;
-
-        let profile_lib = dataset.libraries.get(&profile.profile_id);
-        let shelves = rendered
-            .into_iter()
-            .map(|shelf| {
-                let items: Vec<_> = shelf
-                    .items
-                    .iter()
-                    .filter_map(|id| {
-                        let media = dataset.media.get(id)?;
-                        let entry = profile_lib.and_then(|l| l.get(id));
-                        Some(media_to_proto(media, profile.profile_id, entry))
-                    })
-                    .collect();
-                let count = items.len() as u64;
-                RenderedShelf {
-                    shelf_id: shelf.shelf_id,
-                    title: shelf.title,
-                    placement: shelf.placement,
-                    degraded: shelf.degraded,
-                    degradation_reason: shelf.degradation_reason,
-                    items,
-                    page: MessageField::some(PageResponse {
-                        next_page_token: String::new(),
-                        total_size: Some(count),
-                        ..Default::default()
-                    }),
-                    ..Default::default()
-                }
-            })
-            .collect();
-
-        Ok(Response::new(GetLayoutResponse {
-            shelves,
+        // Never hold the presentation lock over a remote provider call.
+        let pres = self.state.presentation.read().await.clone();
+        let mut selection = Selection::new(&self.state, &pres, &profile);
+        let mut response = GetLayoutResponse {
             profile_customization_allowed: pres.shelf_policy.allow_profile_overrides,
             ..Default::default()
-        }))
+        };
+        let Some(layout) = pres.layouts.get(placement) else {
+            return Ok(Response::new(response));
+        };
+        let mut rendered = BTreeMap::<&str, Vec<Uuid>>::new();
+        for shelf in &layout.shelves {
+            if !crate::state::shelf_visible(shelf, &profile.roles) {
+                continue;
+            }
+            let source = selection.source(&shelf.source)?;
+            let (mut ids, degraded) = selection.select(&source).await?;
+            if degraded && shelf.degraded_behavior == "hide" {
+                continue;
+            }
+            let excluded: HashSet<_> = shelf
+                .exclude_items_from_shelves
+                .iter()
+                .filter_map(|id| rendered.get(id.as_str()))
+                .flatten()
+                .copied()
+                .collect();
+            ids.retain(|id| !excluded.contains(id));
+            let cap = if req.items_per_shelf == 0 {
+                shelf.max_items
+            } else {
+                req.items_per_shelf.min(shelf.max_items)
+            };
+            ids.truncate(cap as usize);
+            if ids.is_empty() && shelf.empty_behavior == "hide" {
+                continue;
+            }
+            let items = self.items(&profile, &ids).await?;
+            rendered.insert(&shelf.id, ids);
+            response.shelves.push(RenderedShelf {
+                shelf_id: shelf.id.clone(),
+                title: shelf.title.clone(),
+                placement: placement.to_owned(),
+                degraded,
+                degradation_reason: if degraded {
+                    "Catalog refresh pending".into()
+                } else {
+                    String::new()
+                },
+                page: MessageField::some(PageResponse {
+                    total_size: Some(items.len() as u64),
+                    ..Default::default()
+                }),
+                items,
+                ..Default::default()
+            });
+        }
+        Ok(Response::new(response))
     }
 
     async fn evaluate_smart_view<'a>(
@@ -118,50 +130,41 @@ impl ViewService for ViewServiceImpl {
         let caller = require_caller(&self.state, &ctx).await?;
         let req = request.to_owned_message();
         let profile = require_owned_profile(&self.state, &caller, &req.profile_id).await?;
-
-        let pres = self.state.presentation.read().await;
-        let view = pres.smart_views.get(req.view_id.trim()).ok_or_else(|| {
-            ConnectError::not_found(format!("SmartView `{}` not found", req.view_id))
-        })?;
-
-        let dataset = self
-            .state
-            .store
-            .load_dataset_for_profile(profile.profile_id)
-            .await
-            .map_err(|e| ConnectError::internal(format!("failed loading view dataset: {e}")))?;
-
-        let evaluated =
-            evaluate_smart_view_in_memory(view, &dataset, profile.profile_id, &pres.smart_views)
-                .map_err(|e| ConnectError::internal(format!("SmartView evaluation failed: {e}")))?;
-
-        let profile_lib = dataset.libraries.get(&profile.profile_id);
-        let page_size = req
-            .page
-            .as_option()
-            .map(|p| p.page_size)
-            .filter(|&n| n > 0)
-            .unwrap_or(view.limit) as usize;
-
-        let items: Vec<_> = evaluated
-            .into_iter()
-            .take(page_size)
-            .filter_map(|row| {
-                let media = dataset.media.get(&row.canonical_id)?;
-                let entry = profile_lib.and_then(|l| l.get(&row.canonical_id));
-                Some(media_to_proto(media, profile.profile_id, entry))
-            })
-            .collect();
-        let total = items.len() as u64;
-
+        let pres = self.state.presentation.read().await.clone();
+        let view = pres
+            .smart_views
+            .get(req.view_id.trim())
+            .filter(|v| pres.view_visible(&v.id, &profile.roles))
+            .ok_or_else(|| ConnectError::not_found("SmartView not found"))?;
+        let offset = match req.page.page_token.as_str() {
+            "" => 0,
+            token => token
+                .parse::<usize>()
+                .ok()
+                .filter(|n| *n <= view.limit as usize)
+                .ok_or_else(|| ConnectError::invalid_argument("invalid view page token"))?,
+        };
+        let size = if req.page.page_size == 0 {
+            view.limit
+        } else {
+            req.page.page_size.min(view.limit)
+        } as usize;
+        let mut selection = Selection::new(&self.state, &pres, &profile);
+        let (ids, degraded) = selection.select(view).await?;
+        let end = (offset + size).min(ids.len());
+        let items = self.items(&profile, &ids[offset.min(end)..end]).await?;
         Ok(Response::new(EvaluateSmartViewResponse {
             view_id: view.id.clone(),
             title: view.title.clone(),
-            degraded: false,
+            degraded,
             items,
             page: MessageField::some(PageResponse {
-                next_page_token: String::new(),
-                total_size: Some(total),
+                next_page_token: if end < ids.len() {
+                    end.to_string()
+                } else {
+                    String::new()
+                },
+                total_size: Some(ids.len() as u64),
                 ..Default::default()
             }),
             ..Default::default()

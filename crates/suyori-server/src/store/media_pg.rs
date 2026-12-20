@@ -1,6 +1,7 @@
-//! PostgreSQL persistence (with unit-test memory mirror) for canonical media, episodes, and dataset loading.
+//! PostgreSQL persistence (with unit-test memory mirror) for canonical media, episodes, and view projection.
 
 mod dataset;
+pub(crate) use dataset::{CatalogMembers, PresentedMedia};
 mod rows;
 mod titles;
 
@@ -335,5 +336,28 @@ impl DataStore {
                     .collect())
             }
         }
+    }
+}
+
+impl DataStore {
+    /// Only real, completed episodes for the exact account being delivered.
+    /// A count does not determine season or episode numbering.
+    pub(crate) async fn tracker_episodes(
+        &self,
+        link: &super::StoredTrackerLink,
+        media: Uuid,
+    ) -> Result<Vec<CanonicalEpisode>, String> {
+        let pool = self.pg_pool().ok_or("a persistent store is required")?;
+        let rows=sqlx::query(
+            "SELECT e.* FROM watched_episodes w
+              JOIN canonical_episodes e USING (canonical_episode_id,canonical_media_id)
+              JOIN profile_tracker_links l ON l.profile_id=w.profile_id
+              JOIN profiles p ON p.profile_id=w.profile_id JOIN users u ON u.user_id=p.user_id
+             WHERE w.profile_id=$1 AND l.plugin_id=$2 AND l.aead_nonce=$3 AND w.canonical_media_id=$4
+               AND w.completed AND u.active AND e.season_number IS NOT NULL
+             ORDER BY e.season_number,e.episode_number,e.canonical_episode_id"
+        ).bind(link.profile_id).bind(&link.plugin_id).bind(&link.aead_nonce).bind(media)
+            .fetch_all(pool).await.map_err(|_|"cannot read episode history")?;
+        rows.iter().map(rows::episode_from_row).collect()
     }
 }

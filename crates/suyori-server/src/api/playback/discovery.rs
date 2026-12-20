@@ -24,6 +24,7 @@ pub(super) struct Refs {
     pub media: CanonicalRef,
     pub episode: Option<EpisodeRef>,
     indexer: CanonicalRef,
+    search_title: String,
 }
 
 impl Refs {
@@ -49,6 +50,7 @@ impl Refs {
         Self {
             media: canonical_ref_proto,
             indexer: indexer_ref_proto,
+            search_title: media.primary_title.trim().to_owned(),
             episode: episode.and_then(|e| episode_to_proto(e).episode_ref.into_option()),
         }
     }
@@ -60,6 +62,14 @@ pub(super) struct StorageMatch {
     pub supports_range: bool,
 }
 
+/// The payload handle is scoped to the returning indexer, even if another
+/// indexer uses the same local release ID.
+pub(super) struct ReleaseRoute {
+    pub source: String,
+    pub indexer: String,
+    pub candidate: ReleaseCandidate,
+}
+
 #[derive(Default)]
 pub(super) struct Candidates {
     pub inputs: Vec<CandidateInput>,
@@ -67,7 +77,7 @@ pub(super) struct Candidates {
     pub diagnostics: Vec<FallbackDecisionRecord>,
     pub acquisition_sources: HashSet<String>,
     pub storage: HashMap<String, StorageMatch>,
-    pub releases: HashMap<String, (String, ReleaseCandidate)>,
+    pub releases: HashMap<String, ReleaseRoute>,
 }
 
 pub(super) async fn discover(

@@ -50,11 +50,19 @@ class TrackerProvider(Providers):
         if "MediaListCollection" in query:
             source.poll_times.append(time.monotonic())
             source.polls += 1
-            entries = [source.entry] if source.entry else []
+            if source.partial:
+                return answer("MediaListCollection", {"lists": []})
+            entries = [{"repeat": 0, "private": False, **source.entry}] if source.entry else []
             if source.hold_page:
                 source.page_started.set()
                 source.release_page.wait(timeout=7)
-            return answer("MediaListCollection", {"hasNextChunk": False, "lists": [{"entries": entries}]})
+            return answer(
+                "MediaListCollection",
+                {
+                    "hasNextChunk": False,
+                    "lists": [{"name": "Watching", "isCustomList": False, "entries": entries}],
+                },
+            )
         if "SaveMediaListEntry" in query and params["mediaId"] == 101:
             if source.reject:
                 source.failures += 1
@@ -64,11 +72,19 @@ class TrackerProvider(Providers):
                 source.release.wait(timeout=10)
             source.saved.append(params)
             source.entry = {
+                "private": False,
+                "repeat": 0,
                 **(source.entry or {}),
                 **params,
                 "id": 987,
                 "updatedAt": int(time.time()),
             }
+            if "scoreRaw" in params:
+                source.entry["score"] = params["scoreRaw"]
+            if "customLists" in params:
+                source.entry["customLists"] = [
+                    {"name": name, "enabled": True} for name in params["customLists"]
+                ]
             return answer("SaveMediaListEntry", source.entry)
         if "LookupEntry" in query and params["mediaId"] == 101:
             return answer("MediaList", {"id": 987} if source.entry else None)
@@ -92,7 +108,7 @@ class Provider(ThreadingHTTPServer):
         self.reject = self.offline = self.block = False
         self.entered = threading.Event()
         self.release = threading.Event()
-        self.hold_page = False
+        self.partial = self.hold_page = False
         self.page_started = threading.Event()
         self.release_page = threading.Event()
         self.saved = []

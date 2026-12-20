@@ -86,9 +86,12 @@ pub(super) async fn open(
             ..Default::default()
         });
     }
-    let (plugin, candidate) = candidates.releases.get(key).ok_or(())?;
+    let route = candidates.releases.get(key).ok_or(())?;
+    let plugin = &route.source;
+    let (candidate, raw_payload) = super::payload::materialize(state, route).await?;
     let request = ResolveStreamRequest {
-        candidate: Some(candidate.clone()).into(),
+        candidate: Some(candidate).into(),
+        raw_payload,
         episode: refs.episode.clone().into(),
         allow_uncached: !ranking.cached_only,
         prefer_direct_redirect: delivery.prefer_direct_redirect,
