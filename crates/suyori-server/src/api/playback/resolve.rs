@@ -8,17 +8,15 @@ mod tests;
 use std::sync::Arc;
 use suyori_contracts::connectrpc::{ConnectError, RequestContext, Response, ServiceResult};
 use suyori_contracts::suyori::api::v1::{ResolvePlaybackRequest, ResolvePlaybackResponse};
-use suyori_domain::playback::{
-    DeliveryMode, FallbackDecisionRecord, FallbackTraceRecord, rank_candidates,
-};
+use suyori_domain::playback::{DeliveryMode, FallbackDecisionRecord, FallbackTraceRecord};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::super::conversions::{proto_ts_to_offset, trace_to_proto};
 use super::cleanup::PendingPlayback;
-use super::discovery::{Refs, discover};
 use super::enrichment::enrich;
-use super::helpers::{parse_uuid, resolve_target_episode};
+use super::selection::{Selection, Target};
+
 use crate::auth_ctx::{require_caller, require_owned_profile};
 use crate::state::CoreState;
 use crate::store::playback_pg::PlaybackContext;
@@ -78,26 +76,23 @@ pub(super) async fn resolve_playback_impl(
 ) -> ServiceResult<ResolvePlaybackResponse> {
     let caller = require_caller(state, &ctx).await?;
     let profile = require_owned_profile(state, &caller, &req.profile_id).await?;
-    let media_id = parse_uuid(&req.canonical_media_id, "canonical_media_id")?;
-    let media = state
-        .store
-        .get_media(media_id)
-        .await
-        .map_err(|_| ConnectError::internal("media lookup failed"))?
-        .ok_or_else(|| ConnectError::not_found("canonical media not found"))?;
-    let episodes = state
-        .store
-        .list_episodes(media_id)
-        .await
-        .map_err(|_| ConnectError::internal("episode lookup failed"))?;
-    let episode = resolve_target_episode(&req.canonical_episode_id, &episodes)?;
+    if req.acquire_uncached
+        || req.acquisition_session_id.is_some()
+        || !req.exclude_option_ids.is_empty()
+    {
+        return Err(ConnectError::unimplemented(
+            "asynchronous acquisition and client exclusions are unavailable",
+        ));
+    }
+    let target = Target::load(state, &req.canonical_media_id, &req.canonical_episode_id).await?;
+    let media_id = target.media.canonical_id;
     let trace_store = Trace {
         state,
         profile: profile.profile_id,
         media: media_id,
     };
     let capabilities = req.client.into_option().unwrap_or_default();
-    let client = options::profile(&capabilities);
+
     let policy = match options::policy(state, &ctx, &profile, &capabilities) {
         Ok(policy) => policy,
         Err(error) => {
@@ -108,40 +103,21 @@ pub(super) async fn resolve_playback_impl(
     };
 
     state.metrics.playback_resolutions_total.inc();
-    let refs = Refs::new(&media, episode.as_ref());
-    let mut candidates = discover(
-        state,
-        &media,
-        &episodes,
-        episode.as_ref(),
-        &refs,
-        &policy.ranking,
-    )
-    .await;
-    let (ranked, mut decisions) = rank_candidates(
-        &candidates.inputs,
-        &candidates.signals,
-        &policy.ranking,
-        &client,
-        &policy.delivery,
-    );
-    decisions.splice(0..0, std::mem::take(&mut candidates.diagnostics));
-    decisions.insert(
-        0,
-        FallbackDecisionRecord {
-            step: "playback_policy".into(),
-            candidate_id: String::new(),
-            outcome: "applied".into(),
-            reason: format!(
-                "client_variant={}, cached_only={}, remux={}, audio={}, video={}",
-                policy.variant_id.as_deref().unwrap_or("none"),
-                policy.ranking.cached_only,
-                policy.delivery.allow_lossless_remux,
-                policy.delivery.allow_audio_transcode,
-                policy.delivery.allow_video_transcode
-            ),
-        },
-    );
+    let Selection {
+        candidates,
+        refs,
+        client,
+        ranked,
+        mut decisions,
+    } = target
+        .select(
+            state,
+            &profile,
+            &capabilities,
+            &policy,
+            req.bypass_discovery_cache,
+        )
+        .await;
     if ranked.is_empty() {
         return trace_store.failure(decisions, "", "no eligible candidates",
             ConnectError::not_found("no playable media candidates matched ranking guardrails for this title/episode")).await;
@@ -229,7 +205,7 @@ pub(super) async fn resolve_playback_impl(
         response
             .selected_option_id
             .clone_from(&chosen.candidate.candidate_id);
-        response.alternative_options = options::choices(&ranked);
+        response.alternative_options = options::choices(&ranked, &candidates);
         response.fallback_options = response
             .alternative_options
             .iter()
@@ -252,7 +228,7 @@ pub(super) async fn resolve_playback_impl(
         // alone never publishes activity (including preloads and HTTP HEAD).
         pending.resources.context = Some(PlaybackContext {
             media: media_id,
-            episode: episode.as_ref().map(|e| e.canonical_episode_id),
+            episode: target.episode.as_ref().map(|e| e.canonical_episode_id),
             variant_id: policy.variant_id,
         });
         pending.register(expires).await?;

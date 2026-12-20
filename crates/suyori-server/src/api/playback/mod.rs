@@ -12,6 +12,7 @@ mod options;
 mod payload;
 mod prewarm;
 mod resolve;
+mod selection;
 mod session;
 mod source;
 mod transform;
@@ -20,9 +21,11 @@ use std::sync::Arc;
 
 use suyori_contracts::connectrpc::{Encodable, RequestContext, ServiceRequest, ServiceResult};
 use suyori_contracts::suyori::api::v1::{
-    FetchSubtitleRequest, FetchSubtitleResponse, PlaybackService, ReportPlaybackProgressRequest,
-    ReportPlaybackProgressResponse, ResolvePlaybackRequest, ResolvePlaybackResponse,
-    StopPlaybackSessionRequest, StopPlaybackSessionResponse,
+    FetchSubtitleRequest, FetchSubtitleResponse, ListPlaybackOptionsRequest,
+    ListPlaybackOptionsResponse, PlaybackService, ReportPlaybackFailureRequest,
+    ReportPlaybackFailureResponse, ReportPlaybackProgressRequest, ReportPlaybackProgressResponse,
+    ResolvePlaybackRequest, ResolvePlaybackResponse, StopPlaybackSessionRequest,
+    StopPlaybackSessionResponse,
 };
 
 use crate::state::CoreState;
@@ -39,6 +42,25 @@ impl PlaybackServiceImpl {
 }
 
 impl PlaybackService for PlaybackServiceImpl {
+    async fn list_playback_options<'a>(
+        &'a self,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, ListPlaybackOptionsRequest>,
+    ) -> ServiceResult<impl Encodable<ListPlaybackOptionsResponse> + Send + use<'a>> {
+        selection::list(&self.state, ctx, request.to_owned_message()).await
+    }
+
+    async fn report_playback_failure<'a>(
+        &'a self,
+        _: RequestContext,
+        _: ServiceRequest<'_, ReportPlaybackFailureRequest>,
+    ) -> ServiceResult<impl Encodable<ReportPlaybackFailureResponse> + Send + use<'a>> {
+        use suyori_contracts::connectrpc::{ConnectError, Response};
+        Err::<Response<ReportPlaybackFailureResponse>, _>(ConnectError::unimplemented(
+            "client failover is unavailable",
+        ))
+    }
+
     async fn resolve_playback<'a>(
         &'a self,
         ctx: RequestContext,

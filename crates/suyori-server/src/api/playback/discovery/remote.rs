@@ -1,19 +1,24 @@
-//! Indexers use separate identifier namespaces. Keep availability and intelligence
-//! comparisons within one indexer, then rank all eligible source pairs together.
-
-use super::super::helpers::{option_id, protocol_name, safe_label};
-use super::{Candidates, Refs, ReleaseRoute, allows};
-use crate::registry::PluginRegistry;
+//! Search concurrently, merge identities, then check each source and analyst
+//! once per batch. Arrival order must never decide provenance or score.
+use super::super::helpers::{protocol_name, safe_label};
+use super::batch;
+use super::merge::{self, Release};
+use super::{Candidates, Refs, ReleaseRoute};
+use crate::registry::{PluginCallError, PluginRegistry};
 use crate::state::CoreState;
-use std::collections::{HashMap, HashSet};
+use futures_util::{StreamExt, stream};
+use std::collections::HashMap;
 use suyori_config::RankingProfileConfig;
-use suyori_contracts::buffa::MessageField;
+use suyori_contracts::suyori::common::v1::{CacheProgress, CacheState};
 use suyori_contracts::suyori::plugin::v1::{
-    AnalyzeCandidatesRequest, AvailabilityState, CheckAvailabilityRequest,
-    GetSourceCapabilitiesRequest, IndexerPluginServiceClient, ReleaseCandidate,
-    ReleaseIntelligencePluginServiceClient, SearchByIdsRequest, SourcePluginServiceClient,
+    AnalyzeCandidatesRequest, AvailabilityState, CandidateAvailability, CandidateSignal,
+    CheckAvailabilityRequest, GetSourceCapabilitiesRequest, IndexerPluginServiceClient,
+    ReleaseCandidate, ReleaseIntelligencePluginServiceClient, SearchByIdsRequest,
+    SourcePluginServiceClient,
 };
 use suyori_domain::playback::{CandidateAvailabilityState, CandidateInput, IntelSignal};
+
+const FAN_OUT: usize = 8;
 
 pub(in crate::api::playback) async fn remote(
     state: &CoreState,
@@ -30,231 +35,290 @@ pub(in crate::api::playback) async fn remote(
     {
         return results;
     }
-    for indexer in state.plugins.by_category("indexer") {
-        let pid = indexer.config.id.clone();
-        let media_ref = refs.indexer.clone();
-        let ep_clone = refs.episode.clone();
-        if let Ok(mut found) = state
-            .plugins
-            .execute_guarded(&pid, |cfg| async move {
-                let http = PluginRegistry::http_client_for(&cfg)?;
-                let client = IndexerPluginServiceClient::new(http, cfg);
-                let resp = client
-                    .search_by_ids(SearchByIdsRequest {
-                        media: MessageField::some(media_ref),
-                        search_title: refs.search_title.clone(),
-                        episode: ep_clone.map(MessageField::some).unwrap_or_default(),
-                        include_season_packs: true,
-                        max_results: 50,
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|_| "indexer search failed".to_string())?;
-                Ok(resp.into_view().to_owned_message().candidates)
-            })
-            .await
-        {
-            let mut seen = HashSet::new();
-            found.retain(|c| {
-                let eligible = !c.candidate_id.trim().is_empty()
-                    && allows(ranking, protocol_name(c.protocol))
-                    && ranking
-                        .max_size_bytes
-                        .is_none_or(|limit| c.size_bytes > 0 && c.size_bytes <= limit)
-                    && seen.insert(c.candidate_id.clone());
-                if !eligible {
-                    results.reject(
-                        "guardrail",
-                        &option_id("indexer", &pid, &c.candidate_id),
-                        "protocol, size or candidate identity rejected",
-                    );
-                }
-                eligible
-            });
-            if !found.is_empty() {
-                add_releases(state, refs, &pid, found, prewarm, &mut results).await;
-            }
-        } else {
-            results.reject("indexer_search", &pid, "indexer unavailable");
+
+    let plugins = &state.plugins;
+    let mut searches = stream::iter(plugins.by_category("indexer"))
+        .map(|plugin| async move {
+            let pid = &plugin.config.id;
+            let timeout = ranking
+                .indexer_budgets
+                .get(pid)
+                .map(|budget| budget.timeout_ms);
+            let found = plugins
+                .search_guarded(pid, timeout, |cfg| async move {
+                    let http = PluginRegistry::http_client_for(&cfg)?;
+                    let client = IndexerPluginServiceClient::new(http, cfg);
+                    let resp = client
+                        .search_by_ids(SearchByIdsRequest {
+                            media: Some(refs.indexer.clone()).into(),
+                            search_title: refs.search_title.clone(),
+                            episode: refs.episode.clone().into(),
+                            include_season_packs: true,
+                            max_results: 50,
+                            ..Default::default()
+                        })
+                        .await
+                        .map_err(|_| "indexer search failed".to_string())?;
+                    Ok(resp.into_view().to_owned_message().candidates)
+                })
+                .await;
+            (pid.clone(), found)
+        })
+        .buffer_unordered(FAN_OUT)
+        .collect::<Vec<_>>()
+        .await;
+    searches.sort_by(|a, b| a.0.cmp(&b.0));
+    let mut found = Vec::new();
+    for (id, items) in searches {
+        match items {
+            Ok(items) => found.push((id, items)),
+            Err(_) => results.reject("indexer_search", &id, "indexer unavailable"),
         }
+    }
+    let releases = merge::merge(found, ranking, &mut results);
+    if releases.is_empty() {
+        return results;
+    }
+    let candidates = merge::availability(&releases);
+    let budget = batch::budget(refs);
+    let mut offset = 0;
+    while offset < candidates.len() {
+        let count = batch::count(&candidates[offset..], budget);
+        if count == 0 {
+            results.reject(
+                "guardrail",
+                &releases[offset].option("indexer"),
+                "candidate exceeds plugin request limit",
+            );
+            offset += 1;
+            continue;
+        }
+        let end = offset + count;
+        observe(
+            plugins,
+            refs,
+            &candidates[offset..end],
+            &releases[offset..end],
+            prewarm,
+            &mut results,
+        )
+        .await;
+        offset = end;
     }
     results
 }
 
-async fn add_releases(
-    state: &CoreState,
+async fn observe(
+    plugins: &PluginRegistry,
     refs: &Refs,
-    indexer: &str,
-    indexed_candidates: Vec<ReleaseCandidate>,
+    input: &[ReleaseCandidate],
+    releases: &[Release],
     prewarm: bool,
     results: &mut Candidates,
 ) {
-    let mut release_candidates = HashMap::new();
-    for source_plugin in state.plugins.by_category("source") {
-        let spid = source_plugin.config.id.clone();
-        let mut cands_clone = for_analysis(&indexed_candidates);
-        let ep_clone = refs.episode.clone();
-        if let Ok((avails, acquire)) = state
-            .plugins
-            .execute_guarded(&spid, |cfg| async move {
-                let http = PluginRegistry::http_client_for(&cfg)?;
-                let client = SourcePluginServiceClient::new(http, cfg);
-                let mut acquire = false;
-                if prewarm {
-                    let caps = client
-                        .get_source_capabilities(GetSourceCapabilitiesRequest::default())
+    let sources = stream::iter(plugins.by_category("source"))
+        .map(|plugin| async move {
+            let id = &plugin.config.id;
+            let result = check(plugins, id, refs, input, prewarm).await;
+            (id.clone(), result)
+        })
+        .buffer_unordered(FAN_OUT)
+        .collect::<Vec<_>>();
+    let analysts = stream::iter(plugins.by_category("release_intelligence"))
+        .map(|plugin| async move {
+            let id = &plugin.config.id;
+            let result = plugins
+                .execute_guarded(id, |cfg| async move {
+                    let http = PluginRegistry::http_client_for(&cfg)?;
+                    let client = ReleaseIntelligencePluginServiceClient::new(http, cfg);
+                    let resp = client
+                        .analyze_candidates(AnalyzeCandidatesRequest {
+                            media: Some(refs.media.clone()).into(),
+                            episode: refs.episode.clone().into(),
+                            candidates: batch::analysis(input),
+                            ..Default::default()
+                        })
                         .await
-                        .map_err(|_| "source capability query failed".to_owned())?
-                        .into_view()
-                        .to_owned_message()
-                        .capabilities;
-                    if !caps.supports_prewarm {
-                        return Ok((Vec::new(), false));
-                    }
-                    acquire = caps.supports_uncached_acquisition;
-                    cands_clone.retain(|c| caps.supported_protocols.contains(&c.protocol));
-                    if cands_clone.is_empty() {
-                        return Ok((Vec::new(), false));
-                    }
-                }
-                let allowed: HashSet<_> =
-                    cands_clone.iter().map(|c| c.candidate_id.clone()).collect();
-                let resp = client
-                    .check_availability(CheckAvailabilityRequest {
-                        candidates: cands_clone,
-                        episode: ep_clone.map(MessageField::some).unwrap_or_default(),
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|_| "source availability failed".to_string())?;
-                let mut items = resp.into_view().to_owned_message().items;
-                items.retain(|item| allowed.contains(&item.candidate_id));
-                Ok((items, acquire))
-            })
-            .await
-        {
-            if acquire {
-                results.acquisition_sources.insert(spid.clone());
-            }
-            let avail_map: HashMap<String, AvailabilityState> = avails
-                .into_iter()
-                .map(|a| {
-                    (
-                        a.candidate_id,
-                        a.state
-                            .as_known()
-                            .unwrap_or(AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE),
-                    )
+                        .map_err(|_| "release intelligence failed".to_string())?;
+                    Ok(resp.into_view().to_owned_message().signals)
                 })
-                .collect();
-            for cand in &indexed_candidates {
-                let state_enum = avail_map
-                    .get(&cand.candidate_id)
-                    .copied()
-                    .unwrap_or(AvailabilityState::AVAILABILITY_STATE_UNAVAILABLE);
-                let mapped_avail = match state_enum {
-                    AvailabilityState::AVAILABILITY_STATE_INSTANT_CACHED => {
-                        CandidateAvailabilityState::InstantCached
-                    }
-                    AvailabilityState::AVAILABILITY_STATE_ON_DEMAND_STREAMABLE => {
-                        CandidateAvailabilityState::OnDemandStreamable
-                    }
-                    AvailabilityState::AVAILABILITY_STATE_UNCACHED_DOWNLOAD_REQUIRED
-                        if !prewarm || acquire =>
-                    {
-                        CandidateAvailabilityState::UncachedDownloadRequired
-                    }
-                    _ => CandidateAvailabilityState::Unavailable,
-                };
-                let key = option_id(&format!("source:{indexer}"), &spid, &cand.candidate_id);
-                results.inputs.push(CandidateInput {
-                    candidate_id: key.clone(),
-                    title: safe_label(&cand.title),
-                    protocol: protocol_name(cand.protocol).into(),
-                    size_bytes: cand.size_bytes,
-                    availability: mapped_avail,
-                    source_plugin_id: spid.clone(),
-                });
-                release_candidates.insert(
-                    key,
-                    ReleaseRoute {
-                        source: spid.clone(),
-                        indexer: indexer.to_owned(),
-                        candidate: cand.clone(),
-                    },
-                );
+                .await;
+            (id.clone(), result)
+        })
+        .buffer_unordered(FAN_OUT)
+        .collect::<Vec<_>>();
+    let (mut checked, mut analyzed) = tokio::join!(sources, analysts);
+    checked.sort_by(|a, b| a.0.cmp(&b.0));
+    analyzed.sort_by(|a, b| a.0.cmp(&b.0));
+
+    let mut signals: HashMap<String, Vec<CandidateSignal>> = HashMap::new();
+    for (id, response) in analyzed {
+        match response {
+            Ok(items) => {
+                for signal in items {
+                    signals
+                        .entry(signal.candidate_id.clone())
+                        .or_default()
+                        .push(signal);
+                }
             }
-        } else {
+            Err(_) => results.reject(
+                "release_intelligence",
+                &id,
+                "intelligence plugin unavailable",
+            ),
+        }
+    }
+    for (source, response) in checked {
+        let Ok((availability, acquire)) = response else {
             results.reject(
                 "check_availability",
-                &spid,
+                &source,
                 "source availability unavailable",
             );
+            continue;
+        };
+        if acquire {
+            results.acquisition_sources.insert(source.clone());
         }
-    }
-
-    // Intelligence signals refer to IDs within this indexer only.
-    for intel in state.plugins.by_category("release_intelligence") {
-        let ipid = intel.config.id.clone();
-        let cands_clone = for_analysis(&indexed_candidates);
-        let media_ref = refs.media.clone();
-        let ep_clone = refs.episode.clone();
-        if let Ok(sigs) = state
-            .plugins
-            .execute_guarded(&ipid, |cfg| async move {
-                let http = PluginRegistry::http_client_for(&cfg)?;
-                let client = ReleaseIntelligencePluginServiceClient::new(http, cfg);
-                let resp = client
-                    .analyze_candidates(AnalyzeCandidatesRequest {
-                        media: MessageField::some(media_ref),
-                        episode: ep_clone.map(MessageField::some).unwrap_or_default(),
-                        candidates: cands_clone,
-                        ..Default::default()
-                    })
-                    .await
-                    .map_err(|_| "release intelligence failed".to_string())?;
-                Ok(resp.into_view().to_owned_message().signals)
-            })
-            .await
-        {
-            for s in sigs {
-                for (key, route) in &release_candidates {
-                    if route.candidate.candidate_id == s.candidate_id {
-                        results.signals.push(IntelSignal {
-                            pack_id: s.metadata.get("pack_id").cloned(),
-                            candidate_id: key.clone(),
-                            signal_key: s.signal_key.clone(),
-                            score_delta_hint: s.score_delta_hint,
-                            badges: s
-                                .badges
-                                .iter()
-                                .map(|b| safe_label(b))
-                                .filter(|b| !b.is_empty())
-                                .collect(),
-                        });
-                    }
+        let mut by_id: HashMap<_, _> = availability
+            .into_iter()
+            .map(|a| (a.candidate_id.clone(), a))
+            .collect();
+        for (candidate, release) in input.iter().zip(releases) {
+            let Some(item) = by_id.remove(&candidate.candidate_id) else {
+                continue;
+            };
+            let state = match item.state.as_known() {
+                Some(AvailabilityState::AVAILABILITY_STATE_INSTANT_CACHED) => {
+                    CandidateAvailabilityState::InstantCached
                 }
-            }
-        } else {
-            results.reject(
-                "release_intelligence",
-                &ipid,
-                "intelligence plugin unavailable",
+                Some(AvailabilityState::AVAILABILITY_STATE_ON_DEMAND_STREAMABLE) => {
+                    CandidateAvailabilityState::OnDemandStreamable
+                }
+                Some(AvailabilityState::AVAILABILITY_STATE_UNCACHED_DOWNLOAD_REQUIRED)
+                    if !prewarm || acquire =>
+                {
+                    CandidateAvailabilityState::UncachedDownloadRequired
+                }
+                _ => CandidateAvailabilityState::Unavailable,
+            };
+            let hints = signals
+                .get(&candidate.candidate_id)
+                .map(Vec::as_slice)
+                .unwrap_or_default();
+            results.add(
+                &source,
+                release,
+                state,
+                hints,
+                item.cache_progress.into_option(),
             );
         }
     }
-    results.releases.extend(release_candidates);
 }
 
-/// These handles belong exclusively to the originating indexer. Neither
-/// availability checks nor release analysis need an upstream download URI.
-fn for_analysis(candidates: &[ReleaseCandidate]) -> Vec<ReleaseCandidate> {
-    use suyori_contracts::suyori::plugin::v1::ReleaseProtocol;
-    let mut visible = candidates.to_vec();
-    for candidate in &mut visible {
-        if candidate.protocol.as_known() != Some(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT) {
-            candidate.payload_uri.clear();
+async fn check(
+    plugins: &PluginRegistry,
+    source: &str,
+    refs: &Refs,
+    batch: &[ReleaseCandidate],
+    prewarm: bool,
+) -> Result<(Vec<CandidateAvailability>, bool), PluginCallError> {
+    plugins
+        .execute_guarded(source, |cfg| async move {
+            let http = PluginRegistry::http_client_for(&cfg)?;
+            let client = SourcePluginServiceClient::new(http, cfg);
+            let mut candidates = batch.to_vec();
+            let mut acquire = false;
+            if prewarm {
+                let caps = client
+                    .get_source_capabilities(GetSourceCapabilitiesRequest::default())
+                    .await
+                    .map_err(|_| "source capability query failed".to_owned())?
+                    .into_view()
+                    .to_owned_message()
+                    .capabilities;
+                if !caps.supports_prewarm {
+                    return Ok((Vec::new(), false));
+                }
+                acquire = caps.supports_uncached_acquisition;
+                candidates.retain(|c| caps.supported_protocols.contains(&c.protocol));
+                if candidates.is_empty() {
+                    return Ok((Vec::new(), false));
+                }
+            }
+            let resp = client
+                .check_availability(CheckAvailabilityRequest {
+                    candidates,
+                    episode: refs.episode.clone().into(),
+                    ..Default::default()
+                })
+                .await
+                .map_err(|_| "source availability failed".to_string())?;
+            Ok((resp.into_view().to_owned_message().items, acquire))
+        })
+        .await
+}
+
+impl Candidates {
+    fn add(
+        &mut self,
+        source: &str,
+        release: &Release,
+        availability: CandidateAvailabilityState,
+        signals: &[CandidateSignal],
+        progress: Option<CacheProgress>,
+    ) {
+        let key = release.option(source);
+        let candidate = &release.candidate;
+        self.inputs.push(CandidateInput {
+            candidate_id: key.clone(),
+            title: safe_label(&candidate.title),
+            protocol: protocol_name(candidate.protocol).into(),
+            size_bytes: candidate.size_bytes,
+            availability,
+            source_plugin_id: source.to_owned(),
+        });
+        for signal in signals {
+            self.signals.push(IntelSignal {
+                pack_id: signal.metadata.get("pack_id").cloned(),
+                candidate_id: key.clone(),
+                signal_key: signal.signal_key.clone(),
+                score_delta_hint: signal.score_delta_hint,
+                badges: signal
+                    .badges
+                    .iter()
+                    .map(|b| safe_label(b))
+                    .filter(|b| !b.is_empty())
+                    .collect(),
+            });
         }
+        if let Some(hint) = progress.filter(valid_progress) {
+            self.progress.insert(key.clone(), hint);
+        }
+        self.releases.insert(
+            key,
+            ReleaseRoute {
+                source: source.to_owned(),
+                indexer: release.indexer.clone(),
+                candidate: candidate.clone(),
+            },
+        );
     }
-    visible
+}
+
+fn valid_progress(progress: &CacheProgress) -> bool {
+    if progress.progress_percent.is_some_and(|p| p > 100) {
+        return false;
+    }
+    match progress.state.as_known() {
+        Some(CacheState::CACHE_STATE_QUEUED | CacheState::CACHE_STATE_CACHING) => {
+            progress.retry_after_seconds > 0
+        }
+        Some(CacheState::CACHE_STATE_READY | CacheState::CACHE_STATE_FAILED) => {
+            progress.retry_after_seconds == 0
+        }
+        _ => false,
+    }
 }

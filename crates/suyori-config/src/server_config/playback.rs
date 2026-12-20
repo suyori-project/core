@@ -4,6 +4,17 @@ use super::{ConfigError, ServerConfig, default_true};
 use serde::{Deserialize, Serialize};
 use std::collections::{BTreeMap, BTreeSet};
 
+/// Per-profile search deadline. The plugin deadline still applies.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize)]
+pub struct IndexerBudget {
+    /// Maximum search duration in milliseconds.
+    pub timeout_ms: u64,
+}
+
+const fn default_discovery_ttl() -> u64 {
+    180
+}
+
 /// Release ranking and acquisition guardrails.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct RankingProfileConfig {
@@ -13,6 +24,12 @@ pub struct RankingProfileConfig {
     /// Optional maximum release size in bytes.
     #[serde(default)]
     pub max_size_bytes: Option<u64>,
+    /// Fresh discovery lifetime in seconds. Zero disables reuse.
+    #[serde(default = "default_discovery_ttl")]
+    pub discovery_cache_ttl_seconds: u64,
+    /// Optional stricter per-indexer search deadlines.
+    #[serde(default)]
+    pub indexer_budgets: BTreeMap<String, IndexerBudget>,
     /// Permitted release protocols.
     #[serde(default)]
     pub allowed_protocols: Vec<String>,
@@ -29,6 +46,8 @@ impl Default for RankingProfileConfig {
         Self {
             cached_only: true,
             max_size_bytes: None,
+            discovery_cache_ttl_seconds: default_discovery_ttl(),
+            indexer_budgets: BTreeMap::new(),
             allowed_protocols: Vec::new(),
             rule_packs: Vec::new(),
             signal_weights: BTreeMap::new(),
@@ -132,6 +151,21 @@ pub struct ClientConditions {
 
 impl ServerConfig {
     pub(super) fn validate_playback(&self) -> Result<(), ConfigError> {
+        for ranking in self.ranking_profiles.values() {
+            for id in ranking.indexer_budgets.keys() {
+                if !self.plugins.iter().any(|plugin| {
+                    plugin.id == *id
+                        && plugin
+                            .categories
+                            .iter()
+                            .any(|category| category == "indexer")
+                }) {
+                    return Err(ConfigError::InvalidPlaybackBinding(format!(
+                        "unknown indexer `{id}`"
+                    )));
+                }
+            }
+        }
         let validate = |rank: &Option<String>, delivery: &Option<String>| {
             if let Some(id) = rank
                 && !self.ranking_profiles.contains_key(id)

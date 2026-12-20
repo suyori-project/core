@@ -144,6 +144,13 @@ fn restrict_ranking(
     limits: &RankingProfileConfig,
 ) -> Result<(), DomainError> {
     choice.cached_only |= limits.cached_only;
+    choice.discovery_cache_ttl_seconds = choice
+        .discovery_cache_ttl_seconds
+        .min(limits.discovery_cache_ttl_seconds);
+    for (id, budget) in &limits.indexer_budgets {
+        let selected = choice.indexer_budgets.entry(id.clone()).or_insert(*budget);
+        selected.timeout_ms = selected.timeout_ms.min(budget.timeout_ms);
+    }
     if let Some(cap) = limits.max_size_bytes {
         choice.max_size_bytes = Some(choice.max_size_bytes.map_or(cap, |n| n.min(cap)));
     }

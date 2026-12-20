@@ -50,12 +50,14 @@ class Origin(Providers):
 
 
 @contextmanager
-def catalog(stack, origin):
+def catalog(stack, origin, *, parallel=False):
     # Only the test process sees the control directory. No secrets enter process arguments.
     d = stack.root / "catalog"
     d.mkdir()
     (d / "origin").write_text(origin)
-    (d / "mode").write_text("ok")
+    if parallel:
+        (d / "parallel").touch()
+    (d / "mode").write_text("parallel" if parallel else "ok")
     (d / "events").touch()
     stack.catalog = d
     process = subprocess.Popen(
@@ -63,9 +65,10 @@ def catalog(stack, origin):
         env={**os.environ, "SUYORI_TEST_PLAYBACK_DIR": str(d)},
     )
     try:
-        wait_for(lambda: process.poll() is not None or (d / "address").exists(), timeout=1200)
+        expected = ["alpha", "bravo", "slow", "source", "analyst"] if parallel else ["address"]
+        wait_for(lambda: process.poll() is not None or all((d / name).exists() for name in expected), timeout=1200)
         assert process.poll() is None, "test plugin startup failed"
-        yield (d / "address").read_text()
+        yield {name: (d / name).read_text() for name in expected} if parallel else (d / "address").read_text()
     finally:
         (d / "hold").unlink(missing_ok=True)
         (d / "stop").touch()

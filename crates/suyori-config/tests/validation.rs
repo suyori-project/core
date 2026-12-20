@@ -153,3 +153,43 @@ fn playback_bindings_must_refer_to_known_policies_and_unique_variants() {
         assert!(ServerConfig::from_yaml_str(&format!("{SAMPLE_CONFIG}\n{bad}")).is_err());
     }
 }
+
+#[test]
+fn discovery_budgets_require_configured_indexers_and_bounded_deadlines() {
+    let raw = format!(
+        "{SAMPLE_CONFIG}
+  - id: primary
+    categories: [indexer]
+    endpoint: http://indexer:50051
+ranking_profiles:
+  default:
+    indexer_budgets:
+      primary:
+        timeout_ms: 750
+  fresh:
+    discovery_cache_ttl_seconds: 0
+"
+    );
+    let config = ServerConfig::from_yaml_str(&raw).unwrap().config;
+    assert_eq!(
+        config.ranking_profiles["default"].discovery_cache_ttl_seconds,
+        180
+    );
+    assert_eq!(
+        config.ranking_profiles["fresh"].discovery_cache_ttl_seconds,
+        0
+    );
+    assert_eq!(
+        config.ranking_profiles["default"].indexer_budgets["primary"].timeout_ms,
+        750
+    );
+    for invalid in [
+        raw.replace("750", "99"),
+        raw.replace("750", "120001"),
+        raw.replace("primary:", "missing:"),
+        raw.replace("primary:", "identity_oidc:"),
+        raw.replace("seconds: 0", "seconds: 3601"),
+    ] {
+        assert!(ServerConfig::from_yaml_str(&invalid).is_err());
+    }
+}

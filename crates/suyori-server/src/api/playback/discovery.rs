@@ -1,8 +1,12 @@
 //! Storage and source discovery. Signed URLs are requested only for the selected item.
+mod batch;
+mod cache;
 mod matcher;
+mod merge;
 mod remote;
 mod storage;
 pub(super) use remote::remote;
+use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
 pub(super) use storage::Intent;
 use suyori_config::RankingProfileConfig;
@@ -11,7 +15,9 @@ use crate::api::conversions::episode_to_proto;
 use crate::ops::to_proto_domain;
 use crate::state::CoreState;
 use suyori_contracts::buffa::EnumValue;
-use suyori_contracts::suyori::common::v1::{CanonicalRef, EpisodeRef, ExternalId};
+use suyori_contracts::suyori::common::v1::{
+    CacheProgress, CanonicalRef, ClientCapabilities, EpisodeRef, ExternalId,
+};
 use suyori_contracts::suyori::plugin::v1::{ReleaseCandidate, StorageItem};
 use suyori_domain::media::{CanonicalEpisode, CanonicalMedia};
 use suyori_domain::playback::{CandidateInput, FallbackDecisionRecord, IntelSignal};
@@ -61,41 +67,60 @@ pub(super) struct StorageMatch {
 
 /// The payload handle is scoped to the returning indexer, even if another
 /// indexer uses the same local release ID.
+#[derive(Serialize, Deserialize)]
 pub(super) struct ReleaseRoute {
     pub source: String,
     pub indexer: String,
     pub candidate: ReleaseCandidate,
 }
 
-#[derive(Default)]
+#[derive(Default, Serialize, Deserialize)]
 pub(super) struct Candidates {
+    #[serde(skip)]
+    pub progress: HashMap<String, CacheProgress>,
     pub inputs: Vec<CandidateInput>,
     pub signals: Vec<IntelSignal>,
     pub diagnostics: Vec<FallbackDecisionRecord>,
     pub acquisition_sources: HashSet<String>,
+    #[serde(skip)]
     pub storage: HashMap<String, StorageMatch>,
     pub releases: HashMap<String, ReleaseRoute>,
 }
 
-pub(super) async fn discover(
-    state: &CoreState,
-    media: &CanonicalMedia,
-    episodes: &[CanonicalEpisode],
-    episode: Option<&CanonicalEpisode>,
-    refs: &Refs,
-    ranking: &RankingProfileConfig,
-) -> Candidates {
-    let mut results = remote(state, refs, ranking, false).await;
-    results
-        .discover_storage(
-            state,
-            media,
-            episodes,
-            ranking,
-            Intent::Playback(episode.map(|ep| ep.canonical_episode_id)),
-        )
-        .await;
-    results
+pub(super) struct Search<'a> {
+    pub profile: &'a crate::store::ProfileRecord,
+    pub policy: &'a suyori_domain::playback::PlaybackPolicy,
+    pub client: &'a ClientCapabilities,
+    pub bypass: bool,
+}
+
+impl Search<'_> {
+    pub async fn discover(
+        &self,
+        state: &CoreState,
+        media: &CanonicalMedia,
+        episodes: &[CanonicalEpisode],
+        episode: Option<&CanonicalEpisode>,
+        refs: &Refs,
+    ) -> Candidates {
+        // Keep storage live. Deleting a local file must remove its option
+        // immediately, independent of remote indexer cache lifetimes.
+        let mut local = Candidates::default();
+        let (mut results, ()) = tokio::join!(
+            cache::discover(state, refs, self),
+            local.discover_storage(
+                state,
+                media,
+                episodes,
+                &self.policy.ranking,
+                Intent::Playback(episode.map(|ep| ep.canonical_episode_id))
+            )
+        );
+        results.storage = local.storage;
+        results.inputs.append(&mut local.inputs);
+        results.diagnostics.append(&mut local.diagnostics);
+        results
+    }
 }
 
 fn allows(ranking: &RankingProfileConfig, protocol: &str) -> bool {

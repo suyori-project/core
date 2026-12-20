@@ -18,6 +18,7 @@ fn playback_guardrails_and_delivery_negotiation_cascade_transparently() {
         allowed_protocols: vec!["http_direct".into(), "storage_path".into()],
         rule_packs: vec![],
         signal_weights: BTreeMap::from([("preferred_release".into(), 500)]),
+        ..Default::default()
     };
     let delivery = DeliveryPolicyConfig {
         prefer_direct_redirect: true,

@@ -17,8 +17,8 @@ pub use ast::{
 pub use error::ConfigError;
 pub use server_config::{
     CircuitBreakerConfig, ClientConditions, ClientVariant, DatabaseConfig, DeliveryPolicyConfig,
-    EffectiveConfig, IdentityConfig, InfraBackendKind, InfraBackendRef, InfrastructureConfig,
-    LibrarySyncConfig, MetadataConfig, PluginBindingConfig, PolicyBinding, PresentationConfig,
-    ProvisioningMode, RankingProfileConfig, RbacConfig, RbacRoleConfig, SecurityConfig,
-    ServerConfig, ServerListenerConfig, TrackerSyncConfig,
+    EffectiveConfig, IdentityConfig, IndexerBudget, InfraBackendKind, InfraBackendRef,
+    InfrastructureConfig, LibrarySyncConfig, MetadataConfig, PluginBindingConfig, PolicyBinding,
+    PresentationConfig, ProvisioningMode, RankingProfileConfig, RbacConfig, RbacRoleConfig,
+    SecurityConfig, ServerConfig, ServerListenerConfig, TrackerSyncConfig,
 };

@@ -75,6 +75,14 @@ Core tries direct playback first. For incompatible streams, configure a [worker]
 
 The [configuration example](https://github.com/suyori-project/contracts/blob/main/examples/v1/config.example.yaml) shows role defaults, `profile_policy_overrides` keyed by profile UUID, and ordered `client_variants`. An explicit profile binding replaces the corresponding role default. Multiple assigned roles share the strictest limits. Unbound profiles use the policy named `default`, a single configured policy, or the shared limits of all policies if there is no default. The first matching client variant may narrow those limits. A disjoint protocol selection denies playback.
 
+A profile's `stream_selection_mode` defaults to `AUTO_BEST`. Use `ALWAYS_CHOOSE` to show the options before playback. Both profile update calls preserve the current mode when omitted. To reset it, send `AUTO_BEST`.
+
+Call `ListPlaybackOptions` with the owned profile, title, optional episode and client capabilities to browse ranked releases. This opens no streams, starts no downloads and leaves watch progress and presence unchanged. Releases with the same content identity share a single option per source. `merged_indexer_ids` lists the contributing indexers.
+
+Core searches up to 50 releases per indexer, merges matching identities, then checks availability and release signals in batches of up to 100 unique releases. Direct HTTP URLs go to sources for availability checks. Release analysis receives no payload URIs.
+
+Remote discovery results are reused for 180 seconds by default. Set `ranking_profiles.<id>.discovery_cache_ttl_seconds` to zero to disable reuse. Use `bypass_discovery_cache` on a list or resolve request to refresh availability after a failure. Storage listings stay live. To limit a slow search, configure `ranking_profiles.<id>.indexer_budgets.<indexer_id>.timeout_ms`. The shorter of this budget and the plugin deadline applies.
+
 `ResolvePlayback` returns ranked `alternative_options`, including the active `selected_option_id`. Pass an opaque `preferred_option_id` to try that choice first. Core releases unsuccessful sessions before trying the next ranked option. A transformed stream may include chapters, a preview sheet and signed subtitle and font URLs on the worker origin. For tracks without a URL, call `FetchSubtitle`.
 
 Setting `prewarm_threshold_percent` enables one best-effort hint for the next regular episode. Include the active playback session ID, profile, media and episode in progress reports. A source must advertise prewarming for the selected protocol. The current profile and client restrictions still apply, and stopping playback releases temporary reservations.
@@ -110,6 +118,7 @@ python3 tests/container/portability.py
 python3 tests/container/activity.py
 python3 tests/container/notifications.py
 python3 tests/container/features.py
+python3 tests/container/options.py
 python3 tests/container/runtime.py
 ```
 
