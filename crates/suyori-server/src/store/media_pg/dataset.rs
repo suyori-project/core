@@ -10,6 +10,24 @@ use uuid::Uuid;
 use super::{DataStore, rows::media_from_row};
 use crate::store::{ProfileRecord, library_pg::library_entry_from_row};
 
+/// Add the canonical references for the page in the same domain and snapshot.
+pub(super) const EXTERNAL_IDS: &str = "COALESCE((SELECT jsonb_agg(jsonb_build_object(
+   'domain',x.domain,'provider',x.provider,'value',x.external_value,
+   'confidence',x.confidence,'source_plugin_id',x.source_plugin_id)
+   ORDER BY x.provider,x.external_value)
+ FROM media_external_ids x WHERE x.canonical_id=m.canonical_id AND x.domain=m.domain),
+ '[]'::jsonb) AS external_ids";
+
+pub(super) fn media_with_ids(row: &sqlx::postgres::PgRow) -> Result<CanonicalMedia, String> {
+    let mut media = media_from_row(row)?;
+    media.external_ids = serde_json::from_value(
+        row.try_get("external_ids")
+            .map_err(|_| "missing external IDs")?,
+    )
+    .map_err(|_| "invalid external IDs")?;
+    Ok(media)
+}
+
 pub(crate) struct CatalogMembers {
     pub domain: MediaDomain,
     /// None is reserved for a local domain-wide catalog. An empty remote
@@ -91,29 +109,24 @@ impl DataStore {
                         .map_err(|_| "invalid library key")?;
                     entries.insert(id, library_entry_from_row(&row)?);
                 }
-                let rows=sqlx::query(
-                    "SELECT m.*,
-                      COALESCE((SELECT jsonb_agg(jsonb_build_object(
-                        'domain',x.domain,'provider',x.provider,'value',x.external_value,
-                        'confidence',x.confidence,'source_plugin_id',x.source_plugin_id)
-                        ORDER BY x.provider,x.external_value)
-                      FROM media_external_ids x WHERE x.canonical_id=m.canonical_id AND x.domain=m.domain),
-                      '[]'::jsonb) AS external_ids
+                let statement = format!(
+                    "SELECT m.*, {EXTERNAL_IDS}
                      FROM unnest($1::uuid[]) WITH ORDINALITY AS selected(id,ord)
                      JOIN canonical_media m ON m.canonical_id=selected.id
                      WHERE EXISTS(SELECT 1 FROM profiles p JOIN users u USING(user_id)
                          WHERE p.profile_id=$2 AND p.user_id=$3 AND u.active)
                      ORDER BY selected.ord"
-                ).bind(ids).bind(owner.profile_id).bind(owner.user_id)
-                 .fetch_all(pool).await.map_err(|_| "could not load view titles")?;
+                );
+                let rows = sqlx::query(&statement)
+                    .bind(ids)
+                    .bind(owner.profile_id)
+                    .bind(owner.user_id)
+                    .fetch_all(pool)
+                    .await
+                    .map_err(|_| "could not load view titles")?;
                 rows.into_iter()
                     .map(|row| {
-                        let mut media = media_from_row(&row)?;
-                        media.external_ids = serde_json::from_value(
-                            row.try_get("external_ids")
-                                .map_err(|_| "missing external IDs")?,
-                        )
-                        .map_err(|_| "invalid external IDs")?;
+                        let media = media_with_ids(&row)?;
                         let entry = entries.remove(&media.canonical_id);
                         Ok((media, entry))
                     })

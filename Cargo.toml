@@ -32,8 +32,8 @@ serde_norway = "0.9"
 sha2 = "0.10"
 sqlx = { version = "0.8", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls-aws-lc-rs", "time", "uuid", "json", "macros", "migrate"] }
 subtle = "2"
-suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "49a653e6f122072f9696fdc435bbb627a40523fa", features = ["axum", "tls"] }
-suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "49a653e6f122072f9696fdc435bbb627a40523fa" }
+suyori-contracts = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "df54ad80fbcccd8d5822c88670abd6800d824b43", features = ["axum", "tls"] }
+suyori-plugin-sdk = { version = "0.1.0", git = "https://github.com/suyori-project/sdk-rust", rev = "df54ad80fbcccd8d5822c88670abd6800d824b43" }
 tar = "0.4"
 thiserror = "2"
 time = { version = "0.3", features = ["serde-well-known", "formatting", "parsing"] }

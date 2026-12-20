@@ -3,7 +3,7 @@
 use suyori_contracts::buffa::EnumValue;
 use suyori_contracts::connectrpc::ConnectError;
 use suyori_contracts::suyori::plugin::v1::{ReleaseProtocol, StorageItem};
-use suyori_domain::media::{CanonicalEpisode, CanonicalMedia};
+use suyori_domain::media::CanonicalEpisode;
 use uuid::Uuid;
 
 pub(super) fn parse_uuid(raw: &str, field: &str) -> Result<Uuid, ConnectError> {
@@ -56,67 +56,6 @@ pub(super) fn normalize_container(raw: &str) -> String {
         "fmp4" => "mp4".into(),
         other => other.to_owned(),
     }
-}
-
-pub(super) fn match_storage_videos(
-    items: &[StorageItem],
-    media: &CanonicalMedia,
-    episode: Option<&CanonicalEpisode>,
-) -> Vec<StorageItem> {
-    let title_tokens: Vec<_> = media
-        .primary_title
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|tok| tok.chars().count() >= 3)
-        .map(str::to_lowercase)
-        .collect();
-
-    items
-        .iter()
-        .filter(|item| {
-            if !is_video_path(&item.path) {
-                return false;
-            }
-            let path = item.path.to_lowercase();
-            let tokens: Vec<_> = path
-                .split(|c: char| !c.is_alphanumeric())
-                .filter(|t| !t.is_empty())
-                .collect();
-            let id_match = media.external_ids.iter().any(|id| {
-                id.domain == media.domain
-                    && !id.value.is_empty()
-                    && tokens.contains(&id.value.to_lowercase().as_str())
-            });
-            let title_match = !title_tokens.is_empty()
-                && title_tokens.iter().all(|t| tokens.contains(&t.as_str()));
-            if !id_match && !title_match {
-                return false;
-            }
-            let Some(ep) = episode else { return true };
-            let numbered: Vec<_> = tokens
-                .iter()
-                .filter_map(|token| {
-                    let (season, number) = token.split_once('e')?;
-                    let season = if season.is_empty() || season == "episod" {
-                        None
-                    } else {
-                        Some(season.strip_prefix('s')?.parse::<u32>().ok()?)
-                    };
-                    Some((season, number.parse::<u32>().ok()?))
-                })
-                .collect();
-            if !numbered.is_empty() {
-                return numbered.iter().any(|&(season, n)| {
-                    n == ep.episode_number
-                        && season.is_none_or(|s| ep.season_number.unwrap_or(1) == s)
-                });
-            }
-            let n = ep.episode_number;
-            tokens.contains(&format!("{n:02}").as_str())
-                || tokens.contains(&format!("episode{n:02}").as_str())
-                || media.total_episodes == Some(1)
-        })
-        .cloned()
-        .collect()
 }
 
 pub(super) fn match_sidecar_subtitles(items: &[StorageItem], video_path: &str) -> Vec<StorageItem> {

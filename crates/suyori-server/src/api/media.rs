@@ -53,6 +53,12 @@ impl MediaService for MediaServiceImpl {
             .map_err(|e| ConnectError::internal(format!("get_media failed: {e}")))?
             .ok_or_else(|| ConnectError::not_found("canonical media not found"))?;
 
+        let (entry, relations) = relations::details(&self.state, &profile, &media).await?;
+        let client = req.file_client.as_option();
+        if client.is_some() && entry.is_none() {
+            return Err(ConnectError::not_found("library entry not found"));
+        }
+
         let mut episodes = self
             .state
             .store
@@ -60,11 +66,25 @@ impl MediaService for MediaServiceImpl {
             .await
             .map_err(|e| ConnectError::internal(format!("list_episodes failed: {e}")))?;
 
-        episodes::enrich(&self.state, &media, &mut episodes).await;
-
-        let (entry, relations) = relations::details(&self.state, &profile, &media).await?;
+        let file_inventory = if let Some(client) = client {
+            MessageField::some(
+                super::playback::file_inventory(
+                    &self.state,
+                    &ctx,
+                    &profile,
+                    &media,
+                    &episodes,
+                    client,
+                )
+                .await?,
+            )
+        } else {
+            episodes::enrich(&self.state, &media, &mut episodes).await;
+            MessageField::none()
+        };
         Ok(Response::new(GetMediaResponse {
             relations,
+            file_inventory,
             media: MessageField::some(media_to_proto(&media, profile.profile_id, entry.as_ref())),
             episodes: episodes.iter().map(episode_to_proto).collect(),
             ..Default::default()

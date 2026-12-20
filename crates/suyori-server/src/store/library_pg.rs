@@ -199,6 +199,14 @@ impl DataStore {
 pub(super) fn library_entry_from_row(
     row: &sqlx::postgres::PgRow,
 ) -> Result<LibraryEntryState, String> {
+    entry_from_row(row, "started_at", "updated_at")
+}
+
+pub(super) fn entry_from_row(
+    row: &sqlx::postgres::PgRow,
+    started_at: &str,
+    updated_at: &str,
+) -> Result<LibraryEntryState, String> {
     let status_raw: String = row.try_get("status").map_err(|e| e.to_string())?;
     let status = WatchStatus::parse(&status_raw).unwrap_or(WatchStatus::PlanToWatch);
     let progress: i32 = row.try_get("progress_count").unwrap_or(0);
@@ -209,13 +217,13 @@ pub(super) fn library_entry_from_row(
         progress_count: progress.max(0) as u32,
         rewatch_count: rewatch.max(0) as u32,
         score_normalized: score.and_then(|v| u8::try_from(v).ok()),
-        started_at: row.try_get("started_at").unwrap_or(None),
+        started_at: row.try_get(started_at).unwrap_or(None),
         completed_at: row.try_get("completed_at").unwrap_or(None),
         notes: row.try_get("notes").unwrap_or_default(),
         is_private: row.try_get("is_private").unwrap_or(false),
         custom_lists: row.try_get("custom_lists").unwrap_or_default(),
         updated_at: row
-            .try_get("updated_at")
+            .try_get(updated_at)
             .unwrap_or_else(|_| OffsetDateTime::now_utc()),
     })
 }
