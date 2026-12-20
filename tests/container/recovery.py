@@ -200,6 +200,9 @@ def acquisition(stack):
     stack.restart("a")
     stack.restart("b")
     assert stack.call(body) == queued
+    # Container restarts can finish before the source's minimum poll delay.
+    # An early poll would correctly replay QUEUED without contacting the source.
+    time.sleep(queued["cacheProgress"]["retryAfterSeconds"])
     with stack.flag("outage"):
         stack.call(poll, error="unavailable")
     caching, replay = stack.together(poll)
