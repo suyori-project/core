@@ -133,7 +133,7 @@ impl CoreState {
             ActiveLeases::Memory(InMemoryLeaseCoordinator::default())
         };
 
-        Self::assemble(
+        let state = Self::assemble(
             effective_config,
             presentation,
             DataStore::postgres(pg_pool),
@@ -145,7 +145,9 @@ impl CoreState {
                 leases,
             },
             secrets,
-        )
+        )?;
+        crate::api::auth::bootstrap(&state).await?;
+        Ok(state)
     }
 
     #[cfg(test)]

@@ -139,7 +139,7 @@ impl ProfileRecord {
         }
     }
 
-    fn preferences(&self) -> PlaybackPrefsJson {
+    pub(super) fn preferences(&self) -> PlaybackPrefsJson {
         PlaybackPrefsJson {
             preferred_audio_languages: self.preferred_audio_languages.clone(),
             preferred_subtitle_languages: self.preferred_subtitle_languages.clone(),

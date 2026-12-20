@@ -1,8 +1,10 @@
 //! `suyori.api.v1.AuthService` — OIDC PKCE + nonce, Device Flow, revocable PostgreSQL sessions, and SCIM 2.0.
 
+mod providers;
 mod scim;
 mod session;
 
+pub(crate) use scim::bootstrap;
 pub use scim::handle_scim_http;
 
 use std::sync::Arc;
@@ -29,9 +31,7 @@ use uuid::Uuid;
 use crate::auth_ctx::{build_clear_session_cookie, build_session_set_cookie, require_caller};
 use crate::registry::{PluginRegistry, chrono_to_proto_ts};
 use crate::state::CoreState;
-use crate::store::{
-    OidcAuthState, ProfileRecord, SessionRecord, UserRecord, generate_random_token, hash_token,
-};
+use crate::store::{NewSession, OidcAuthState, UserRecord, generate_random_token, hash_token};
 
 use super::conversions::user_to_proto;
 
@@ -43,29 +43,6 @@ pub struct AuthServiceImpl {
 impl AuthServiceImpl {
     pub(crate) fn new(state: Arc<CoreState>) -> Self {
         Self { state }
-    }
-
-    async fn resolve_identity_plugin_id(&self, requested: &str) -> Result<String, ConnectError> {
-        let trimmed = requested.trim();
-        if !trimmed.is_empty() {
-            return Ok(trimmed.to_owned());
-        }
-        if let Some(def) = &self
-            .state
-            .effective_config
-            .config
-            .identity
-            .default_provider_plugin_id
-        {
-            return Ok(def.clone());
-        }
-        self.state
-            .plugins
-            .by_category("identity")
-            .into_iter()
-            .next()
-            .map(|e| e.config.id.clone())
-            .ok_or_else(|| ConnectError::failed_precondition("no identity plugin configured"))
     }
 }
 
@@ -87,7 +64,7 @@ impl AuthService for AuthServiceImpl {
                     let resp = client
                         .get_identity_capabilities(GetIdentityCapabilitiesRequest::default())
                         .await
-                        .map_err(|e| e.to_string())?;
+                        .map_err(|_| "identity request failed".to_owned())?;
                     Ok(resp
                         .into_view()
                         .to_owned_message()
@@ -100,7 +77,7 @@ impl AuthService for AuthServiceImpl {
             providers.push(AuthProviderInfo {
                 plugin_id: pid.clone(),
                 display_name: pid,
-                supports_oidc_pkce: caps.as_ref().is_none_or(|c| c.supports_oidc_pkce),
+                supports_oidc_pkce: caps.as_ref().is_some_and(|c| c.supports_oidc_pkce),
                 supports_device_flow: caps.as_ref().is_some_and(|c| c.supports_device_flow),
                 ..Default::default()
             });
@@ -117,7 +94,7 @@ impl AuthService for AuthServiceImpl {
         request: ServiceRequest<'_, BeginLoginRequest>,
     ) -> ServiceResult<impl Encodable<BeginLoginResponse> + Send + use<'a>> {
         let req = request.to_owned_message();
-        let plugin_id = self.resolve_identity_plugin_id(&req.plugin_id).await?;
+        let plugin_id = self.provider(&req.plugin_id)?;
         let state_token = generate_random_token(24);
         let nonce = generate_random_token(24);
         let redirect_uri = req.redirect_uri.clone();
@@ -139,7 +116,7 @@ impl AuthService for AuthServiceImpl {
                 expires_at: OffsetDateTime::now_utc() + Duration::minutes(10),
             })
             .await
-            .map_err(|e| ConnectError::internal(format!("failed storing OIDC state: {e}")))?;
+            .map_err(|_| ConnectError::internal("failed storing OIDC state"))?;
 
         let state_copy = state_token.clone();
         let auth_url = self
@@ -159,13 +136,11 @@ impl AuthService for AuthServiceImpl {
                         ..Default::default()
                     })
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|_| "identity request failed".to_owned())?;
                 Ok(resp.into_view().to_owned_message().authorization_url)
             })
             .await
-            .map_err(|e| {
-                ConnectError::unavailable(format!("identity plugin StartAuthorization failed: {e}"))
-            })?;
+            .map_err(|_| ConnectError::unavailable("identity login unavailable"))?;
 
         Ok(Response::new(BeginLoginResponse {
             authorization_url: auth_url,
@@ -185,7 +160,7 @@ impl AuthService for AuthServiceImpl {
             .store
             .take_oidc_auth_state(req.state.trim())
             .await
-            .map_err(|e| ConnectError::internal(format!("failed loading OIDC state: {e}")))?
+            .map_err(|_| ConnectError::internal("failed loading OIDC state"))?
             .ok_or_else(|| {
                 ConnectError::unauthenticated("invalid, expired, or already-used OIDC state")
             })?;
@@ -195,7 +170,7 @@ impl AuthService for AuthServiceImpl {
         } else {
             req.plugin_id.clone()
         };
-        if plugin_id != pending.plugin_id {
+        if plugin_id != pending.plugin_id || self.provider(&plugin_id)? != plugin_id {
             return Err(ConnectError::unauthenticated(
                 "OIDC state plugin_id mismatch",
             ));
@@ -225,11 +200,11 @@ impl AuthService for AuthServiceImpl {
                         ..Default::default()
                     })
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|_| "identity request failed".to_owned())?;
                 Ok(resp.into_view().to_owned_message())
             })
             .await
-            .map_err(|e| ConnectError::unauthenticated(format!("OIDC login failed: {e}")))?;
+            .map_err(|_| ConnectError::unauthenticated("OIDC login failed"))?;
 
         let principal = completed
             .principal
@@ -254,7 +229,7 @@ impl AuthService for AuthServiceImpl {
             ..Default::default()
         });
         resp.try_with_header(http::header::SET_COOKIE, cookie)
-            .map_err(|e| ConnectError::internal(format!("failed attaching session cookie: {e}")))
+            .map_err(|_| ConnectError::internal("failed attaching session cookie"))
     }
 
     async fn begin_device_login<'a>(
@@ -263,7 +238,7 @@ impl AuthService for AuthServiceImpl {
         request: ServiceRequest<'_, BeginDeviceLoginRequest>,
     ) -> ServiceResult<impl Encodable<BeginDeviceLoginResponse> + Send + use<'a>> {
         let req = request.to_owned_message();
-        let plugin_id = self.resolve_identity_plugin_id(&req.plugin_id).await?;
+        let plugin_id = self.provider(&req.plugin_id)?;
         let resp = self
             .state
             .plugins
@@ -276,11 +251,11 @@ impl AuthService for AuthServiceImpl {
                         ..Default::default()
                     })
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|_| "identity request failed".to_owned())?;
                 Ok(r.into_view().to_owned_message())
             })
             .await
-            .map_err(|e| ConnectError::unavailable(format!("device login start failed: {e}")))?;
+            .map_err(|_| ConnectError::unavailable("device login start failed"))?;
 
         Ok(Response::new(BeginDeviceLoginResponse {
             device_code: resp.device_code,
@@ -299,7 +274,7 @@ impl AuthService for AuthServiceImpl {
         request: ServiceRequest<'_, PollDeviceLoginRequest>,
     ) -> ServiceResult<impl Encodable<PollDeviceLoginResponse> + Send + use<'a>> {
         let req = request.to_owned_message();
-        let plugin_id = self.resolve_identity_plugin_id(&req.plugin_id).await?;
+        let plugin_id = self.provider(&req.plugin_id)?;
         let device_code = req.device_code.clone();
 
         let polled = self
@@ -314,11 +289,11 @@ impl AuthService for AuthServiceImpl {
                         ..Default::default()
                     })
                     .await
-                    .map_err(|e| e.to_string())?;
+                    .map_err(|_| "identity request failed".to_owned())?;
                 Ok(r.into_view().to_owned_message())
             })
             .await
-            .map_err(|e| ConnectError::unavailable(format!("device poll failed: {e}")))?;
+            .map_err(|_| ConnectError::unavailable("device poll failed"))?;
 
         if polled.pending {
             return Ok(Response::new(PollDeviceLoginResponse {
@@ -354,7 +329,7 @@ impl AuthService for AuthServiceImpl {
             ..Default::default()
         });
         resp.try_with_header(http::header::SET_COOKIE, cookie)
-            .map_err(|e| ConnectError::internal(format!("failed attaching session cookie: {e}")))
+            .map_err(|_| ConnectError::internal("failed attaching session cookie"))
     }
 
     async fn refresh_session<'a>(
@@ -370,14 +345,17 @@ impl AuthService for AuthServiceImpl {
         ctx: RequestContext,
         _request: ServiceRequest<'_, LogoutRequest>,
     ) -> ServiceResult<impl Encodable<LogoutResponse> + Send + use<'a>> {
-        if let Ok(caller) = require_caller(&self.state, &ctx).await {
-            let _ = self.state.store.revoke_session(caller.session_id).await;
-        }
+        let caller = require_caller(&self.state, &ctx).await?;
+        self.state
+            .store
+            .revoke_session(caller.session_id)
+            .await
+            .map_err(|_| ConnectError::unavailable("session revocation unavailable"))?;
         let clear =
             build_clear_session_cookie(self.state.effective_config.config.server.cookie_secure);
         Response::new(LogoutResponse::default())
             .try_with_header(http::header::SET_COOKIE, clear)
-            .map_err(|e| ConnectError::internal(format!("failed clearing cookie: {e}")))
+            .map_err(|_| ConnectError::internal("failed clearing cookie"))
     }
 
     async fn get_current_user<'a>(

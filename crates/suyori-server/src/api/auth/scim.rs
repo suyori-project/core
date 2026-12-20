@@ -1,171 +1,289 @@
-//! Inbound SCIM 2.0 provisioning endpoint (`/scim/v2/*`).
+//! Authenticated SCIM HTTP ingress. Only the configured identity provider can
+//! receive the SCIM bearer, and only its successful writes can change accounts.
+
+mod directory;
 
 use std::sync::Arc;
 
 use axum::body::Bytes;
 use axum::extract::State;
-use axum::http::{HeaderMap, HeaderName, HeaderValue, Method, StatusCode, Uri};
-use axum::response::IntoResponse;
-use suyori_contracts::suyori::plugin::v1::{HandleScimRequest, IdentityPluginServiceClient};
+use axum::http::{HeaderMap, HeaderValue, Method, StatusCode, Uri, header};
+use axum::response::{IntoResponse, Response};
+use serde_json::{Value, json};
+use suyori_contracts::suyori::plugin::v1::{
+    HandleScimRequest, HandleScimResponse, IdentityPluginServiceClient,
+};
 
 use crate::registry::PluginRegistry;
 use crate::state::CoreState;
-use crate::store::constant_time_eq;
+use crate::store::{constant_time_eq, scim_pg};
 
-/// Inbound SCIM 2.0 HTTP handler mounted at `/scim/v2/{*path}` on the public Axum router.
+struct Unavailable;
+
+impl From<sqlx::Error> for Unavailable {
+    fn from(_: sqlx::Error) -> Self {
+        Self
+    }
+}
+
+/// Adopt an existing directory once on upgrade. Block its grants until the
+/// first full read succeeds, including when the adapter is temporarily offline.
+pub(crate) async fn bootstrap(state: &Arc<CoreState>) -> Result<(), String> {
+    if state.secrets.scim_bearer_token.is_none() {
+        return Ok(());
+    }
+    let provider = super::providers::identity_provider(state, "")
+        .ok_or("SCIM requires one configured default identity provider")?;
+    let pool = state.store.pg_pool().ok_or("SCIM requires PostgreSQL")?;
+    let mut conn = scim_pg::lock(pool, &provider)
+        .await
+        .map_err(|_| "SCIM lock unavailable")?;
+    if scim_pg::pending(&mut conn, &provider)
+        .await
+        .map_err(|_| "SCIM projection unavailable")?
+        .is_none()
+    {
+        scim_pg::mark_pending(&mut conn, &provider)
+            .await
+            .map_err(|_| "SCIM projection unavailable")?;
+        let directory = Directory {
+            state: Arc::clone(state),
+            provider,
+        };
+        if directory.reconcile(&mut conn).await.is_err() {
+            tracing::warn!("SCIM bootstrap pending, retry with an authenticated directory request");
+        }
+    }
+    Ok(())
+}
+
+struct Directory {
+    state: Arc<CoreState>,
+    provider: String,
+}
+
+impl Directory {
+    async fn dispatch(
+        &self,
+        method: &Method,
+        path: &str,
+        query: &str,
+        body: &[u8],
+    ) -> Result<HandleScimResponse, Unavailable> {
+        let token = self
+            .state
+            .secrets
+            .scim_bearer_token
+            .as_deref()
+            .ok_or(Unavailable)?;
+        let request = HandleScimRequest {
+            method: method.as_str().to_owned(),
+            path: path.to_owned(),
+            query_string: query.to_owned(),
+            body: body.to_vec(),
+            headers: [
+                ("authorization".to_owned(), format!("Bearer {token}")),
+                (
+                    "content-type".to_owned(),
+                    "application/scim+json".to_owned(),
+                ),
+            ]
+            .into_iter()
+            .collect(),
+            ..Default::default()
+        };
+        self.state
+            .plugins
+            .execute_guarded(&self.provider, |cfg| async move {
+                let http = PluginRegistry::http_client_for(&cfg)?;
+                let client = IdentityPluginServiceClient::new(http, cfg);
+                let response = client
+                    .handle_scim(request)
+                    .await
+                    .map_err(|_| "SCIM dispatch failed".to_owned())?;
+                Ok(response.into_view().to_owned_message())
+            })
+            .await
+            .map_err(|_| Unavailable)
+    }
+
+    async fn reconcile(&self, conn: &mut sqlx::PgConnection) -> Result<(), Unavailable> {
+        let snapshot = self.snapshot().await?;
+        scim_pg::apply(
+            conn,
+            &self.provider,
+            &snapshot,
+            scim_pg::Projection::Directory,
+        )
+        .await?;
+        Ok(())
+    }
+
+    async fn handle(&self, method: Method, uri: Uri, body: Bytes) -> Result<Response, Unavailable> {
+        let path = uri.path().trim_end_matches('/');
+        let query = uri.query().unwrap_or("");
+        let provider = &self.provider;
+        let pool = self.state.store.pg_pool().ok_or(Unavailable)?;
+        let mut conn = scim_pg::lock(pool, provider).await?;
+
+        // Bootstrap pre-existing bindings once. After a crash or an uncertain
+        // write, deltas alone cannot reconstruct a DELETE or removed membership.
+        if scim_pg::pending(&mut conn, provider).await? != Some(false) {
+            self.reconcile(&mut conn).await?;
+        }
+
+        if method == Method::GET {
+            return render(self.dispatch(&method, path, query, &[]).await?);
+        }
+        if method != Method::DELETE {
+            let Ok(payload) = serde_json::from_slice::<Value>(&body) else {
+                return Ok(error(StatusCode::BAD_REQUEST, Some("invalidSyntax")));
+            };
+            if !storable(&payload) {
+                return Ok(error(StatusCode::BAD_REQUEST, Some("invalidValue")));
+            }
+            if method == Method::POST
+                && path == "/scim/v2/Users"
+                && let Some(subject) = payload.get("externalId").and_then(Value::as_str)
+                && scim_pg::bound(&mut conn, provider, subject).await?
+            {
+                return Ok(error(StatusCode::CONFLICT, Some("uniqueness")));
+            }
+        }
+
+        scim_pg::mark_pending(&mut conn, provider).await?;
+        let response = self.dispatch(&method, path, query, &body).await?;
+        let (accounts, deleted) = self.changes(&response, &method, path)?;
+        scim_pg::apply(
+            &mut conn,
+            provider,
+            &accounts,
+            scim_pg::Projection::Changes { deleted: &deleted },
+        )
+        .await?;
+        render(response)
+    }
+}
+
+// PostgreSQL text cannot contain NUL. Reject an unusable binding before
+// publishing it to the upstream directory.
+fn storable(value: &Value) -> bool {
+    match value {
+        Value::String(text) => !text.contains('\0') && text.len() <= 16_384,
+        Value::Array(values) => values.iter().all(storable),
+        Value::Object(fields) => {
+            fields.values().all(storable)
+                && fields
+                    .get("externalId")
+                    .and_then(Value::as_str)
+                    .is_none_or(|s| s.len() <= 1024)
+        }
+        _ => true,
+    }
+}
+
+fn authorized(headers: &HeaderMap, expected: &str) -> bool {
+    let mut values = headers.get_all(header::AUTHORIZATION).iter();
+    let (Some(value), None) = (values.next(), values.next()) else {
+        return false;
+    };
+    let Some((scheme, token)) = value.to_str().ok().and_then(|v| v.split_once(' ')) else {
+        return false;
+    };
+    !expected.is_empty()
+        && scheme.eq_ignore_ascii_case("bearer")
+        && constant_time_eq(token.trim(), expected)
+}
+
+/// Inbound SCIM 2.0 handler mounted at `/scim/v2/{*path}` on the public router.
 pub async fn handle_scim_http(
     State(state): State<Arc<CoreState>>,
     method: Method,
     uri: Uri,
     headers: HeaderMap,
     body: Bytes,
-) -> impl IntoResponse {
-    let Some(expected_token) = state.secrets.scim_bearer_token.as_deref() else {
-        return (
-            StatusCode::NOT_FOUND,
-            "inbound SCIM 2.0 provisioning is not configured",
-        )
-            .into_response();
+) -> Response {
+    let Some(expected) = state.secrets.scim_bearer_token.as_deref() else {
+        return StatusCode::NOT_FOUND.into_response();
     };
-
-    let provided = headers
-        .get(http::header::AUTHORIZATION)
-        .and_then(|v| v.to_str().ok())
-        .and_then(|s| s.strip_prefix("Bearer "))
-        .map(str::trim)
-        .unwrap_or("");
-    if !constant_time_eq(provided, expected_token) {
-        return (StatusCode::UNAUTHORIZED, "invalid SCIM bearer token").into_response();
+    if !authorized(&headers, expected) {
+        return error(StatusCode::UNAUTHORIZED, None);
+    }
+    let Some(provider) = super::providers::identity_provider(&state, "") else {
+        return error(StatusCode::SERVICE_UNAVAILABLE, None);
+    };
+    if !matches!(
+        method,
+        Method::POST | Method::PUT | Method::PATCH | Method::DELETE | Method::GET
+    ) {
+        return error(StatusCode::METHOD_NOT_ALLOWED, None);
+    }
+    if uri.path().contains("//") {
+        return error(StatusCode::NOT_FOUND, None);
     }
 
-    let Some(plugin_id) = state
-        .effective_config
-        .config
-        .identity
-        .default_provider_plugin_id
-        .clone()
-        .or_else(|| {
-            state
-                .plugins
-                .by_category("identity")
-                .into_iter()
-                .next()
-                .map(|e| e.config.id.clone())
-        })
-    else {
-        return (StatusCode::SERVICE_UNAVAILABLE, "no identity plugin").into_response();
-    };
-
-    let raw_path = uri.path();
-    let scim_path = raw_path
-        .strip_prefix("/scim/v2")
-        .unwrap_or(raw_path)
-        .to_owned();
-    let query_string = uri.query().unwrap_or("").to_owned();
-    let method_str = method.as_str().to_owned();
-    let body_vec = body.to_vec();
-    let mut req_headers = suyori_contracts::buffa::alloc::collections::BTreeMap::new();
-    req_headers.insert(
-        "authorization".to_owned(),
-        format!("Bearer {expected_token}"),
-    );
-    if let Some(ct) = headers
-        .get(http::header::CONTENT_TYPE)
-        .and_then(|v| v.to_str().ok())
-    {
-        req_headers.insert("content-type".to_owned(), ct.to_owned());
+    // Keep ownership of a write through commit even if the HTTP client leaves.
+    let directory = Directory { state, provider };
+    match tokio::spawn(async move { directory.handle(method, uri, body).await }).await {
+        Ok(Ok(response)) => response,
+        _ => error(StatusCode::SERVICE_UNAVAILABLE, None),
     }
+}
 
-    let plugin_resp = match state
-        .plugins
-        .execute_guarded(&plugin_id, |cfg| async move {
-            let http = PluginRegistry::http_client_for(&cfg)?;
-            let client = IdentityPluginServiceClient::new(http, cfg);
-            let resp = client
-                .handle_scim(HandleScimRequest {
-                    method: method_str,
-                    path: scim_path,
-                    body: body_vec,
-                    headers: req_headers.into_iter().collect(),
-                    query_string,
-                    ..Default::default()
-                })
-                .await
-                .map_err(|e| e.to_string())?;
-            Ok(resp.into_view().to_owned_message())
-        })
-        .await
-    {
-        Ok(r) => r,
-        Err(err) => {
-            return (
-                StatusCode::BAD_GATEWAY,
-                format!("SCIM plugin dispatch failed: {err}"),
+fn response(status: StatusCode, body: Vec<u8>) -> Response {
+    (
+        status,
+        [
+            (header::CONTENT_TYPE, "application/scim+json"),
+            (header::CACHE_CONTROL, "no-store"),
+        ],
+        body,
+    )
+        .into_response()
+}
+
+fn error(status: StatusCode, kind: Option<&str>) -> Response {
+    let mut body = json!({
+        "schemas":["urn:ietf:params:scim:api:messages:2.0:Error"],
+        "status":status.as_u16().to_string(),
+        "detail":status.canonical_reason().unwrap_or("SCIM request failed"),
+    });
+    if let Some(kind) = kind {
+        body["scimType"] = json!(kind);
+    }
+    response(status, body.to_string().into_bytes())
+}
+
+fn render(result: HandleScimResponse) -> Result<Response, Unavailable> {
+    let code = u16::try_from(result.status_code).map_err(|_| Unavailable)?;
+    let status = StatusCode::from_u16(code).map_err(|_| Unavailable)?;
+    if status.is_client_error() {
+        let body = serde_json::from_slice::<Value>(&result.body).unwrap_or_default();
+        let kind = body.get("scimType").and_then(Value::as_str).filter(|kind| {
+            matches!(
+                *kind,
+                "uniqueness"
+                    | "invalidFilter"
+                    | "invalidValue"
+                    | "invalidPath"
+                    | "mutability"
+                    | "noTarget"
+                    | "invalidSyntax"
             )
-                .into_response();
-        }
-    };
-
-    // Synchronize structured SCIM principal upserts and deactivations into core's `users` table.
-    for principal in &plugin_resp.upserted_principals {
-        if principal.external_subject.trim().is_empty() {
-            continue;
-        }
-        let roles = state.resolve_roles_from_groups(&principal.groups);
-        let username = if principal.username.trim().is_empty() {
-            principal.external_subject.as_str()
-        } else {
-            principal.username.as_str()
-        };
-        let display_name = if principal.display_name.trim().is_empty() {
-            username
-        } else {
-            principal.display_name.as_str()
-        };
-        let _ = state
-            .store
-            .upsert_user(
-                &plugin_id,
-                &principal.external_subject,
-                username,
-                display_name,
-                &principal.email,
-                principal.active,
-                &roles,
-            )
-            .await;
-        if !principal.active {
-            let _ = state
-                .store
-                .set_user_active_by_subject(&plugin_id, &principal.external_subject, false)
-                .await;
+        });
+        return Ok(error(status, kind));
+    }
+    if !status.is_success() {
+        return Err(Unavailable);
+    }
+    let mut response = response(status, result.body);
+    for (name, value) in result.headers {
+        if name.eq_ignore_ascii_case("location")
+            && value.starts_with("/scim/v2/")
+            && let Ok(header) = HeaderValue::from_str(&value)
+        {
+            response.headers_mut().insert(header::LOCATION, header);
         }
     }
-    for subject in &plugin_resp.deactivated_subjects {
-        if !subject.trim().is_empty() {
-            let _ = state
-                .store
-                .set_user_active_by_subject(&plugin_id, subject.trim(), false)
-                .await;
-        }
-    }
-
-    let status = StatusCode::from_u16(plugin_resp.status_code as u16)
-        .unwrap_or(StatusCode::INTERNAL_SERVER_ERROR);
-    let mut out_headers = HeaderMap::new();
-    for (k, v) in plugin_resp.headers {
-        if let (Ok(name), Ok(val)) = (
-            HeaderName::from_bytes(k.as_bytes()),
-            HeaderValue::from_str(&v),
-        ) {
-            out_headers.insert(name, val);
-        }
-    }
-    if !out_headers.contains_key(http::header::CONTENT_TYPE) {
-        out_headers.insert(
-            http::header::CONTENT_TYPE,
-            HeaderValue::from_static("application/scim+json"),
-        );
-    }
-    (status, out_headers, plugin_resp.body).into_response()
+    Ok(response)
 }

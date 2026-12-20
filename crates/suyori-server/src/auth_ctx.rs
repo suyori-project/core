@@ -66,24 +66,17 @@ pub async fn require_caller(
 
     let session = state
         .store
-        .active_session(kind, &token_hash)
+        .active_session(
+            kind,
+            &token_hash,
+            state.effective_config.config.identity.provisioning_mode
+                == suyori_config::ProvisioningMode::ScimOnly,
+        )
         .await
-        .map_err(|err| ConnectError::internal(format!("session lookup failed: {err}")))?
+        .map_err(|_| ConnectError::unavailable("session lookup unavailable"))?
         .ok_or_else(|| ConnectError::unauthenticated("invalid or expired session"))?;
 
-    let user = state
-        .store
-        .get_user(session.user_id)
-        .await
-        .map_err(|err| ConnectError::internal(format!("user lookup failed: {err}")))?
-        .ok_or_else(|| ConnectError::unauthenticated("session user not found"))?;
-
-    if !user.active {
-        return Err(ConnectError::permission_denied("user account is inactive"));
-    }
-
-    // A revoked role must not survive in an earlier session snapshot.
-    let roles = user.roles.clone();
+    let user = session.user;
 
     Ok(CallerContext {
         session_id: session.session_id,
@@ -92,7 +85,7 @@ pub async fn require_caller(
         username: user.username,
         display_name: user.display_name,
         email: user.email,
-        roles,
+        roles: user.roles,
     })
 }
 
@@ -108,7 +101,7 @@ pub async fn require_owned_profile(
         .store
         .get_owned_profile(profile_id, caller.user_id)
         .await
-        .map_err(|err| ConnectError::internal(format!("profile lookup failed: {err}")))?
+        .map_err(|_| ConnectError::unavailable("profile lookup unavailable"))?
         .ok_or_else(|| {
             ConnectError::permission_denied("profile does not belong to the authenticated user")
         })?;

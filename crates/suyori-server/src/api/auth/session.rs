@@ -48,9 +48,7 @@ impl AuthServiceImpl {
             ));
         }
         if !principal.active {
-            return Err(ConnectError::permission_denied(
-                "authenticated principal is marked inactive",
-            ));
+            return Err(ConnectError::unauthenticated("account unavailable"));
         }
 
         let roles = self.state.resolve_roles_from_groups(&principal.groups);
@@ -65,57 +63,23 @@ impl AuthServiceImpl {
             principal.display_name.clone()
         };
 
-        let user = match self
+        let account = UserRecord {
+            user_id: Uuid::now_v7(),
+            identity_plugin_id: plugin_id.to_owned(),
+            external_subject: principal.external_subject.clone(),
+            username,
+            display_name,
+            email: principal.email.clone(),
+            active: true,
+            roles,
+        };
+        let managed_only = self
             .state
             .effective_config
             .config
             .identity
             .provisioning_mode
-        {
-            ProvisioningMode::Jit => self
-                .state
-                .store
-                .upsert_user(
-                    plugin_id,
-                    &principal.external_subject,
-                    &username,
-                    &display_name,
-                    &principal.email,
-                    true,
-                    &roles,
-                )
-                .await
-                .map_err(|e| ConnectError::internal(format!("failed provisioning user: {e}")))?,
-            ProvisioningMode::ScimOnly => {
-                let existing = self
-                    .state
-                    .store
-                    .get_user_by_subject(plugin_id, &principal.external_subject)
-                    .await
-                    .map_err(|e| ConnectError::internal(format!("user lookup failed: {e}")))?
-                    .ok_or_else(|| {
-                        ConnectError::permission_denied(
-                            "account must be provisioned via SCIM before sign-in",
-                        )
-                    })?;
-                if !existing.active {
-                    return Err(ConnectError::permission_denied(
-                        "user account is deactivated",
-                    ));
-                }
-                existing
-            }
-        };
-
-        // The account lock serializes concurrent first logins on separate replicas.
-        let profile =
-            ProfileRecord::new(user.user_id, user.display_name.clone(), user.roles.clone());
-        self.state
-            .store
-            .create_profile(profile, Some(1))
-            .await
-            .map_err(|_| ConnectError::internal("failed creating default profile"))?;
-
+            == ProvisioningMode::ScimOnly;
         let (grants, tokens, cookie) = self.issue_credentials();
         let session_id = Uuid::now_v7();
 
@@ -128,28 +92,28 @@ impl AuthServiceImpl {
                         .secrets
                         .cipher
                         .encrypt(tok.as_bytes(), aad.as_bytes())
-                        .map_err(ConnectError::internal)?;
+                        .map_err(|_| ConnectError::internal("session encryption failed"))?;
                     (Some(ct), Some(nonce))
                 }
                 None => (None, None),
             };
 
-        self.state
+        let user = self
+            .state
             .store
-            .create_session(SessionRecord {
-                session_id,
-                user_id: user.user_id,
-                identity_plugin_id: plugin_id.to_owned(),
-                grants,
-                roles: user.roles.clone(),
-                idp_refresh_token_aead,
-                idp_refresh_nonce,
-                #[cfg(test)]
-                revoked_at: None,
-            })
+            .sign_in(
+                account,
+                managed_only,
+                NewSession {
+                    session_id,
+                    grants,
+                    idp_refresh_token_aead,
+                    idp_refresh_nonce,
+                },
+            )
             .await
-            .map_err(|e| ConnectError::internal(format!("failed creating session: {e}")))?;
-
+            .map_err(|_| ConnectError::unavailable("sign-in unavailable"))?
+            .ok_or_else(|| ConnectError::unauthenticated("account unavailable"))?;
         Ok((tokens, user, cookie))
     }
 
@@ -169,34 +133,28 @@ impl AuthServiceImpl {
         let session = self
             .state
             .store
-            .active_session(Credential::Refresh, &refresh_hash)
+            .active_session(
+                Credential::Refresh,
+                &refresh_hash,
+                self.state
+                    .effective_config
+                    .config
+                    .identity
+                    .provisioning_mode
+                    == ProvisioningMode::ScimOnly,
+            )
             .await
-            .map_err(|e| ConnectError::internal(format!("session refresh lookup failed: {e}")))?
+            .map_err(|_| ConnectError::unavailable("session lookup unavailable"))?
             .ok_or_else(|| ConnectError::unauthenticated("invalid or revoked refresh token"))?;
 
+        let (grants, tokens, cookie) = self.issue_credentials();
         let user = self
             .state
             .store
-            .get_user(session.user_id)
+            .rotate_session_tokens(session, &refresh_hash, grants)
             .await
-            .map_err(|e| ConnectError::internal(format!("user lookup failed: {e}")))?
-            .ok_or_else(|| ConnectError::unauthenticated("session user not found"))?;
-        if !user.active {
-            return Err(ConnectError::permission_denied("user account is inactive"));
-        }
-
-        let (grants, tokens, cookie) = self.issue_credentials();
-        let rotated = self
-            .state
-            .store
-            .rotate_session_tokens(session.session_id, &refresh_hash, grants)
-            .await
-            .map_err(|_| ConnectError::internal("session rotation failed"))?;
-        if !rotated {
-            return Err(ConnectError::unauthenticated(
-                "invalid or revoked refresh token",
-            ));
-        }
+            .map_err(|_| ConnectError::unavailable("session rotation unavailable"))?
+            .ok_or_else(|| ConnectError::unauthenticated("invalid or revoked refresh token"))?;
         let resp = Response::new(RefreshSessionResponse {
             tokens: MessageField::some(tokens),
             user: MessageField::some(user_to_proto(
@@ -209,7 +167,7 @@ impl AuthServiceImpl {
             ..Default::default()
         });
         resp.try_with_header(http::header::SET_COOKIE, cookie)
-            .map_err(|e| ConnectError::internal(format!("failed setting cookie: {e}")))
+            .map_err(|_| ConnectError::internal("failed setting cookie"))
     }
 }
 
