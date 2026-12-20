@@ -124,3 +124,42 @@ fn quality_hints_do_not_invent_channels_for_unspecified_audio() {
     );
     assert_eq!(parse_release_title("Sample E01").audio_channels, None);
 }
+
+#[test]
+fn variants_intersect_limits_and_keep_role_exclusions() -> Result<(), Box<dyn std::error::Error>> {
+    let mut config = ServerConfig::from_yaml_str(CONFIG)?.config;
+    let Some(local) = config.ranking_profiles.get_mut("local") else {
+        panic!("missing test profile")
+    };
+    local.min_episode_size_bytes = Some(120);
+    local.max_episode_size_bytes = Some(600);
+    local.min_bitrate_kbps = Some(2000);
+    local.max_bitrate_kbps = Some(12000);
+    local.exclude_tags = vec!["cam".into()];
+    local.blocked_groups = vec!["Disallowed".into()];
+    local.preferred_audio_languages = vec!["ja".into()];
+    let Some(wide) = config.ranking_profiles.get_mut("wide") else {
+        panic!("missing test variant")
+    };
+    wide.min_episode_size_bytes = Some(10);
+    wide.max_episode_size_bytes = Some(500);
+    wide.min_bitrate_kbps = Some(3000);
+    wide.exclude_tags = vec!["dv_only".into()];
+    wide.blocked_groups = vec!["Other".into()];
+    let roles = BTreeSet::from(["member".to_owned()]);
+    let id = Uuid::now_v7();
+    let ranking = effective_policy(&config, id, &roles, Some("broad"))?.ranking;
+    assert_eq!(ranking.min_episode_size_bytes, Some(120));
+    assert_eq!(ranking.max_episode_size_bytes, Some(500));
+    assert_eq!(ranking.min_bitrate_kbps, Some(3000));
+    assert_eq!(ranking.max_bitrate_kbps, Some(12000));
+    assert_eq!(ranking.exclude_tags, ["dv_only", "cam"]);
+    assert_eq!(ranking.blocked_groups, ["Other", "Disallowed"]);
+    assert_eq!(ranking.preferred_audio_languages, ["ja"]);
+    let Some(wide) = config.ranking_profiles.get_mut("wide") else {
+        panic!("missing test variant")
+    };
+    wide.max_episode_size_bytes = Some(100);
+    assert!(effective_policy(&config, id, &roles, Some("broad")).is_err());
+    Ok(())
+}

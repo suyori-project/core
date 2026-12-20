@@ -9,6 +9,9 @@ fn hash() -> String {
 pub(super) async fn search(peer: &Catalog) -> SearchByIdsResponse {
     let name = &peer.manifest.id;
     peer.log(&format!("search {name}"));
+    if peer.mode() == "ranking" {
+        return ranking::search(peer);
+    }
     if peer.mode() != "parallel" {
         return SearchByIdsResponse {
             candidates: (0..50)
@@ -139,6 +142,10 @@ impl ReleaseIntelligencePluginService for Catalog {
                     .iter()
                     .all(|item| item.payload_uri.is_empty())
             );
+            if self.mode() == "ranking" {
+                ranking::verify(&req.candidates);
+                self.log("typed analysis");
+            }
             self.log(&format!("intel_batch {}", req.candidates.len()));
             return Ok(Response::new(AnalyzeCandidatesResponse {
                 signals: req

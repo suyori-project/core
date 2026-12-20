@@ -82,6 +82,7 @@ impl Attempt<'_> {
                     profile: self.client,
                     policy: &self.policy.delivery,
                     plugin,
+                    release: &chosen.parsed,
                 };
                 match delivery
                     .deliver(&source, &mut pending.resources, decisions)

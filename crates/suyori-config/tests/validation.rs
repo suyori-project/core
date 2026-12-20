@@ -193,3 +193,43 @@ ranking_profiles:
         assert!(ServerConfig::from_yaml_str(&invalid).is_err());
     }
 }
+
+#[test]
+fn release_rules_require_normalized_tags_valid_languages_and_intersecting_bounds()
+-> Result<(), Box<dyn std::error::Error>> {
+    let yaml = format!(
+        "{SAMPLE_CONFIG}
+ranking_profiles:
+  default:
+    exclude_tags: [cam, ts, hardsub, dv_only, dts-hd]
+    preferred_audio_languages: [ja, en-US]
+    preferred_subtitle_languages: [en]
+    preferred_groups: [Orbit, Pine]
+    blocked_groups: [Reject]
+    min_episode_size_bytes: 10
+    max_episode_size_bytes: 20
+    min_bitrate_kbps: 1000
+    max_bitrate_kbps: 12000
+"
+    );
+    let config = ServerConfig::from_yaml_str(&yaml)?.config;
+    let profile = &config.ranking_profiles["default"];
+    assert_eq!(profile.blocked_groups, ["Reject"]);
+    assert_eq!(profile.preferred_audio_languages, ["ja", "en-US"]);
+    assert_eq!(profile.max_bitrate_kbps, Some(12000));
+    for invalid in [
+        yaml.replace("cam, ts", "cam, cam"),
+        yaml.replace("cam, ts", "CAM, ts"),
+        yaml.replace("en-US", "not_a_language"),
+        yaml.replace("Orbit, Pine", "Orbit, Orbit"),
+        yaml.replace("Reject", "''"),
+        yaml.replace("bytes: 10", "bytes: 21"),
+        yaml.replace("bytes: 20", "bytes: 0"),
+        yaml.replace("kbps: 1000", "kbps: 13000"),
+        yaml.replace("kbps: 12000", "kbps: 4294967296"),
+        yaml.replace("kbps: 1000", "kbps: 0"),
+    ] {
+        assert!(ServerConfig::from_yaml_str(&invalid).is_err());
+    }
+    Ok(())
+}

@@ -1,14 +1,17 @@
 //! Gather equivalent releases before any source or intelligence call.
 //! Local IDs never establish cross-indexer identity.
 use super::super::helpers::{option_id, protocol_name, safe_label};
+use super::super::metadata;
 use super::{Candidates, allows};
 use std::collections::{BTreeMap, HashSet};
 use suyori_config::RankingProfileConfig;
 use suyori_contracts::suyori::plugin::v1::{ReleaseCandidate, ReleaseProtocol};
+use suyori_domain::playback::ParsedRelease;
 
 pub(super) struct Release {
     pub indexer: String,
     pub candidate: ReleaseCandidate,
+    pub parsed: ParsedRelease,
     pub key: String,
 }
 
@@ -18,6 +21,7 @@ impl Release {
     }
 
     fn absorb(&mut self, indexer: &str, mut incoming: ReleaseCandidate) {
+        self.parsed.include(metadata::observations(&incoming));
         let best = &mut self.candidate;
         // A handle and its local identifier must travel together.
         if best.payload_uri.is_empty() && !incoming.payload_uri.is_empty() {
@@ -36,28 +40,11 @@ impl Release {
         if best.published_at.as_option().is_none() {
             best.published_at = incoming.published_at;
         }
-        best.release_group = best.release_group.take().or(incoming.release_group);
-        best.revision_tag = best.revision_tag.take().or(incoming.revision_tag);
-        best.dolby_vision_profile = best.dolby_vision_profile.or(incoming.dolby_vision_profile);
-        best.hdr_profile = best.hdr_profile.or(incoming.hdr_profile);
-        best.per_episode_size_bytes = best
-            .per_episode_size_bytes
-            .max(incoming.per_episode_size_bytes);
-        best.is_season_pack = best.is_season_pack.max(incoming.is_season_pack);
-        best.bit_depth = best.bit_depth.or(incoming.bit_depth);
-        best.source_tier = best.source_tier.take().or(incoming.source_tier);
-        best.bitrate_kbps = best.bitrate_kbps.max(incoming.bitrate_kbps);
         for (key, value) in incoming.attributes {
             best.attributes.entry(key).or_insert(value);
         }
         for (target, additional) in [
             (&mut best.languages, &mut incoming.languages),
-            (&mut best.audio_languages, &mut incoming.audio_languages),
-            (
-                &mut best.subtitle_languages,
-                &mut incoming.subtitle_languages,
-            ),
-            (&mut best.tags, &mut incoming.tags),
             (
                 &mut best.merged_indexer_ids,
                 &mut incoming.merged_indexer_ids,
@@ -129,6 +116,7 @@ pub(super) fn merge(
                     key.clone(),
                     Release {
                         indexer: indexer.clone(),
+                        parsed: metadata::observations(&item),
                         candidate: item,
                         key,
                     },
@@ -147,7 +135,7 @@ pub(super) fn merge(
                 results.reject(
                     "guardrail",
                     &release.option("indexer"),
-                    "unknown or excessive release size",
+                    "unknown release size or above max_size_bytes",
                 );
                 return false;
             }

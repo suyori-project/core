@@ -20,17 +20,24 @@ use suyori_contracts::suyori::common::v1::{
 };
 use suyori_contracts::suyori::plugin::v1::{ReleaseCandidate, StorageItem};
 use suyori_domain::media::{CanonicalEpisode, CanonicalMedia};
-use suyori_domain::playback::{CandidateInput, FallbackDecisionRecord, IntelSignal};
+use suyori_domain::playback::{
+    CandidateInput, EpisodeContext, FallbackDecisionRecord, IntelSignal,
+};
 
 pub(super) struct Refs {
     pub media: CanonicalRef,
+    sizing: EpisodeContext,
     pub episode: Option<EpisodeRef>,
     indexer: CanonicalRef,
     search_title: String,
 }
 
 impl Refs {
-    pub fn new(media: &CanonicalMedia, episode: Option<&CanonicalEpisode>) -> Self {
+    pub fn new(
+        media: &CanonicalMedia,
+        episode: Option<&CanonicalEpisode>,
+        episodes: &[CanonicalEpisode],
+    ) -> Self {
         let ext_ids_proto: Vec<ExternalId> = media
             .external_ids
             .iter()
@@ -51,6 +58,7 @@ impl Refs {
         let indexer_ref_proto = build_indexer_canonical_ref(media, &ext_ids_proto);
         Self {
             media: canonical_ref_proto,
+            sizing: EpisodeContext::new(media, episode, episodes),
             indexer: indexer_ref_proto,
             search_title: media.primary_title.trim().to_owned(),
             episode: episode.and_then(|e| episode_to_proto(e).episode_ref.into_option()),

@@ -7,7 +7,9 @@ mod policy;
 mod rank;
 
 pub use delivery::negotiate_delivery;
-pub use parse::{ParsedRelease, parse_release_title};
+pub use parse::{
+    DolbyVision, EpisodeContext, ParsedRelease, normalize_language, parse_release_title,
+};
 pub use policy::{PlaybackPolicy, effective_policy, matching_variant};
 pub use rank::rank_candidates;
 
@@ -35,6 +37,9 @@ pub struct CandidateInput {
     pub candidate_id: String,
     /// Release title.
     pub title: String,
+    /// Normalized typed observations. Title-only callers can leave this absent.
+    #[serde(default)]
+    pub parsed: Option<ParsedRelease>,
     /// Protocol name (`bittorrent`, `usenet_nzb`, `http_direct`, `storage_path`).
     pub protocol: String,
     /// Size in bytes.

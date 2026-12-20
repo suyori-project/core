@@ -1,0 +1,138 @@
+# Hand-curated filenames representative of common release conventions.
+# No provider output, URLs, identifiers or payloads. The group names are examples.
+# Each row is title|space-separated assertions. A bare assertion names a tag.
+# Anime entries, OVAs, multi-cour releases, ranges and language lists
+[Orbit] Frieren - 01v2 [1080p][HEVC x265 10bit][Dual-Audio][FLAC].mkv|group=Orbit height=1080 video=hevc depth=10 revision=v2 dual_audio audio=flac container=mkv single
+[Pine] Cowboy Bebop - 26 [BD 1920x1080 Hi10P FLAC].mkv|group=Pine height=1080 video=h264 depth=10 audio=flac source=bluray single
+[Harbor] Violet Evergarden - 01-13 [BDRip 1080p][JPN Audio][ENG Subs].mkv|pack=13 lang=ja subs=en source=bluray height=1080
+[Comet] Steins;Gate - 24v3 [720p][AAC 2.0][AVC].mp4|revision=v3 video=h264 channels=2 audio=aac height=720 container=mp4
+[Orbit] Neon Genesis Evangelion - 01 ~ 26 [1080p Blu-Ray FLAC]|pack=26 height=1080 source=bluray audio=flac
+[Pine] K-On! S01 [Complete][720p][DTS-HD MA 5.1]|pack season=1 audio=dts-hd channels=6
+[Amber] Bocchi the Rock! - 07 [ENG DUB] [AV1 10-Bit][1080p].mkv|lang=en dub video=av1 depth=10 height=1080 single
+[Comet] The Apothecary Diaries Cour 2 [13-24][Dual Audio][WEB-DL]|dual_audio source=web-dl pack=12
+[Orbit] Fullmetal Alchemist Brotherhood [01–64] [BD 1080p x264] [JPN ENG][Subs: ENG FRA]|pack=64 dual_audio lang=en,ja subs=en,fr video=h264
+[Pine] Ghost in the Shell Stand Alone Complex S02E11 [BluRay 1080p][AAC5.1]|season=2 single channels=6 audio=aac source=bluray
+[Harbor] One Piece - 1104 [1080p][AV1][Hardsub]|single video=av1 hardsub height=1080
+[Maple] Dragon Ball Z E001-E291 [480p][AC3 2.0]|pack=291 height=480 audio=ac3 channels=2
+[Amber] Mushishi - 03 [DVD][480p x264 AAC][ENG SUB].mkv|single height=480 video=h264 audio=aac subs=en sub
+[Pine] Your Name. Movie [2160p UHD BluRay REMUX TrueHD 5.1 HDR10]|single source=remux height=2160 channels=6 audio=truehd hdr=hdr10
+[Orbit] Howl's Moving Castle Movie [1920x1036 AVC][Japanese Audio][English Subs]|single height=1036 video=h264 lang=ja subs=en
+[Comet] Hellsing Ultimate OVA 02 [BD 1080p x265 FLAC]|single special audio=flac video=hevc source=bluray
+[Pine] FLCL OVA [01-06][BD][Dual_Audio][AAC]|pack=6 special dual_audio audio=aac
+[Harbor] Hunter x Hunter (2011) - 148 [720p HEVC Opus]|height=720 video=hevc audio=opus single
+[Maple] Chainsaw Man - 12v2 [WEBRip 1080p][ENG DUB][AAC 2.0]|revision=v2 source=webrip lang=en audio=aac channels=2 dub
+[Amber] Delicious in Dungeon - 01 [JPN ENG GER][Subtitles: ENG SPA ITA]|dual_audio lang=de,en,ja subs=en,es,it single
+[Comet] Demon Slayer S03E02 [1080p][MULTi][Multi-Subs][DDP 5.1]|single multi sub audio=eac3 channels=6
+[Maple] Tokyo Godfathers Movie [1080p][H.264][AAC-LC]|single height=1080 video=h264 audio=aac
+[Pine] Odd Taxi Batch [WEB-DL HEVC 10bit][JPN Audio][FRE Subs]|pack source=web-dl video=hevc depth=10 lang=ja subs=fr
+[Harbor] A Silent Voice Movie [Blu-ray HEVC Main10 DTS-HD MA 5.1]|single source=bluray depth=10 channels=6 audio=dts-hd
+[Orbit] Beastars S02E01-E12 [WebDL 1080p][DD+5.1][Dual.Audio]|pack=12 season=2 source=web-dl channels=6 dual_audio audio=eac3
+[Pine] March Comes in Like a Lion Cour 1 [01-11] 720p Hi10P|pack=11 video=h264 depth=10 height=720
+[Amber] Vinland Saga S02 [Batch][1080p x265 10-bit][TrueHD 7.1]|pack season=2 video=hevc depth=10 audio=truehd channels=8
+[Maple] Cyberpunk Edgerunners ONA [01-10][MULTI][HEVC][DV P5]|pack=10 special multi video=hevc dv_only hdr=dolby_vision
+[Harbor] Death Note - 37 [BDRip x264 FLAC][Eng Subbed]|single source=bluray audio=flac subs=en video=h264
+[Orbit] Mobile Suit Gundam 0080 OVA 06 [1440x1080][AVC 8bit]|single special height=1080 depth=8 video=h264
+[Pine] Mob Psycho 100 III - 09 [WEB-DL 1080p AAC 2.0][Softsubs]|single source=web-dl channels=2 sub !hardsub
+[Comet] The Tatami Galaxy Episodes 01 to 11 [BluRay][AV1]|pack=11 source=bluray video=av1
+[Maple] Re:Zero Cour 2 [14-25][720p][JPN][ENG SUBS]|pack=12 lang=ja subs=en height=720
+[Amber] Yuru Camp - 01 [1080p][10-bit HEVC][JPN Audio]|single !cam height=1080 depth=10 video=hevc lang=ja
+[Pine] Haikyu!! S04 Complete [01-25][HEVC][Opus 2.0]|pack=25 season=4 channels=2 audio=opus
+[Orbit] Summer Wars Movie [4K Remux DoVi P8.1 DTS-HD.MA.5.1]|single dv_hdr10 source=remux height=2160 audio=dts-hd channels=6
+# Shows and seasons
+The.Expanse.S03E05.1080p.WEB-DL.DDP5.1.H.264-North.mkv|group=North season=3 single source=web-dl height=1080 audio=eac3 channels=6 video=h264
+The.Wire.S01.720p.HDTV.x264-Field|group=Field season=1 pack source=hdtv video=h264
+Breaking.Bad.S05E01-E08.2160p.WEBRip.HEVC.DD5.1-Bay|pack=8 season=5 source=webrip video=hevc audio=ac3 channels=6
+Better.Call.Saul.S06E08-13.1080p.BluRay.DTS.x264-Ridge|pack=6 season=6 audio=dts source=bluray group=Ridge
+Chernobyl.S01E01E02.1080p.WEB-DL.DD+.5.1.H264-River|pack=2 source=web-dl audio=eac3 channels=6 video=h264
+Andor.S01E12.2160p.DV.P5.WEB-DL.H265.Atmos-Sky|single dv_only !dv_hdr10 atmos video=hevc source=web-dl
+Severance.S02E03.2160p.DoVi.P8.1.HDR10.HEVC.DDP5.1-Bay|single dv_hdr10 !dv_only audio=eac3 channels=6
+Dark.S01.Complete.GER.Audio.ENG.Subs.1080p.WEBRip-Elm|pack season=1 lang=de subs=en source=webrip
+Doctor.Who.2005.S04E03.PROPER.720p.HDTV.x264-Park|single season=4 revision=proper height=720 source=hdtv
+Sherlock.S02E01.REPACK.1080p.Bluray.DTS-HD.MA.5.1-Elm|single revision=repack group=Elm channels=6 audio=dts-hd
+Lost.S01-S06.Complete.Series.BluRay.1080p.x264-Harbor|pack multiple height=1080 video=h264 source=bluray
+The.Last.of.Us.S01E09.2160p.Dolby.Vision.WEB-DL.H.265-Hill|single hdr=dolby_vision !dv_only !dv_hdr10 video=hevc
+Planet.Earth.II.S01E04.2160p.UHD.HLG.HEVC.10bit-Oak|single hdr=hlg height=2160 depth=10 video=hevc
+Band.of.Brothers.S01.Blu-Ray.REMUX.AVC.DTS-HD.MA.5.1-Pine|pack source=remux video=h264 audio=dts-hd channels=6
+The.Office.US.S03E08.720p.WEB-DL.AAC2.0.H264-Sun|single season=3 source=web-dl channels=2 video=h264
+The.Bear.S02E01.1080p.WEB-DL.DDP5.1.H264|single source=web-dl no-group audio=eac3 channels=6
+Slow.Horses.S03E04.2160p.WEB-DL.DoVi.HDR10+.HEVC-Rose|single source=web-dl dv_hdr10 video=hevc
+Parks.and.Recreation.S01E03.480p.WEBRip.x264.AC-3.2.0|single height=480 source=webrip audio=ac3 channels=2
+Black.Mirror.S06E01.2160p.HDR10Plus.HEVC.Atmos-Gate|single hdr=hdr10_plus atmos video=hevc
+The.Sopranos.Season.3.Complete.1080p.Bluray.DTS|pack season=3 source=bluray audio=dts
+Twin.Peaks.S01.1080p.BluRay.x264.FLAC.2.0-Forest|pack group=Forest source=bluray channels=2 audio=flac
+House.M.D.S02E19.720p.HDTV.x264.AAC-Grove|single source=hdtv audio=aac group=Grove
+Mr.Robot.S04E13.1080p.WEB-DL.E-AC-3.5.1.AVC-Bridge|single source=web-dl audio=eac3 channels=6 video=h264
+Foundation.S01E01.DV.HEVC.2160p.WEB-DL|single no-group hdr=dolby_vision !dv_only !dv_hdr10
+Firefly.1x02.720p.BluRay.x264.AC3.5.1|single source=bluray audio=ac3 channels=6
+Fargo.S05E01.2160p.HDR10.WEBDL.DDP.5.1.H265-Delta|single hdr=hdr10 source=web-dl video=hevc
+True.Detective.S01E01.1080p.BDRemux.AVC.DTSHD.MA.5.1|single source=remux video=h264 audio=dts-hd channels=6
+Community.S03E03.720p.HDTV.X264.AAC2.0|single source=hdtv video=h264 channels=2
+Stranger.Things.S04E01-E09.4K.DV.HEVC.WEB-DL|pack=9 height=2160 source=web-dl !dv_only
+Arcane.S02E08.1080p.WEBRip.AV1.10bit.Opus|single source=webrip video=av1 depth=10 audio=opus
+Hannibal.S03E07.1080p.BluRay.10bit.x265.DTS.5.1|single height=1080 depth=10 video=hevc channels=6
+The.Crown.S04E02.2160p.DV.Profile.5.HEVC|single dv_only !dv_hdr10 video=hevc
+Succession.S04E10.1080p.WEB-DL.DDP5.1.Atmos.H264-Moon|single group=Moon channels=6 atmos video=h264
+The.X.Files.S01E01.720p.HDTV.AC3.2.0.x264|single height=720 source=hdtv audio=ac3 channels=2
+Mindhunter.S01.1080p.WEB-DL.AAC.5.1.MULTI|pack multi audio=aac channels=6
+Peaky.Blinders.S06E06.REPACK2.1080p.BluRay.HEVC|single revision=repack video=hevc source=bluray
+# Standalone films and quality warnings
+Blade.Runner.2049.2017.2160p.UHD.BluRay.REMUX.HEVC.TrueHD.7.1.Atmos-Hill.mkv|source=remux video=hevc audio=truehd channels=8 group=Hill container=mkv atmos
+Dune.2021.2160p.WEB-DL.DV.P5.HEVC.DDP5.1|dv_only source=web-dl height=2160 video=hevc channels=6
+Dune.Part.Two.2024.2160p.UHD.BluRay.DV.P8.1.HDR10.TrueHD7.1-Tree|dv_hdr10 source=bluray audio=truehd channels=8 group=Tree
+The.Matrix.1999.1080p.BluRay.AVC.DTS-HD.MA.5.1-Tree|source=bluray audio=dts-hd video=h264 channels=6
+Arrival.2016.REPACK.2160p.HDR10+.HEVC.Blu-Ray-Oak|revision=repack group=Oak hdr=hdr10_plus source=bluray video=hevc
+Inception.2010.1080p.BluRay.x264.DTS.5.1-Pine|video=h264 audio=dts channels=6 source=bluray
+Interstellar.2014.2160p.BluRay.HDR10.DTS-HD.MA.5.1|height=2160 hdr=hdr10 audio=dts-hd channels=6
+Parasite.2019.KOR.Audio.ENG.Sub.1080p.BluRay.x264|lang=ko subs=en video=h264 source=bluray
+Portrait.of.a.Lady.on.Fire.2019.FRENCH.1080p.BluRay.FLAC.5.1|lang=fr source=bluray audio=flac channels=6
+The.Grand.Budapest.Hotel.2014.1080p.WEBRip.AAC.2.0|height=1080 source=webrip channels=2 audio=aac
+Moonlight.2016.1080p.BluRay.HEVC.10-bit.AAC5.1|video=hevc depth=10 audio=aac channels=6
+La.La.Land.2016.720p.HDTV.x264.AC3|height=720 source=hdtv video=h264 audio=ac3
+It.2017.1080p.HDCAM.AAC2.0-Creek|cam low_quality lang= channels=2 audio=aac
+Nope.2022.720p.HDTS.x264.AAC-Lake|ts low_quality !cam video=h264 height=720
+Get.Out.2017.TELESYNC.720p.x264|ts telesync low_quality height=720 video=h264
+The.Batman.2022.CAMRip.480p.MP3.2.0|cam low_quality height=480 audio=mp3 channels=2
+Tenet.2020.HC.HDRip.1080p.AAC|hardsub height=1080 audio=aac
+Knives.Out.2019.1080p.WEB-DL.Hard-Subbed.H.264|hardsub source=web-dl video=h264 !ts
+Heat.1995.1080p.BluRay.REMUX.AVC.DTSHDMA.5.1|source=remux video=h264 audio=dts-hd channels=6
+Mad.Max.Fury.Road.2015.2160p.HDR10.HEVC.Atmos.TrueHD7.1|height=2160 hdr=hdr10 video=hevc atmos channels=8
+Oppenheimer.2023.1080p.TS.AC3.2.0|ts low_quality !cam audio=ac3 channels=2
+Barbie.2023.720p.CAM.x264.AAC|cam low_quality video=h264 height=720
+The.Creator.2023.1080p.TELECINE.HEVC|telecine low_quality video=hevc
+Whiplash.2014.DVDScr.480p.x264|low_quality height=480 video=h264
+The.Prestige.2006.1080p.PROPER.BluRay.x264.DTS|revision=proper source=bluray audio=dts video=h264
+The.Dark.Knight.2008.2160p.HDR10plus.BluRay.HEVC.10bit|hdr=hdr10_plus depth=10 video=hevc source=bluray
+Everything.Everywhere.All.at.Once.2022.1080p.AV1.Opus.5.1.webm|height=1080 video=av1 audio=opus channels=6 container=webm
+The.Truman.Show.1998.720p.AVC.AAC.mp4|height=720 video=h264 audio=aac container=mp4
+Casablanca.1942.1080p.BluRay.FLAC.1.0.x264|source=bluray audio=flac channels=1 video=h264
+Seven.Samurai.1954.1080p.BluRay.JPN.Audio.ENG.Subs.FLAC|lang=ja subs=en audio=flac !cam
+City.of.God.2002.POR.Audio.ENG.Subs.1080p.WEBRip|lang=pt subs=en source=webrip
+Roma.2018.2160p.WEB-DL.Dolby.Vision.Profile.8.1.HEVC|dv_hdr10 source=web-dl hdr=dolby_vision
+Alien.1979.2160p.BluRay.HEVC.HDR10+.DTS-HD.MA.5.1|video=hevc hdr=hdr10_plus channels=6 audio=dts-hd
+The.Farewell.2019.1080p.WEB-DL.H264.AAC.2.0|no-group source=web-dl video=h264 channels=2
+The.Lighthouse.2019.1080p.BluRay.HEVC.12bit.5.1ch|depth=12 channels=6 video=hevc source=bluray
+The.Social.Network.2010.1080p.H.264.Blu-Ray|no-group height=1080 video=h264 source=bluray
+# Ambiguous separators, multiple ranges, language aliases and lossless tracks
+[Oak] Bleach [01-12] + [13-24] [BD 1080p Dual-Audio][JA/EN]|pack=24 lang=en,ja dual_audio source=bluray
+[Harbor] Violet Evergarden [01-08] [07-13] [BD 1080p]|pack=13 source=bluray group=Harbor
+Silo.S01E01-S01E10.WEB-DL.1080p.AAC|season=1 pack=10 audio=aac source=web-dl
+[1080p HEVC] Dark S02E12 [JPN Audio] [ENG SUBS]|no-group height=1080 video=hevc single lang=ja subs=en
+The.Batman.2022.1080p-CAM.mkv|no-group cam low_quality container=mkv
+Station.Eleven.S01E01.1080p-Hardsub|hardsub single no-group
+The.Alienist.S02E04.1080p.HDTV.AAC.ts|!ts single source=hdtv
+Dunkirk.2017.2160p.REMUX.TrueHD.7.1.DTS-HD.MA.5.1|truehd dts-hd audio=truehd channels=8 source=remux
+Castle.in.the.Sky.Movie.1080p.DV.P8.4.HEVC|single hdr=dolby_vision !dv_hdr10 !dv_only
+Sicario.2015.2160p.DV.P5.HDR10.HEVC|dv_only !dv_hdr10 video=hevc
+# Part and cour numbers do not count towards episode ranges
+Show.Cour.2.E01v3.10bit.mkv|single revision=v3 depth=10 container=mkv
+Series Part 2 - 17v2 [1080p]|single revision=v2 height=1080
+Show Cour 2 - 17|single !season_pack
+Show Cour 2 - 13-24 [1080p]|pack=12 height=1080
+Show.Cour.2.1080p.HEVC.mkv|pack height=1080 video=hevc
+Series Part 2 - 01-12 [1080p]|pack=12 height=1080
+Show Season 2 - 17 [720p]|single season=2 height=720
+Show Cour 2 Episodes 13-24 [HEVC]|pack=12 video=hevc
+Show.Cour.2.-.17v2.mkv|single revision=v2 container=mkv
+Series.Cour.2-17v2.1080p|single revision=v2 height=1080
+Series Part 2 – 17 [720p]|single height=720
+Show Cour 2-13-24 [HEVC]|pack=12 video=hevc

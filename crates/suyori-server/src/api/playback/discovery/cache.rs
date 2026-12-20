@@ -19,6 +19,7 @@ fn key(state: &CoreState, refs: &Refs, search: &Search<'_>) -> Option<String> {
         search.client,
         &state.effective_config.config.plugins,
         &refs.indexer,
+        refs.sizing,
         &refs.episode,
         &refs.search_title,
     ))

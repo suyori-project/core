@@ -1,7 +1,7 @@
 //! Normalize client playback hints and return the ranked, opaque selection list.
 use super::discovery::Candidates;
-use super::helpers::{normalize_container, safe_label};
-use super::source::hdr_profile;
+use super::helpers::normalize_container;
+use super::metadata;
 use super::transform::{canonical_codec, hdr_name};
 use crate::ops::to_proto_delivery_mode;
 use crate::state::CoreState;
@@ -34,7 +34,7 @@ pub(super) fn policy(
         user_agent,
     );
     effective_policy(config, profile.profile_id, &profile.roles, variant)
-        .map_err(|_| ConnectError::permission_denied("no permitted playback protocols"))
+        .map_err(|_| ConnectError::permission_denied("playback policy restrictions do not overlap"))
 }
 
 pub(super) fn profile(client_proto: &ClientCapabilities) -> ClientProfile {
@@ -101,9 +101,18 @@ pub(super) fn choices(
                 height: r.parsed.height,
                 video_codec: r.parsed.video_codec.clone(),
                 audio_codec: r.parsed.audio_codec.clone(),
-                hdr_profile: (r.parsed.hdr_profile != "sdr"
-                    || r.candidate.title.to_ascii_lowercase().contains("sdr"))
-                .then(|| hdr_profile(&r.parsed.hdr_profile).into()),
+                hdr_profile: metadata::hdr(&r.parsed),
+                dolby_vision_profile: metadata::vision(&r.parsed),
+                audio_languages: r.parsed.audio_languages.clone(),
+                subtitle_languages: r.parsed.subtitle_languages.clone(),
+                release_group: r.parsed.release_group.clone(),
+                revision_tag: r.parsed.revision_tag.clone(),
+                source_tier: r.parsed.source_tier.clone(),
+                tags: r.parsed.tags.clone(),
+                per_episode_size_bytes: r.parsed.per_episode_size_bytes,
+                is_season_pack: r.parsed.is_season_pack,
+                bit_depth: r.parsed.bit_depth,
+                bitrate_kbps: r.parsed.bitrate_kbps,
                 audio_channels: r.parsed.audio_channels,
                 dual_audio: r.parsed.is_dual_audio.then_some(true),
                 ..Default::default()
@@ -116,41 +125,9 @@ pub(super) fn choices(
                 option
                     .content_identity
                     .clone_from(&release.content_identity);
-                option.audio_languages = labels(&release.audio_languages);
-                option.subtitle_languages = labels(&release.subtitle_languages);
-                option.release_group = release
-                    .release_group
-                    .as_deref()
-                    .map(safe_label)
-                    .filter(|s| !s.is_empty());
-                option.revision_tag = release
-                    .revision_tag
-                    .as_deref()
-                    .map(safe_label)
-                    .filter(|s| !s.is_empty());
-                option.source_tier = release
-                    .source_tier
-                    .as_deref()
-                    .map(safe_label)
-                    .filter(|s| !s.is_empty());
-                option.tags = labels(&release.tags);
-                option.dolby_vision_profile = release.dolby_vision_profile;
-                option.hdr_profile = release.hdr_profile.or(option.hdr_profile);
-                option.per_episode_size_bytes = release.per_episode_size_bytes;
-                option.is_season_pack = release.is_season_pack;
-                option.bit_depth = release.bit_depth;
-                option.bitrate_kbps = release.bitrate_kbps;
                 option.cache_progress = candidates.progress.get(&option.option_id).cloned().into();
             }
             option
         })
-        .collect()
-}
-
-fn labels(items: &[String]) -> Vec<String> {
-    items
-        .iter()
-        .map(|s| safe_label(s))
-        .filter(|s| !s.is_empty())
         .collect()
 }

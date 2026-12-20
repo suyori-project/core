@@ -1,3 +1,4 @@
+mod traits;
 use std::collections::BTreeMap;
 use suyori_config::{DeliveryPolicyConfig, RankingProfileConfig};
 
@@ -92,7 +93,16 @@ pub fn rank_candidates(
             continue;
         }
 
-        let parsed = parse_release_title(&cand.title);
+        let parsed = traits::observations(cand);
+        if let Some(reason) = traits::rejected(profile, &parsed) {
+            decisions.push(FallbackDecisionRecord {
+                step: "guardrail".into(),
+                candidate_id: cand.candidate_id.clone(),
+                outcome: "rejected".into(),
+                reason,
+            });
+            continue;
+        }
         let mut score: i32 = match cand.availability {
             CandidateAvailabilityState::InstantCached => 300,
             CandidateAvailabilityState::OnDemandStreamable => 200,
@@ -100,7 +110,8 @@ pub fn rank_candidates(
             CandidateAvailabilityState::Unavailable => -1000,
         };
 
-        let mut badges = Vec::new();
+        score += traits::bonus(profile, &parsed);
+        let mut badges = traits::badges(&parsed);
         if let Some(h) = parsed.height {
             badges.push(format!("{h}p"));
             if client.max_height == 0 || h <= client.max_height {
@@ -145,7 +156,9 @@ pub fn rank_candidates(
             container: parsed.container.clone().unwrap_or_default(),
             video_codec: parsed.video_codec.clone().unwrap_or_default(),
             audio_codec: parsed.audio_codec.clone().unwrap_or_default(),
-            hdr_profile: parsed.hdr_profile.clone(),
+            hdr_profile: parsed
+                .compatible_hdr(&parsed.hdr_profile, &client.hdr_profiles)
+                .into(),
             height: parsed.height.unwrap_or_default(),
             supports_direct_redirect: cand.protocol != "storage_path"
                 && delivery_policy.prefer_direct_redirect,

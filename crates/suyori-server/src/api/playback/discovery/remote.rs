@@ -1,6 +1,7 @@
 //! Search concurrently, merge identities, then check each source and analyst
 //! once per batch. Arrival order must never decide provenance or score.
 use super::super::helpers::{protocol_name, safe_label};
+use super::super::metadata;
 use super::batch;
 use super::merge::{self, Release};
 use super::{Candidates, Refs, ReleaseRoute};
@@ -75,7 +76,13 @@ pub(in crate::api::playback) async fn remote(
             Err(_) => results.reject("indexer_search", &id, "indexer unavailable"),
         }
     }
-    let releases = merge::merge(found, ranking, &mut results);
+    let mut releases = merge::merge(found, ranking, &mut results);
+    for release in &mut releases {
+        release
+            .parsed
+            .estimate(release.candidate.size_bytes, refs.sizing);
+        metadata::publish(&mut release.candidate, &release.parsed);
+    }
     if releases.is_empty() {
         return results;
     }
@@ -275,6 +282,7 @@ impl Candidates {
         self.inputs.push(CandidateInput {
             candidate_id: key.clone(),
             title: safe_label(&candidate.title),
+            parsed: Some(release.parsed.clone()),
             protocol: protocol_name(candidate.protocol).into(),
             size_bytes: candidate.size_bytes,
             availability,

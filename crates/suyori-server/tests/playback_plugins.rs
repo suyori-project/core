@@ -3,6 +3,8 @@
 
 #[path = "playback_plugins/discovery.rs"]
 mod discovery;
+#[path = "playback_plugins/ranking.rs"]
+mod ranking;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;

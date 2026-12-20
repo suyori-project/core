@@ -91,6 +91,7 @@ fn indexer_ref_skips_blank_primary_title() {
 fn sample_ranked(id: &str, score: i32, mode: DeliveryMode) -> RankedCandidate {
     RankedCandidate {
         candidate: CandidateInput {
+            parsed: None,
             candidate_id: id.into(),
             title: id.into(),
             protocol: "http_direct".into(),
@@ -173,4 +174,36 @@ fn negotiation_failure_trace_preserves_prior_decisions_and_mismatch_without_urls
     assert_eq!(decisions[2].step, "negotiation");
     assert_eq!(decisions[2].outcome, "rejected");
     assert!(decisions[2].reason.contains("no playback_transform worker"));
+}
+
+#[test]
+fn season_sizing_ignores_other_seasons_and_nonregular_episodes() {
+    use suyori_domain::media::{CanonicalEpisode, EpisodeKind};
+    use suyori_domain::playback::EpisodeContext;
+    let mut media = sample_media("Example");
+    media.domain = MediaDomain::Show;
+    media.anime_format = None;
+    let episode = |season, number, kind| CanonicalEpisode {
+        canonical_episode_id: Uuid::now_v7(),
+        canonical_media_id: media.canonical_id,
+        kind,
+        season_number: Some(season),
+        episode_number: number,
+        absolute_number: None,
+        titles: vec![],
+        aired_at: None,
+        runtime_seconds: Some(3_600),
+    };
+    let episodes = [
+        episode(2, 1, EpisodeKind::Regular),
+        episode(2, 2, EpisodeKind::Regular),
+        episode(2, 3, EpisodeKind::Special),
+        episode(1, 1, EpisodeKind::Regular),
+    ];
+    let context = EpisodeContext::new(&media, Some(&episodes[0]), &episodes);
+    assert_eq!(context.season, Some(2));
+    assert_eq!(context.regular_count, Some(2));
+    assert_eq!(context.runtime_seconds, Some(3_600));
+    let gapped = EpisodeContext::new(&media, Some(&episodes[1]), &episodes[1..]);
+    assert_eq!(gapped.regular_count, None);
 }

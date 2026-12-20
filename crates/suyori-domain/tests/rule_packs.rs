@@ -8,6 +8,7 @@ use suyori_domain::playback::{
 #[test]
 fn selected_packs_control_weight_overrides_and_badges() {
     let candidate = CandidateInput {
+        parsed: None,
         title: "Example.Series.S01E05.1080p.WEB-DL.DDP5.1.H.264-EXAMPLE".into(),
         candidate_id: "wire".into(),
         protocol: "bittorrent".into(),
