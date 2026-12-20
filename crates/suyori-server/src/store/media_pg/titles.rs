@@ -97,6 +97,19 @@ impl DataStore {
                        AND existing.season_number IS NOT DISTINCT FROM EXCLUDED.season_number
                        AND existing IS DISTINCT FROM EXCLUDED"
                 ).bind(id).bind(Json(records)).execute(&mut *tx).await.map_err(|_|"cannot save episode merge")?;
+                // Use the same ownership projection as a later read, including
+                // when a competing title won a provider ID in another replica.
+                let episodes = sqlx::query(
+                    "SELECT * FROM mapped_episodes WHERE canonical_media_id=$1
+                     ORDER BY season_number NULLS FIRST, episode_number, kind, canonical_episode_id",
+                )
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|_| "cannot read merged episode mappings")?
+                .iter()
+                .map(episode_from_row)
+                .collect::<Result<Vec<_>, _>>()?;
                 tx.commit()
                     .await
                     .map_err(|_| "cannot commit episode merge")?;

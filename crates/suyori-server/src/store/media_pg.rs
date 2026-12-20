@@ -103,7 +103,7 @@ impl DataStore {
                     "SELECT canonical_episode_id, canonical_media_id, kind, season_number,
                             episode_number, absolute_number, titles_json, aired_at, runtime_seconds,
                             still_url, is_filler, is_recap, external_ids_json
-                     FROM canonical_episodes
+                     FROM mapped_episodes
                      WHERE canonical_media_id = $1
                      ORDER BY season_number ASC NULLS FIRST, episode_number ASC",
                 )
@@ -214,7 +214,7 @@ impl DataStore {
         let pool = self.pg_pool().ok_or("a persistent store is required")?;
         let rows=sqlx::query(
             "SELECT e.* FROM watched_episodes w
-              JOIN canonical_episodes e USING (canonical_episode_id,canonical_media_id)
+              JOIN mapped_episodes e USING (canonical_episode_id,canonical_media_id)
               JOIN profile_tracker_links l ON l.profile_id=w.profile_id
               JOIN profiles p ON p.profile_id=w.profile_id JOIN users u ON u.user_id=p.user_id
              WHERE w.profile_id=$1 AND l.plugin_id=$2 AND l.aead_nonce=$3 AND w.canonical_media_id=$4

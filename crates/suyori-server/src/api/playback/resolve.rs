@@ -21,7 +21,7 @@ use uuid::Uuid;
 
 use super::super::conversions::{proto_ts_to_offset, trace_to_proto};
 use super::cleanup::PendingPlayback;
-use super::enrichment::enrich;
+use super::enrichment::{SelectionHints, enrich};
 use super::selection::{Selection, Target};
 
 use crate::auth_ctx::{require_caller, require_owned_profile};
@@ -322,6 +322,7 @@ impl Attempt<'_> {
         chosen: &RankedCandidate,
     ) -> Prepared {
         let Opened {
+            original_size,
             mut stream,
             trace,
             mut response,
@@ -347,9 +348,12 @@ impl Attempt<'_> {
         enrich(
             self.state,
             profile,
-            self.refs,
-            self.candidates,
-            chosen,
+            SelectionHints {
+                refs: self.refs,
+                candidates: self.candidates,
+                chosen,
+                original_size,
+            },
             pending,
             &mut response,
         )

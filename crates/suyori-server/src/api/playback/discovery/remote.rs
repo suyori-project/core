@@ -188,10 +188,14 @@ async fn observe(
         if acquire {
             results.acquisition_sources.insert(source.clone());
         }
-        let mut by_id: HashMap<_, _> = availability
-            .into_iter()
-            .map(|a| (a.candidate_id.clone(), a))
-            .collect();
+        let mut by_id: HashMap<String, CandidateAvailability> = HashMap::new();
+        for mut item in availability {
+            if by_id.contains_key(&item.candidate_id) {
+                // Conflicting rows cannot identify a unique selected file.
+                item.matched_file_names.clear();
+            }
+            by_id.insert(item.candidate_id.clone(), item);
+        }
         for (candidate, release) in input.iter().zip(releases) {
             let Some(item) = by_id.remove(&candidate.candidate_id) else {
                 continue;
@@ -221,13 +225,7 @@ async fn observe(
                 .get(&candidate.candidate_id)
                 .map(Vec::as_slice)
                 .unwrap_or_default();
-            results.add(
-                &source,
-                release,
-                state,
-                hints,
-                item.cache_progress.into_option(),
-            );
+            results.add(&source, release, state, hints, item);
         }
     }
 }
@@ -298,7 +296,7 @@ impl Candidates {
         release: &Release,
         availability: CandidateAvailabilityState,
         signals: &[CandidateSignal],
-        progress: Option<CacheProgress>,
+        observation: CandidateAvailability,
     ) {
         let key = release.option(source);
         let candidate = &release.candidate;
@@ -325,7 +323,12 @@ impl Candidates {
                     .collect(),
             });
         }
-        if let Some(hint) = progress.filter(valid_progress) {
+        let matched_file = super::super::enrichment::matched_file(&observation);
+        if let Some(hint) = observation
+            .cache_progress
+            .into_option()
+            .filter(valid_progress)
+        {
             self.progress.insert(key.clone(), hint);
         }
         self.releases.insert(
@@ -333,6 +336,7 @@ impl Candidates {
             ReleaseRoute {
                 source: source.to_owned(),
                 indexer: release.indexer.clone(),
+                matched_file,
                 candidate: candidate.clone(),
             },
         );

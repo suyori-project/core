@@ -47,6 +47,8 @@ Core matches IDs within one domain and uses the first available value for each f
 
 Episode mappings translate regular episodes within their declared ranges. A special keeps its own episode kind. Core fetches episode details on demand and keeps progress counts independent of each tracker's episode numbering. Matching providers can fill missing dates, images, filler and recap markers, and episode IDs. An omitted marker means the classification is unknown.
 
+Episode IDs belong to one episode per domain for IMDb, TMDB, TVDB and AniDB episode mappings. Local episode numbers belong to their parent title. A later refresh cannot transfer an ID to a different episode. If multiple episodes already claim the same ID at upgrade, Core preserves the observations and omits the disputed ID from matching.
+
 ## Profiles and tracker sync
 
 An authenticated user can edit their own profile name, preferred languages and default media domain. The role's `multi_profile` and `max_profiles` settings govern profile creation. To remove a default profile, choose another default first.
@@ -95,6 +97,8 @@ Remote discovery results are reused for 180 seconds by default. Set `ranking_pro
 
 `ResolvePlayback` returns ranked `alternative_options`, including the active `selected_option_id`. Pass an opaque `preferred_option_id` to try that choice first. Core releases unsuccessful sessions before trying the next ranked option. A transformed stream may include chapters, a preview sheet and signed subtitle and font URLs on the worker origin. For tracks without a URL, call `FetchSubtitle`.
 
+Subtitle providers receive the selected episode and title mappings, preferred languages and, when available, a single video basename. Core omits ambiguous filenames and keeps directory names, stream URLs and request headers out of subtitle searches. A storage adapter can supply an OpenSubtitles movie hash as 16 hexadecimal digits in `StorageItem.hashes` under `moviehash`, `opensubtitles`, `opensubtitles_moviehash` or `opensubtitles-moviehash`. If a listing omits the hash and the adapter advertises that algorithm, Core checks the selected item with `StatStorageItem`. Missing or conflicting hashes leave ID and text matching available. Playback and local sidecar tracks remain available during a subtitle provider outage.
+
 If playback fails on the device, call `ReportPlaybackFailure` with the profile, active stream session ID and failure reason. Core releases that session and returns a replacement under `playback`. Each retry skips the earlier failures. When no compatible options remain, the call returns `failed_precondition`. To skip particular choices on a fresh `ResolvePlayback` request, pass `exclude_option_ids`. Keep the preferred option out of this list.
 
 For Cache & Play, choose an option with `acquisition_allowed`. This requires `cached_only: false` and a source supporting asynchronous uncached acquisition for the protocol. Set `preferred_option_id` and `acquire_uncached: true` on `ResolvePlayback`. While queued or caching, wait at least `cache_progress.retry_after_seconds` and repeat the request with `acquisition_session_id` and the same profile, title, episode, option and client. A ready reply includes `primary_stream`. A failed reply ends the request. To cancel early, pass the pending ID to `StopPlaybackSession`. Core also cleans up abandoned requests at `acquisition_expires_at`.
@@ -135,6 +139,7 @@ python3 tests/container/activity.py
 python3 tests/container/notifications.py
 python3 tests/container/airing.py
 python3 tests/container/metadata.py
+python3 tests/container/subtitles.py
 python3 tests/container/features.py
 python3 tests/container/options.py
 python3 tests/container/runtime.py

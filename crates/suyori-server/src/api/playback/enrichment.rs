@@ -9,10 +9,8 @@ use suyori_contracts::suyori::api::v1::{
 };
 use suyori_contracts::suyori::plugin::v1::{
     FetchSubtitleRequest as PluginFetchSubtitleRequest, GetPlaybackSegmentsRequest,
-    PlaybackEnrichmentPluginServiceClient, SearchSubtitlesRequest, SubtitleTrack,
-    SubtitlesPluginServiceClient,
+    PlaybackEnrichmentPluginServiceClient, SubtitleTrack, SubtitlesPluginServiceClient,
 };
-use suyori_domain::playback::RankedCandidate;
 
 use crate::auth_ctx::{require_caller, require_owned_profile};
 use crate::registry::PluginRegistry;
@@ -22,10 +20,11 @@ use crate::store::{
     playback_pg::{Access, Handle, PlaybackId, SubtitleRef},
 };
 
+mod hints;
 use super::cleanup::PendingPlayback;
-use super::discovery::{Candidates, Refs};
 use super::helpers::{file_extension, infer_subtitle_lang, parse_uuid};
 use super::source::storage_url;
+pub(super) use hints::{SelectionHints, is_moviehash, matched_file};
 
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 
@@ -42,13 +41,13 @@ fn register_track(
 pub(super) async fn enrich(
     state: &CoreState,
     profile: &ProfileRecord,
-    refs: &Refs,
-    candidates: &Candidates,
-    chosen: &RankedCandidate,
+    hints: SelectionHints<'_>,
     pending: &mut PendingPlayback,
     response: &mut ResolvePlaybackResponse,
 ) {
-    if let Some(storage) = candidates.storage.get(&chosen.candidate.candidate_id) {
+    let refs = hints.refs;
+    let chosen = hints.chosen;
+    if let Some(storage) = hints.storage() {
         for sub in &storage.sidecars {
             let language = infer_subtitle_lang(&sub.path);
             let Some(format) = file_extension(&sub.path) else {
@@ -77,42 +76,7 @@ pub(super) async fn enrich(
         }
     }
 
-    for plugin in state.plugins.by_category("subtitles") {
-        let pid = &plugin.config.id;
-        let req = SearchSubtitlesRequest {
-            media: Some(refs.media.clone()).into(),
-            episode: refs.episode.clone().into(),
-            languages: profile.preferred_subtitle_languages.clone(),
-            release_title: chosen.candidate.title.clone(),
-            ..Default::default()
-        };
-        let Ok(tracks) = state
-            .plugins
-            .execute_guarded(pid, |cfg| async move {
-                let client =
-                    SubtitlesPluginServiceClient::new(PluginRegistry::http_client_for(&cfg)?, cfg);
-                let response = client
-                    .search_subtitles(req)
-                    .await
-                    .map_err(|_| "subtitle search failed".to_string())?;
-                Ok(response.into_view().to_owned_message().tracks)
-            })
-            .await
-        else {
-            continue;
-        };
-        for mut track in tracks.into_iter().filter(|t| !t.track_id.trim().is_empty()) {
-            let upstream = Handle {
-                plugin: pid.clone(),
-                id: track.track_id.clone(),
-            };
-            track.source_plugin_id = pid.clone();
-            track.url = None;
-            track.font_urls.clear();
-            register_track(pending, &mut track, SubtitleRef::Provider(upstream));
-            response.subtitles.push(track);
-        }
-    }
+    provider_tracks(state, profile, &hints, pending, response).await;
 
     for plugin in state.plugins.by_category("playback_enrichment") {
         let pid = &plugin.config.id;
@@ -147,6 +111,52 @@ pub(super) async fn enrich(
                 segment.source_plugin_id = pid.clone();
                 response.segments.push(segment);
             }
+        }
+    }
+}
+
+async fn provider_tracks(
+    state: &CoreState,
+    profile: &ProfileRecord,
+    hints: &SelectionHints<'_>,
+    pending: &mut PendingPlayback,
+    response: &mut ResolvePlaybackResponse,
+) {
+    let providers = state.plugins.by_category("subtitles");
+    if providers.is_empty() {
+        return;
+    }
+    let request = hints
+        .request(state, &profile.preferred_subtitle_languages)
+        .await;
+    for plugin in providers {
+        let pid = &plugin.config.id;
+        let req = request.clone();
+        let Ok(tracks) = state
+            .plugins
+            .execute_guarded(pid, |cfg| async move {
+                let client =
+                    SubtitlesPluginServiceClient::new(PluginRegistry::http_client_for(&cfg)?, cfg);
+                let response = client
+                    .search_subtitles(req)
+                    .await
+                    .map_err(|_| "subtitle search failed".to_string())?;
+                Ok(response.into_view().to_owned_message().tracks)
+            })
+            .await
+        else {
+            continue;
+        };
+        for mut track in tracks.into_iter().filter(|t| !t.track_id.trim().is_empty()) {
+            let upstream = Handle {
+                plugin: pid.clone(),
+                id: track.track_id.clone(),
+            };
+            track.source_plugin_id = pid.clone();
+            track.url = None;
+            track.font_urls.clear();
+            register_track(pending, &mut track, SubtitleRef::Provider(upstream));
+            response.subtitles.push(track);
         }
     }
 }

@@ -154,6 +154,7 @@ impl Session {
             key: Uuid::now_v7(),
             candidate: route.candidate,
             indexer: route.indexer,
+            matched_file: route.matched_file,
             input: chosen.candidate,
             signals: selection
                 .candidates
@@ -261,6 +262,7 @@ impl Session {
         let route = ReleaseRoute {
             source: op.input.source_plugin_id.clone(),
             indexer: op.indexer.clone(),
+            matched_file: op.matched_file.clone(),
             candidate: op.candidate.clone(),
         };
         let (candidate, raw_payload) = if handle.is_some() {
