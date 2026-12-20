@@ -7,6 +7,8 @@ mod discovery;
 mod ranking;
 #[path = "playback_plugins/recovery.rs"]
 mod recovery;
+#[path = "playback_plugins/subtitles.rs"]
+mod subtitles;
 
 use std::fs::{self, OpenOptions};
 use std::io::Write;
@@ -110,6 +112,9 @@ impl IndexerPluginService for Catalog {
         if self.dir.join("parallel").exists() {
             return Ok(Response::new(discovery::search(self).await));
         }
+        if self.mode() == "subtitles" {
+            return Ok(Response::new(self.subtitle_release()?));
+        }
         self.log(&format!("search {n}"));
         while self.dir.join("hold-search").exists() {
             tokio::time::sleep(Duration::from_millis(25)).await;
@@ -197,6 +202,9 @@ impl SourcePluginService for Catalog {
         if self.dir.join("parallel").exists() {
             return Ok(Response::new(discovery::availability(self, req).await?));
         }
+        if self.mode() == "subtitles" {
+            return Ok(Response::new(self.subtitle_match()?));
+        }
         self.log(&format!("availability {n}"));
         let state = if self.mode() == "acquire" || (n == 2 && self.mode() == "uncached") {
             AvailabilityState::AVAILABILITY_STATE_UNCACHED_DOWNLOAD_REQUIRED
@@ -241,6 +249,9 @@ impl SourcePluginService for Catalog {
         }
         self.log(&format!("resolve {}", req.allow_uncached));
         let mode = self.mode();
+        if mode == "subtitles" {
+            return Ok(Response::new(self.subtitle_stream()?));
+        }
         if mode == "unavailable" {
             return Err(ConnectError::unavailable(
                 "test failure with redaction-canary",
@@ -332,6 +343,7 @@ async fn serve_test_catalog() {
         ManifestBuilder::new("test_catalog", "Test Catalog", "0.1.0", "AGPL-3.0-or-later")
             .category(PluginCategory::PLUGIN_CATEGORY_INDEXER)
             .category(PluginCategory::PLUGIN_CATEGORY_SOURCE)
+            .category(PluginCategory::PLUGIN_CATEGORY_STORAGE)
             .domain(MediaDomain::MEDIA_DOMAIN_ANIME)
             .domain(MediaDomain::MEDIA_DOMAIN_SHOW)
             .domain(MediaDomain::MEDIA_DOMAIN_MOVIE)
@@ -364,6 +376,7 @@ async fn serve(service: Catalog, address: &str) {
     let bound = PluginServer::with_lifecycle(service)
         .register(|router| IndexerPluginServiceExt::register(handler.clone(), router))
         .register(|router| SourcePluginServiceExt::register(handler.clone(), router))
+        .register(|router| StoragePluginServiceExt::register(handler.clone(), router))
         .register(|router| ReleaseIntelligencePluginServiceExt::register(handler, router))
         .bind("127.0.0.1:0".parse().unwrap())
         .await

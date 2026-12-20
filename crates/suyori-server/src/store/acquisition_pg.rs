@@ -13,12 +13,21 @@ use uuid::Uuid;
 use super::playback_pg::{PlaybackId, Resources, seal};
 use super::{DataStore, SecretCipher};
 
+/// One unambiguous file observation, scoped to a source and release.
+#[derive(Clone, Serialize, Deserialize)]
+pub(crate) struct MatchedFile {
+    pub name: String,
+    pub size_bytes: Option<u64>,
+}
+
 #[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct Acquisition {
     pub policy: [u8; 32],
     pub key: Uuid,
     pub candidate: ReleaseCandidate,
     pub indexer: String,
+    #[serde(default)]
+    pub matched_file: Option<MatchedFile>,
     pub input: CandidateInput,
     pub signals: Vec<IntelSignal>,
     pub excluded: BTreeSet<String>,

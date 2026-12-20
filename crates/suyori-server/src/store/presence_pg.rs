@@ -223,7 +223,7 @@ impl Claim {
             "SELECT a.media_id,a.episode_id,a.recorded_at,a.position_seconds,a.duration_seconds,a.paused,
                     m.domain,m.primary_title,e.*
                FROM playback_presence a JOIN canonical_media m ON m.canonical_id=a.media_id
-               LEFT JOIN canonical_episodes e ON e.canonical_episode_id=a.episode_id AND e.canonical_media_id=a.media_id
+               LEFT JOIN mapped_episodes e ON e.canonical_episode_id=a.episode_id AND e.canonical_media_id=a.media_id
               WHERE a.claim_id=$1 AND a.revision=$2 AND a.locked_until>NOW() AND {LIVE}
                 AND a.recorded_at>=NOW()-INTERVAL '30 seconds'
                 AND (a.episode_id IS NULL OR e.canonical_episode_id IS NOT NULL)"

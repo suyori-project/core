@@ -108,6 +108,10 @@ mod tests {
             ReleaseRoute {
                 indexer: "test-indexer".into(),
                 source: "test-source".into(),
+                matched_file: Some(crate::store::acquisition_pg::MatchedFile {
+                    name: "Selected.mkv".into(),
+                    size_bytes: Some(42),
+                }),
                 candidate: ReleaseCandidate {
                     candidate_id: "private-reference".into(),
                     seeders: Some(11),
@@ -122,6 +126,13 @@ mod tests {
         let retrieved = read(&cache, &cipher, &key).await.unwrap();
         assert_eq!(retrieved.releases["option"].candidate.seeders, Some(11));
         assert!(retrieved.progress.is_empty());
+        assert_eq!(
+            retrieved.releases["option"]
+                .matched_file
+                .as_ref()
+                .map(|f| f.name.as_str()),
+            Some("Selected.mkv")
+        );
         let bytes = cache.get(&key).await.unwrap().unwrap().payload;
         assert!(
             !bytes

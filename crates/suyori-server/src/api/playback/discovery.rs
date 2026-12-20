@@ -29,7 +29,7 @@ pub(super) struct Refs {
     sizing: EpisodeContext,
     pub episode: Option<EpisodeRef>,
     indexer: CanonicalRef,
-    search_title: String,
+    pub search_title: String,
 }
 
 impl Refs {
@@ -41,6 +41,7 @@ impl Refs {
         let ext_ids_proto: Vec<ExternalId> = media
             .external_ids
             .iter()
+            .filter(|e| e.domain == media.domain)
             .map(|e| ExternalId {
                 provider: e.provider.clone(),
                 domain: EnumValue::from(to_proto_domain(e.domain)),
@@ -61,7 +62,14 @@ impl Refs {
             sizing: EpisodeContext::new(media, episode, episodes),
             indexer: indexer_ref_proto,
             search_title: media.primary_title.trim().to_owned(),
-            episode: episode.and_then(|e| episode_to_proto(e).episode_ref.into_option()),
+            episode: episode
+                .filter(|e| e.canonical_media_id == media.canonical_id)
+                .and_then(|e| episode_to_proto(e).episode_ref.into_option())
+                .map(|mut ep| {
+                    ep.external_ids
+                        .retain(|e| e.domain == to_proto_domain(media.domain));
+                    ep
+                }),
         }
     }
 }
@@ -71,6 +79,7 @@ pub(super) struct StorageMatch {
     pub episode_id: Option<uuid::Uuid>,
     pub sidecars: Vec<StorageItem>,
     pub supports_range: bool,
+    pub supports_moviehash: bool,
 }
 
 /// The payload handle is scoped to the returning indexer, even if another
@@ -80,6 +89,8 @@ pub(super) struct ReleaseRoute {
     pub source: String,
     pub indexer: String,
     pub candidate: ReleaseCandidate,
+    #[serde(default)]
+    pub matched_file: Option<crate::store::acquisition_pg::MatchedFile>,
 }
 
 #[derive(Default, Serialize, Deserialize)]

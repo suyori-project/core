@@ -25,6 +25,7 @@ pub(super) struct Attempt<'a> {
 }
 
 pub(super) struct Opened {
+    pub original_size: u64,
     pub stream: MediaStreamDescriptor,
     pub trace: FallbackTraceRecord,
     pub response: ResolvePlaybackResponse,
@@ -127,6 +128,7 @@ impl Attempt<'_> {
                 {
                     Ok((stream, trace, response)) => {
                         return Ok(Opened {
+                            original_size: source.size_bytes,
                             stream,
                             trace,
                             response,

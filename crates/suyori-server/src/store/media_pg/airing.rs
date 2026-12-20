@@ -42,7 +42,7 @@ impl DataStore {
                     .await
                     .map_err(|_| "cannot establish calendar snapshot")?;
                 let rows = sqlx::query(
-                    "SELECT e.* FROM canonical_episodes e
+                    "SELECT e.* FROM mapped_episodes e
                      JOIN canonical_media m ON m.canonical_id=e.canonical_media_id
                      WHERE e.aired_at >= $1 AND e.aired_at < $2
                        AND m.domain IN ('anime','show') AND m.anime_format IS DISTINCT FROM 'movie'

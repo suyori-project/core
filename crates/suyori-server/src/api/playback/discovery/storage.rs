@@ -43,7 +43,9 @@ impl Candidates {
                 continue;
             }
             let pid = &storage.config.id;
-            let Ok((supports_range, items)) = state.plugins.execute_guarded(pid, list).await else {
+            let Ok((supports_range, supports_moviehash, items)) =
+                state.plugins.execute_guarded(pid, list).await
+            else {
                 self.reject("storage_listing", pid, "storage listing unavailable");
                 continue;
             };
@@ -83,6 +85,7 @@ impl Candidates {
                         episode_id,
                         sidecars,
                         supports_range,
+                        supports_moviehash,
                     },
                 );
             }
@@ -92,7 +95,7 @@ impl Candidates {
 
 // A repeated cursor, duplicate identifier or truncated walk cannot provide a
 // complete inventory. Fail this endpoint before publishing any of its files.
-async fn list(config: ClientConfig) -> Result<(bool, Vec<StorageItem>), String> {
+async fn list(config: ClientConfig) -> Result<(bool, bool, Vec<StorageItem>), String> {
     let http = PluginRegistry::http_client_for(&config)?;
     let client = StoragePluginServiceClient::new(http, config);
     let caps = client
@@ -103,7 +106,7 @@ async fn list(config: ClientConfig) -> Result<(bool, Vec<StorageItem>), String> 
         .to_owned_message()
         .capabilities;
     if !caps.supports_direct_url {
-        return Ok((false, Vec::new()));
+        return Ok((false, false, Vec::new()));
     }
     const PAGE_SIZE: u32 = 250;
     let mut all = Vec::new();
@@ -143,7 +146,12 @@ async fn list(config: ClientConfig) -> Result<(bool, Vec<StorageItem>), String> 
             {
                 return Err("incomplete storage listing".into());
             }
-            return Ok((caps.supports_byte_range, all));
+            let moviehash = caps.supports_file_hashing
+                && caps
+                    .hash_algorithms
+                    .iter()
+                    .any(|name| super::super::enrichment::is_moviehash(name));
+            return Ok((caps.supports_byte_range, moviehash, all));
         }
         if !cursors.insert(token.clone()) {
             break;
