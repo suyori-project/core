@@ -3,7 +3,10 @@
 mod dataset;
 pub(crate) use dataset::{CatalogMembers, PresentedMedia};
 mod rows;
+mod sources;
 mod titles;
+mod write;
+pub(crate) use sources::{Claim, MetadataRecord, Source};
 
 use sqlx::Row;
 use suyori_domain::media::{CanonicalEpisode, CanonicalMedia, MediaDomain};
@@ -13,154 +16,6 @@ use super::DataStore;
 use rows::{episode_from_row, load_external_ids, load_relations, media_from_row};
 
 impl DataStore {
-    /// Upsert canonical media, external IDs, relations, and episodes cleanly into PostgreSQL.
-    pub async fn upsert_canonical_media(
-        &self,
-        media: CanonicalMedia,
-        episodes: Vec<CanonicalEpisode>,
-    ) -> Result<(), String> {
-        match self {
-            Self::Postgres(pool) => {
-                let titles_json = serde_json::to_value(&media.titles).map_err(|e| e.to_string())?;
-                let synopses_json =
-                    serde_json::to_value(&media.synopses).map_err(|e| e.to_string())?;
-                let artwork_json =
-                    serde_json::to_value(&media.artwork).map_err(|e| e.to_string())?;
-
-                sqlx::query(
-                    "INSERT INTO canonical_media (
-                        canonical_id, domain, anime_format, release_status, primary_title,
-                        titles_json, synopses_json, release_year, started_at, ended_at,
-                        total_episodes, runtime_seconds, genres, tags, studios,
-                        community_score, artwork_json, is_adult, franchise_root_id, updated_at
-                     ) VALUES (
-                        $1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20
-                     )
-                     ON CONFLICT (canonical_id) DO UPDATE
-                       SET anime_format = COALESCE(EXCLUDED.anime_format, canonical_media.anime_format),
-                           release_status = EXCLUDED.release_status,
-                           primary_title = EXCLUDED.primary_title,
-                           titles_json = EXCLUDED.titles_json,
-                           synopses_json = EXCLUDED.synopses_json,
-                           release_year = COALESCE(EXCLUDED.release_year, canonical_media.release_year),
-                           started_at = COALESCE(EXCLUDED.started_at, canonical_media.started_at),
-                           ended_at = COALESCE(EXCLUDED.ended_at, canonical_media.ended_at),
-                           total_episodes = COALESCE(EXCLUDED.total_episodes, canonical_media.total_episodes),
-                           runtime_seconds = COALESCE(EXCLUDED.runtime_seconds, canonical_media.runtime_seconds),
-                           genres = EXCLUDED.genres,
-                           tags = EXCLUDED.tags,
-                           studios = EXCLUDED.studios,
-                           community_score = COALESCE(EXCLUDED.community_score, canonical_media.community_score),
-                           artwork_json = EXCLUDED.artwork_json,
-                           is_adult = EXCLUDED.is_adult,
-                           franchise_root_id = COALESCE(EXCLUDED.franchise_root_id, canonical_media.franchise_root_id),
-                           updated_at = NOW()",
-                )
-                .bind(media.canonical_id)
-                .bind(media.domain.as_str())
-                .bind(media.anime_format.map(|f| f.as_str()))
-                .bind(media.release_status.as_str())
-                .bind(&media.primary_title)
-                .bind(titles_json)
-                .bind(synopses_json)
-                .bind(media.release_year.map(|v| v as i32))
-                .bind(media.started_at)
-                .bind(media.ended_at)
-                .bind(media.total_episodes.map(|v| v as i32))
-                .bind(media.runtime_seconds.map(|v| v as i32))
-                .bind(&media.genres)
-                .bind(&media.tags)
-                .bind(&media.studios)
-                .bind(media.community_score)
-                .bind(artwork_json)
-                .bind(media.is_adult)
-                .bind(media.franchise_root_id)
-                .bind(media.updated_at)
-                .execute(pool)
-                .await
-                .map_err(|e| format!("upsert_canonical_media failed: {e}"))?;
-
-                for ext in &media.external_ids {
-                    sqlx::query(
-                        "INSERT INTO media_external_ids (
-                            canonical_id, provider, domain, external_value, confidence, source_plugin_id
-                         ) VALUES ($1, $2, $3, $4, $5, $6)
-                         ON CONFLICT (provider, domain, external_value) DO UPDATE
-                           SET canonical_id = EXCLUDED.canonical_id,
-                               confidence = EXCLUDED.confidence,
-                               source_plugin_id = EXCLUDED.source_plugin_id,
-                               updated_at = NOW()",
-                    )
-                    .bind(media.canonical_id)
-                    .bind(&ext.provider)
-                    .bind(ext.domain.as_str())
-                    .bind(&ext.value)
-                    .bind(ext.confidence)
-                    .bind(&ext.source_plugin_id)
-                    .execute(pool)
-                    .await
-                    .map_err(|e| format!("upsert media_external_ids failed: {e}"))?;
-                }
-
-                for rel in &media.relations {
-                    let _ = sqlx::query(
-                        "INSERT INTO media_relations (source_id, target_id, relation_type, source_plugin_id)
-                         VALUES ($1, $2, $3, $4)
-                         ON CONFLICT (source_id, target_id, relation_type) DO NOTHING",
-                    )
-                    .bind(media.canonical_id)
-                    .bind(rel.target_id)
-                    .bind(rel.relation_type.as_str())
-                    .bind(&rel.source_plugin_id)
-                    .execute(pool)
-                    .await;
-                }
-
-                for ep in episodes {
-                    let ep_titles = serde_json::to_value(&ep.titles).map_err(|e| e.to_string())?;
-                    sqlx::query(
-                        "INSERT INTO canonical_episodes (
-                            canonical_episode_id, canonical_media_id, kind, season_number,
-                            episode_number, absolute_number, titles_json, aired_at, runtime_seconds
-                         ) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9)
-                         ON CONFLICT (canonical_episode_id) DO UPDATE
-                           SET season_number = EXCLUDED.season_number,
-                               episode_number = EXCLUDED.episode_number,
-                               absolute_number = EXCLUDED.absolute_number,
-                               titles_json = CASE WHEN EXCLUDED.titles_json = '[]'::jsonb
-                                 THEN canonical_episodes.titles_json ELSE EXCLUDED.titles_json END,
-                               aired_at = COALESCE(EXCLUDED.aired_at, canonical_episodes.aired_at),
-                               runtime_seconds = COALESCE(EXCLUDED.runtime_seconds, canonical_episodes.runtime_seconds)
-                             WHERE canonical_episodes.canonical_media_id = EXCLUDED.canonical_media_id",
-                    )
-                    .bind(ep.canonical_episode_id)
-                    .bind(media.canonical_id)
-                    .bind(ep.kind.as_str())
-                    .bind(ep.season_number.map(|v| v as i32))
-                    .bind(ep.episode_number as i32)
-                    .bind(ep.absolute_number.map(|v| v as i32))
-                    .bind(ep_titles)
-                    .bind(ep.aired_at)
-                    .bind(ep.runtime_seconds.map(|v| v as i32))
-                    .execute(pool)
-                    .await
-                    .map_err(|e| format!("upsert canonical_episodes failed: {e}"))?;
-                }
-                Ok(())
-            }
-            #[cfg(test)]
-            Self::Memory(lock) => {
-                let id = media.canonical_id;
-                let mut store = lock.write().await;
-                store.dataset.media.insert(id, media);
-                if !episodes.is_empty() {
-                    store.episodes_by_media.insert(id, episodes);
-                }
-                Ok(())
-            }
-        }
-    }
-
     /// Look up canonical media UUID by `(provider, domain, external_value)`.
     pub async fn find_media_by_external_id(
         &self,

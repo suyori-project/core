@@ -1,5 +1,6 @@
 //! Live tracker synchronization runtime (`SyncNow` + 3-way reconciliation).
 
+mod coordinates;
 pub(crate) mod credentials;
 mod delivery;
 pub(crate) use delivery::deliver_one;
@@ -7,7 +8,7 @@ mod ingest;
 mod ingest_rpc;
 mod tracker_io;
 
-pub(crate) use ingest::{hydrate_catalog, valid_metadata};
+pub(crate) use ingest::{hydrate_catalog, hydrate_search, valid_metadata};
 pub use ingest::{resolve_or_ingest_media, resolve_or_ingest_media_batch};
 
 mod delta;
@@ -220,8 +221,9 @@ async fn plan_sync(
                 && (remote.is_some()
                     || find_provider_external_id(local.get(&media).map(|(m, _)| m), plugin_id)
                         .is_some());
-            let change = if expected.is_none() && observed.is_none() && !unknown {
+            let mut change = if expected.is_none() && observed.is_none() && !unknown {
                 Reconciliation {
+                    watched: Vec::new(),
                     media,
                     expected,
                     local: LocalChange::Keep,
@@ -238,6 +240,7 @@ async fn plan_sync(
                     continue;
                 }
                 Reconciliation {
+                    watched: Vec::new(),
                     media,
                     expected,
                     local: LocalChange::Keep,
@@ -310,6 +313,7 @@ async fn plan_sync(
                     })
                     .collect();
                 Reconciliation {
+                    watched: Vec::new(),
                     media,
                     expected,
                     local,
@@ -318,6 +322,13 @@ async fn plan_sync(
                     conflicts,
                 }
             };
+            if let LocalChange::Save(saved) = &change.local
+                && let Some(remote) = remote
+                && change.conflicts.is_empty()
+                && saved.progress_count == remote.progress_count
+            {
+                change.watched = coordinates::incoming(state, domain, media, remote).await?;
+            }
             let deleted = matches!(change.local, LocalChange::Remove);
             let saved = matches!(change.local, LocalChange::Save(_));
             let conflicts = change.conflicts.len() as u32;

@@ -1,0 +1,39 @@
+[
+  {
+    "anilist": 101, "mal": 102, "anidb": 103, "format": "TV", "year": 2023,
+    "title": "The Tide Almanac", "dbTitle": "Tide Almanac Harbor Logs",
+    "romaji": "Shio no Koyomi", "native": "潮の暦",
+    "synopsis": "A lighthouse keeper finds tomorrow’s tides in a notebook washed ashore.",
+    "dbSynopsis": "An apprentice and a keeper trace the origins of a salt-stained calendar.",
+    "duration": 24, "edges": [["SEQUEL",105],["ALTERNATIVE",109]],
+    "episodes": [
+      ["Low Water","The First Sounding"], ["The Copper Bell","Bell at Dawn"],
+      ["White Reefs","Reef Markers"], ["Quiet Passage","Passage in Fog"],
+      ["A Line of Foam","Reading the Breakers"], ["North Light","The Northern Lamp"],
+      ["A Borrowed Compass","Magnetic North"], ["The Night Survey","Survey by Moonlight"],
+      ["Sandbar","The Hidden Bank"], ["A Weather Window","Four Clear Hours"],
+      ["An Unmarked Island","Island Without a Name"], ["High Water","The Last Sounding"]
+    ],
+    "dbBefore": ["Prologue at the Pier","The Old Calendar"],
+    "dbAfter": ["After the Storm"],
+    "dbSpecials": [[3,"A Keeper’s Holiday"]]
+  },
+  {
+    "anilist": 105, "mal": 106, "anidb": 107, "format": "MOVIE", "year": 2024,
+    "title": "The Tide Almanac Returns", "dbTitle": "Tide Almanac Return Crossing",
+    "romaji": "Shio no Koyomi Kaikō", "native": "潮の暦 帰航",
+    "synopsis": "A winter ferry brings news from the island beyond the reefs.",
+    "dbSynopsis": "The keeper sails back to restore the winter beacon.",
+    "duration": 92, "edges": [["PREQUEL",101]],
+    "episodes": [["The Crossing","Return by Ferry"]]
+  },
+  {
+    "anilist": 109, "mal": 110, "anidb": 111, "format": "OVA", "year": 2025,
+    "title": "The Tide Almanac Inland", "dbTitle": "Tide Almanac Lake Edition",
+    "romaji": "Shio no Koyomi Mizūmi", "native": "潮の暦 湖",
+    "synopsis": "A lake warden finds a calendar that predicts the wind.",
+    "dbSynopsis": "The story unfolds again at an inland watch station.",
+    "duration": 37, "edges": [["ALTERNATIVE",101]],
+    "episodes": [["Fresh Water","The Warden’s Lantern"]]
+  }
+]

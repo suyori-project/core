@@ -1,9 +1,10 @@
 //! Search canonical metadata without crossing domains or replacing a
 //! previously merged detail record with a provider's abbreviated search hit.
-use crate::api::conversions::{
-    media_to_proto, proto_domain_to_domain, proto_metadata_to_canonical,
+use crate::api::conversions::{media_to_proto, proto_domain_to_domain};
+use crate::api::{
+    discovery,
+    sync_runtime::{hydrate_search, valid_metadata},
 };
-use crate::api::{discovery, sync_runtime::valid_metadata};
 use crate::ops::to_proto_domain;
 use crate::registry::PluginRegistry;
 use crate::state::CoreState;
@@ -13,7 +14,7 @@ use suyori_contracts::connectrpc::ConnectError;
 use suyori_contracts::suyori::api::v1::{SearchMediaRequest, SearchMediaResponse};
 use suyori_contracts::suyori::common::v1::{PageRequest, PageResponse};
 use suyori_contracts::suyori::plugin::v1::{
-    MediaMetadata, MetadataPluginServiceClient, SearchMediaMetadataRequest,
+    MetadataPluginServiceClient, SearchMediaMetadataRequest,
 };
 use suyori_domain::media::MediaDomain;
 use uuid::Uuid;
@@ -123,16 +124,17 @@ async fn expand(
     limit: usize,
     ids: &mut Vec<Uuid>,
 ) -> Result<(), ConnectError> {
-    for plugin in state.plugins.by_category("metadata") {
-        let status = plugin.status_record().await;
-        let supported = &status.manifest.supported_domains;
-        for domain in [MediaDomain::Anime, MediaDomain::Show, MediaDomain::Movie] {
-            if ids.len() >= limit {
-                return Ok(());
-            }
-            if scope.is_some_and(|d| d != domain) {
-                continue;
-            }
+    for domain in [MediaDomain::Anime, MediaDomain::Show, MediaDomain::Movie] {
+        if ids.len() >= limit {
+            return Ok(());
+        }
+        if scope.is_some_and(|d| d != domain) {
+            continue;
+        }
+        let mut hits = Vec::new();
+        for plugin in state.plugins.by_category("metadata") {
+            let status = plugin.status_record().await;
+            let supported = &status.manifest.supported_domains;
             let requested = to_proto_domain(domain);
             if !supported.is_empty() && !supported.contains(&requested.into()) {
                 continue;
@@ -165,42 +167,26 @@ async fn expand(
             else {
                 continue;
             };
-            for item in found.into_iter().filter(|m| valid_metadata(m, domain)) {
-                let id = store_hit(state, domain, pid, &item).await?;
-                if !ids.contains(&id) {
-                    ids.push(id)
-                }
-                if ids.len() >= limit {
-                    return Ok(());
-                }
+
+            hits.extend(
+                found
+                    .into_iter()
+                    .filter(|m| valid_metadata(m, domain))
+                    .take(limit.min(50))
+                    .map(|m| (pid.clone(), m)),
+            );
+        }
+        let canonical = hydrate_search(state, domain, hits)
+            .await
+            .map_err(|_| ConnectError::internal("cannot store search results"))?;
+        for id in canonical {
+            if !ids.contains(&id) {
+                ids.push(id);
+            }
+            if ids.len() >= limit {
+                return Ok(());
             }
         }
     }
     Ok(())
-}
-
-async fn store_hit(
-    state: &CoreState,
-    domain: MediaDomain,
-    plugin: &str,
-    hit: &MediaMetadata,
-) -> Result<Uuid, ConnectError> {
-    for id in &hit.external_ids {
-        if let Some(existing) = state
-            .store
-            .find_media_by_external_id(&id.provider.to_ascii_lowercase(), domain, &id.value)
-            .await
-            .map_err(|_| ConnectError::internal("cannot look up media identifier"))?
-        {
-            return Ok(existing);
-        }
-    }
-    let id = Uuid::now_v7();
-    let media = proto_metadata_to_canonical(id, hit, plugin);
-    state
-        .store
-        .upsert_canonical_media(media, Vec::new())
-        .await
-        .map_err(|_| ConnectError::internal("cannot store search result"))?;
-    Ok(id)
 }

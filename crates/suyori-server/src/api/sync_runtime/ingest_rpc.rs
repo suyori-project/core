@@ -1,306 +1,236 @@
-//! Batched ConnectRPC mapping and metadata plugin fetchers used by `sync_runtime::ingest`.
+//! Batched provider reads. Each eligible adapter can contribute one observation
+//! per title. An upstream failure stops only that adapter's remaining requests.
 
-use std::collections::HashSet;
-
+use std::collections::BTreeMap;
 use suyori_contracts::buffa::MessageField;
 use suyori_contracts::connectrpc::{ConnectError, ErrorCode};
 use suyori_contracts::suyori::common::v1::ExternalId;
 use suyori_contracts::suyori::plugin::v1::{
     BatchGetMediaMetadataRequest, GetMediaMetadataRequest, GetMetadataCapabilitiesRequest,
-    MediaMetadata as ProtoMediaMetadata, MetadataPluginServiceClient,
+    MediaMetadata, MetadataCapabilities, MetadataPluginServiceClient,
 };
-use suyori_domain::media::MediaDomain;
-use uuid::Uuid;
+use suyori_domain::media::{MediaDomain, numbering::ProviderId};
 
-use crate::registry::{PluginCallError, PluginRegistry};
+use crate::registry::PluginRegistry;
 use crate::state::CoreState;
 
 use super::super::conversions::proto_domain_to_domain;
-use super::ingest::{METADATA_BATCH_SIZE, PendingIngest};
+use super::ingest::{METADATA_BATCH_SIZE, PendingIngest, provider_id, source, valid_metadata};
 mod mapping;
 pub(super) use mapping::enrich_pending_with_mappers;
-
-enum BatchMetadataOutcome {
-    Items(Vec<ProtoMediaMetadata>),
-    Unimplemented,
-}
 
 pub(super) async fn fetch_pending_metadata_batches(
     state: &CoreState,
     domain: MediaDomain,
     pending: &mut [PendingIngest],
 ) {
-    for meta_plugin in state.plugins.by_category("metadata") {
-        if !pending
-            .iter()
-            .any(|item| item.resolved_id.is_none() && item.fetched_meta.is_none())
+    for plugin in state.plugins.by_category("metadata") {
+        let id = &plugin.config.id;
+        let Ok(caps) = capabilities(state, id).await else {
+            for item in pending.iter_mut() {
+                item.incomplete = true;
+            }
+            continue;
+        };
+        if !caps.supported_domains.is_empty()
+            && !caps
+                .supported_domains
+                .iter()
+                .any(|d| proto_domain_to_domain(*d) == Some(domain))
         {
-            break;
+            continue;
         }
+        if caps.supports_episodes
+            && let Some(native) = caps.supported_id_providers.first()
+        {
+            for item in pending.iter_mut() {
+                item.episode_providers
+                    .insert(id.clone(), native.to_ascii_lowercase());
+            }
+        }
+        let chunk_size = match caps.max_batch_size {
+            0 => METADATA_BATCH_SIZE,
+            n => (n as usize).min(METADATA_BATCH_SIZE),
+        };
+        let eligible: Vec<_> = pending.iter().map(|item| candidates(item, &caps)).collect();
+        let mut single = false;
+        'provider: for depth in 0..eligible.iter().map(Vec::len).max().unwrap_or_default() {
+            let mut queries = BTreeMap::new();
+            let mut receivers: BTreeMap<ProviderId, Vec<usize>> = BTreeMap::new();
+            for (idx, choices) in eligible.iter().enumerate() {
+                if pending[idx].sources.contains_key(id) {
+                    continue;
+                }
+                let Some(ext) = choices.get(depth) else {
+                    continue;
+                };
+                let key = provider_id(ext);
+                queries.entry(key.clone()).or_insert_with(|| ext.clone());
+                receivers.entry(key).or_default().push(idx);
+            }
+            let queries: Vec<_> = queries.into_values().collect();
+            for chunk in queries.chunks(chunk_size) {
+                let Ok(rows) = read_chunk(state, id, chunk, &mut single).await else {
+                    tracing::warn!(plugin_id=%id,"metadata provider unavailable");
+                    for indices in receivers.values() {
+                        for &idx in indices {
+                            pending[idx].incomplete = true;
+                        }
+                    }
+                    break 'provider;
+                };
+                let expected: std::collections::BTreeSet<_> =
+                    chunk.iter().map(provider_id).collect();
+                for row in rows {
+                    if !valid_metadata(&row, domain) {
+                        continue;
+                    }
+                    let mut matches = Vec::new();
+                    for ext in &row.external_ids {
+                        let key = provider_id(ext);
+                        if expected.contains(&key)
+                            && let Some(indices) = receivers.get(&key)
+                        {
+                            matches.extend_from_slice(indices);
+                        }
+                    }
+                    for idx in matches {
+                        let item = &mut pending[idx];
+                        if item.sources.contains_key(id) {
+                            continue;
+                        }
+                        if row.external_ids.iter().any(|ext| {
+                            item.all_ext_ids.iter().any(|known| {
+                                known.provider.eq_ignore_ascii_case(&ext.provider)
+                                    && known.value != ext.value
+                            })
+                        }) {
+                            continue;
+                        }
+                        let native = caps
+                            .supported_id_providers
+                            .iter()
+                            .find_map(|p| {
+                                row.external_ids
+                                    .iter()
+                                    .find(|ext| p.eq_ignore_ascii_case(&ext.provider))
+                            })
+                            .unwrap_or(&row.external_ids[0]);
+                        item.sources
+                            .insert(id.clone(), source(domain, id, &row, provider_id(native)));
+                    }
+                }
+            }
+        }
+    }
+}
 
-        let pid = meta_plugin.config.id.clone();
-        let caps = match state
+fn candidates(item: &PendingIngest, caps: &MetadataCapabilities) -> Vec<ExternalId> {
+    let mut eligible: Vec<_> = item
+        .all_ext_ids
+        .iter()
+        .filter_map(|id| {
+            let index = if caps.supported_id_providers.is_empty() {
+                0
+            } else {
+                caps.supported_id_providers
+                    .iter()
+                    .position(|p| p.eq_ignore_ascii_case(&id.provider))?
+            };
+            Some((index, id.clone()))
+        })
+        .collect();
+    eligible.sort_by_key(|(index, _)| *index);
+    eligible.into_iter().map(|(_, id)| id).collect()
+}
+
+async fn capabilities(state: &CoreState, pid: &str) -> Result<MetadataCapabilities, ()> {
+    state
+        .plugins
+        .execute_guarded(pid, |cfg| async move {
+            let client =
+                MetadataPluginServiceClient::new(PluginRegistry::http_client_for(&cfg)?, cfg);
+            match client
+                .get_metadata_capabilities(GetMetadataCapabilitiesRequest::default())
+                .await
+            {
+                Ok(resp) => Ok(resp
+                    .into_view()
+                    .to_owned_message()
+                    .capabilities
+                    .into_option()
+                    .unwrap_or_default()),
+                Err(err) if is_unimplemented_error(&err) => Ok(MetadataCapabilities::default()),
+                Err(_) => Err("metadata capabilities unavailable".into()),
+            }
+        })
+        .await
+        .map_err(|_| ())
+}
+
+async fn read_chunk(
+    state: &CoreState,
+    pid: &str,
+    chunk: &[ExternalId],
+    single: &mut bool,
+) -> Result<Vec<MediaMetadata>, ()> {
+    if !*single {
+        let external_ids = chunk.to_vec();
+        let rows = state
             .plugins
-            .execute_guarded(&pid, |cfg| async move {
-                let http = PluginRegistry::http_client_for(&cfg)?;
-                let client = MetadataPluginServiceClient::new(http, cfg);
+            .execute_guarded(pid, |cfg| async move {
+                let client =
+                    MetadataPluginServiceClient::new(PluginRegistry::http_client_for(&cfg)?, cfg);
                 match client
-                    .get_metadata_capabilities(GetMetadataCapabilitiesRequest::default())
+                    .batch_get_media_metadata(BatchGetMediaMetadataRequest {
+                        external_ids,
+                        preferred_languages: vec!["en".into(), "ja".into()],
+                        ..Default::default()
+                    })
                     .await
                 {
-                    Ok(resp) => Ok(resp
-                        .into_view()
-                        .to_owned_message()
-                        .capabilities
-                        .into_option()),
+                    Ok(resp) => Ok(Some(resp.into_view().to_owned_message().items)),
                     Err(err) if is_unimplemented_error(&err) => Ok(None),
-                    Err(err) => Err(err.to_string()),
+                    Err(_) => Err("metadata batch failed".into()),
                 }
             })
             .await
-        {
-            Ok(c) => c,
-            Err(err) => {
-                tracing::warn!(
-                    plugin_id = %pid,
-                    error = %err,
-                    "GetMetadataCapabilities failed; skipping metadata plugin"
-                );
-                continue;
-            }
-        };
-
-        if let Some(ref c) = caps
-            && !c.supported_domains.is_empty()
-            && !c
-                .supported_domains
-                .iter()
-                .filter_map(|d| proto_domain_to_domain(*d))
-                .any(|d| d == domain)
-        {
-            continue;
+            .map_err(|_| ())?;
+        if let Some(rows) = rows {
+            return Ok(rows);
         }
-
-        let supported_providers: Vec<String> = caps
-            .as_ref()
-            .map(|c| {
-                c.supported_id_providers
-                    .iter()
-                    .map(|p| p.to_ascii_lowercase())
-                    .collect()
-            })
-            .unwrap_or_default();
-        let chunk_size = caps
-            .as_ref()
-            .map(|c| c.max_batch_size as usize)
-            .filter(|&n| n > 0)
-            .unwrap_or(METADATA_BATCH_SIZE)
-            .min(METADATA_BATCH_SIZE);
-
-        let eligible_by_item: Vec<(usize, Vec<ExternalId>)> = pending
-            .iter()
-            .enumerate()
-            .filter(|(_, item)| item.resolved_id.is_none() && item.fetched_meta.is_none())
-            .map(|(idx, item)| {
-                let ids: Vec<ExternalId> = item
-                    .all_ext_ids
-                    .iter()
-                    .filter(|ext| {
-                        supported_providers.is_empty()
-                            || supported_providers
-                                .iter()
-                                .any(|p| p.eq_ignore_ascii_case(&ext.provider))
+        *single = true;
+    }
+    let mut rows = Vec::new();
+    for ext in chunk {
+        let external_id = MessageField::some(ext.clone());
+        let row = state
+            .plugins
+            .execute_guarded(pid, |cfg| async move {
+                let client =
+                    MetadataPluginServiceClient::new(PluginRegistry::http_client_for(&cfg)?, cfg);
+                match client
+                    .get_media_metadata(GetMediaMetadataRequest {
+                        external_id,
+                        preferred_languages: vec!["en".into(), "ja".into()],
+                        ..Default::default()
                     })
-                    .cloned()
-                    .collect();
-                (idx, ids)
+                    .await
+                {
+                    Ok(resp) => Ok(resp.into_view().to_owned_message().metadata.into_option()),
+                    Err(err) if err.code == ErrorCode::NotFound => Ok(None),
+                    Err(_) => Err("metadata lookup failed".into()),
+                }
             })
-            .collect();
-        let max_depth = eligible_by_item
-            .iter()
-            .map(|(_, ids)| ids.len())
-            .max()
-            .unwrap_or(0);
-
-        let mut batch_unimplemented = false;
-        let mut plugin_failed = false;
-
-        for depth in 0..max_depth {
-            let mut query_seen: HashSet<(String, String)> = HashSet::new();
-            let mut query_ids: Vec<ExternalId> = Vec::new();
-            for (idx, ids) in &eligible_by_item {
-                if pending[*idx].resolved_id.is_some() || pending[*idx].fetched_meta.is_some() {
-                    continue;
-                }
-                let Some(ext) = ids.get(depth) else {
-                    continue;
-                };
-                let qk = (ext.provider.to_ascii_lowercase(), ext.value.clone());
-                if query_seen.insert(qk) {
-                    query_ids.push(ext.clone());
-                }
-            }
-            if query_ids.is_empty() {
-                continue;
-            }
-
-            for chunk in query_ids.chunks(chunk_size) {
-                if !batch_unimplemented {
-                    let chunk_vec = chunk.to_vec();
-                    let batch_res = state
-                        .plugins
-                        .execute_guarded(&pid, |cfg| async move {
-                            let http = PluginRegistry::http_client_for(&cfg)?;
-                            let client = MetadataPluginServiceClient::new(http, cfg);
-                            match client
-                                .batch_get_media_metadata(BatchGetMediaMetadataRequest {
-                                    external_ids: chunk_vec,
-                                    preferred_languages: vec!["en".into(), "ja".into()],
-                                    ..Default::default()
-                                })
-                                .await
-                            {
-                                Ok(resp) => Ok(BatchMetadataOutcome::Items(
-                                    resp.into_view().to_owned_message().items,
-                                )),
-                                Err(err) if is_unimplemented_error(&err) => {
-                                    Ok(BatchMetadataOutcome::Unimplemented)
-                                }
-                                Err(err) => Err(err.to_string()),
-                            }
-                        })
-                        .await;
-
-                    match batch_res {
-                        Ok(BatchMetadataOutcome::Items(items)) => {
-                            apply_batch_metadata_items(&pid, items, pending);
-                        }
-                        Ok(BatchMetadataOutcome::Unimplemented) => {
-                            batch_unimplemented = true;
-                        }
-                        Err(err) => {
-                            tracing::warn!(
-                                plugin_id = %pid,
-                                error = %err,
-                                "BatchGetMediaMetadata failed"
-                            );
-                            plugin_failed = true;
-                            break;
-                        }
-                    }
-                }
-
-                if batch_unimplemented {
-                    for ext in chunk {
-                        let ext_key = (ext.provider.to_ascii_lowercase(), ext.value.clone());
-                        let still_needed = pending.iter().any(|item| {
-                            item.resolved_id.is_none()
-                                && item.fetched_meta.is_none()
-                                && item.all_ext_ids.iter().any(|e| {
-                                    e.provider.eq_ignore_ascii_case(&ext_key.0)
-                                        && e.value == ext_key.1
-                                })
-                        });
-                        if !still_needed {
-                            continue;
-                        }
-                        let ext_for_meta = ext.clone();
-                        match state
-                            .plugins
-                            .execute_guarded(&pid, |cfg| async move {
-                                let http = PluginRegistry::http_client_for(&cfg)?;
-                                let client = MetadataPluginServiceClient::new(http, cfg);
-                                let resp = client
-                                    .get_media_metadata(GetMediaMetadataRequest {
-                                        external_id: MessageField::some(ext_for_meta),
-                                        preferred_languages: vec!["en".into(), "ja".into()],
-                                        ..Default::default()
-                                    })
-                                    .await
-                                    .map_err(|e| e.to_string())?;
-                                Ok(resp.into_view().to_owned_message().metadata.into_option())
-                            })
-                            .await
-                        {
-                            Ok(Some(meta)) => {
-                                apply_single_metadata_item(&pid, &ext_key, meta, pending);
-                            }
-                            Ok(None) => {}
-                            Err(PluginCallError::CircuitOpen(_)) => {
-                                plugin_failed = true;
-                                break;
-                            }
-                            Err(_) => {}
-                        }
-                    }
-                }
-
-                if plugin_failed {
-                    break;
-                }
-            }
-
-            if plugin_failed {
-                break;
-            }
+            .await
+            .map_err(|_| ())?;
+        if let Some(row) = row {
+            rows.push(row);
         }
     }
-}
-
-fn apply_batch_metadata_items(
-    pid: &str,
-    items: Vec<ProtoMediaMetadata>,
-    pending: &mut [PendingIngest],
-) {
-    for meta in items {
-        if meta.external_ids.is_empty() {
-            continue;
-        }
-        for item in pending.iter_mut() {
-            if item.resolved_id.is_some() || item.fetched_meta.is_some() {
-                continue;
-            }
-            let matched = meta.external_ids.iter().any(|mext| {
-                item.all_ext_ids.iter().any(|req_ext| {
-                    mext.provider.eq_ignore_ascii_case(&req_ext.provider)
-                        && mext.value == req_ext.value
-                })
-            });
-            if matched {
-                item.fetched_meta = Some((pid.to_owned(), meta.clone()));
-            }
-        }
-    }
-}
-
-fn apply_single_metadata_item(
-    pid: &str,
-    requested_key: &(String, String),
-    meta: ProtoMediaMetadata,
-    pending: &mut [PendingIngest],
-) {
-    for item in pending.iter_mut() {
-        if item.resolved_id.is_some() || item.fetched_meta.is_some() {
-            continue;
-        }
-        let matched_by_req = item.all_ext_ids.iter().any(|e| {
-            e.provider.eq_ignore_ascii_case(&requested_key.0) && e.value == requested_key.1
-        });
-        let matched_by_meta = meta.external_ids.iter().any(|mext| {
-            item.all_ext_ids.iter().any(|req_ext| {
-                mext.provider.eq_ignore_ascii_case(&req_ext.provider) && mext.value == req_ext.value
-            })
-        });
-        if matched_by_req || matched_by_meta {
-            item.fetched_meta = Some((pid.to_owned(), meta.clone()));
-        }
-    }
+    Ok(rows)
 }
 
 fn is_unimplemented_error(err: &ConnectError) -> bool {
     err.code == ErrorCode::Unimplemented
-        || err
-            .to_string()
-            .to_ascii_lowercase()
-            .contains("unimplemented")
 }
