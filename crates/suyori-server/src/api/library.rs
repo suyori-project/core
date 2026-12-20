@@ -26,7 +26,8 @@ use crate::registry::chrono_to_proto_ts;
 use crate::state::CoreState;
 
 use super::conversions::{
-    conflict_to_proto, library_entry_to_proto, proto_domain_to_domain, proto_watch_status_to_domain,
+    conflict_to_proto, library_entry_to_proto, media_to_proto, proto_domain_to_domain,
+    proto_watch_status_to_domain,
 };
 use super::sync_runtime::sync_profile_trackers;
 
@@ -87,47 +88,59 @@ impl LibraryService for LibraryServiceImpl {
         let caller = require_caller(&self.state, &ctx).await?;
         let req = request.to_owned_message();
         let profile = require_owned_profile(&self.state, &caller, &req.profile_id).await?;
-        let domain = req.domain.and_then(proto_domain_to_domain);
+        let domain = req
+            .domain
+            .map(|d| {
+                proto_domain_to_domain(d)
+                    .ok_or_else(|| ConnectError::invalid_argument("invalid library domain"))
+            })
+            .transpose()?;
         let statuses: Vec<WatchStatus> = req
             .statuses
             .iter()
-            .filter_map(|s| proto_watch_status_to_domain(*s))
-            .collect();
-
-        let page_size = req
-            .page
-            .as_option()
-            .map(|p| p.page_size)
-            .filter(|&n| n > 0)
-            .unwrap_or(50) as usize;
-        let offset: usize = req
-            .page
-            .as_option()
-            .and_then(|p| p.page_token.parse::<usize>().ok())
-            .unwrap_or(0);
-
-        let all = self
+            .map(|s| {
+                proto_watch_status_to_domain(*s)
+                    .ok_or_else(|| ConnectError::invalid_argument("invalid watch status"))
+            })
+            .collect::<Result<_, _>>()?;
+        let size = match req.page.page_size {
+            0 => 50,
+            n => n.min(200),
+        };
+        let offset = match req.page.page_token.as_str() {
+            "" => 0,
+            token => token
+                .parse::<u32>()
+                .ok()
+                .filter(|v| *v <= u32::MAX - size)
+                .ok_or_else(|| ConnectError::invalid_argument("invalid library page"))?,
+        };
+        let (rows, total) = self
             .state
             .store
-            .list_library_entries(profile.profile_id, domain, &statuses)
+            .owned_library_page(&profile, domain, &statuses, offset, size)
             .await
-            .map_err(|e| ConnectError::internal(format!("list_library_entries failed: {e}")))?;
-        let total = all.len() as u64;
-        let next_token = if offset + page_size < all.len() {
-            (offset + page_size).to_string()
+            .map_err(|_| ConnectError::internal("cannot list library entries"))?;
+        let next_token = if u64::from(offset + size) < total {
+            (offset + size).to_string()
         } else {
             String::new()
         };
-
-        let entries = all
-            .into_iter()
-            .skip(offset)
-            .take(page_size)
-            .map(|(media, entry)| library_entry_to_proto(profile.profile_id, &media, &entry))
-            .collect();
+        let mut entries = Vec::with_capacity(rows.len());
+        let mut media = Vec::new();
+        for (title, entry) in rows {
+            let item = library_entry_to_proto(profile.profile_id, &title, &entry);
+            if req.include_media {
+                let mut details = media_to_proto(&title, profile.profile_id, None);
+                details.profile_entry = MessageField::some(item.clone());
+                media.push(details);
+            }
+            entries.push(item);
+        }
 
         Ok(Response::new(ListLibraryEntriesResponse {
             entries,
+            media,
             page: MessageField::some(PageResponse {
                 next_page_token: next_token,
                 total_size: Some(total),

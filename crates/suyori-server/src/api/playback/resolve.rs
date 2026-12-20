@@ -1,7 +1,7 @@
 //! Discover, rank, open, enrich and commit a playback session.
 
 mod failover;
-mod options;
+use super::options;
 #[cfg(test)]
 mod tests;
 
@@ -9,8 +9,7 @@ use std::sync::Arc;
 use suyori_contracts::connectrpc::{ConnectError, RequestContext, Response, ServiceResult};
 use suyori_contracts::suyori::api::v1::{ResolvePlaybackRequest, ResolvePlaybackResponse};
 use suyori_domain::playback::{
-    DeliveryMode, FallbackDecisionRecord, FallbackTraceRecord, effective_policy, matching_variant,
-    rank_candidates,
+    DeliveryMode, FallbackDecisionRecord, FallbackTraceRecord, rank_candidates,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -95,30 +94,26 @@ pub(super) async fn resolve_playback_impl(
     let capabilities = req.client.into_option().unwrap_or_default();
     let client = options::profile(&capabilities);
     let config = &state.effective_config.config;
-    let user_agent = ctx
-        .header(http::header::USER_AGENT)
-        .and_then(|v| v.to_str().ok())
-        .unwrap_or_default();
-    let variant = matching_variant(
-        config,
-        &capabilities.platform,
-        &capabilities.player_engine,
-        user_agent,
-    );
-    let Ok(policy) = effective_policy(config, profile.profile_id, &profile.roles, variant) else {
-        return trace_store
-            .failure(
-                Vec::new(),
-                "",
-                "incompatible playback policies",
-                ConnectError::permission_denied("no permitted playback protocols"),
-            )
-            .await;
+    let policy = match options::policy(state, &ctx, &profile, &capabilities) {
+        Ok(policy) => policy,
+        Err(error) => {
+            return trace_store
+                .failure(Vec::new(), "", "incompatible playback policies", error)
+                .await;
+        }
     };
 
     state.metrics.playback_resolutions_total.inc();
     let refs = Refs::new(&media, episode.as_ref());
-    let mut candidates = discover(state, &media, episode.as_ref(), &refs, &policy.ranking).await;
+    let mut candidates = discover(
+        state,
+        &media,
+        &episodes,
+        episode.as_ref(),
+        &refs,
+        &policy.ranking,
+    )
+    .await;
     let (ranked, mut decisions) = rank_candidates(
         &candidates.inputs,
         &candidates.signals,
@@ -135,7 +130,7 @@ pub(super) async fn resolve_playback_impl(
             outcome: "applied".into(),
             reason: format!(
                 "client_variant={}, cached_only={}, remux={}, audio={}, video={}",
-                variant.unwrap_or("none"),
+                policy.variant_id.as_deref().unwrap_or("none"),
                 policy.ranking.cached_only,
                 policy.delivery.allow_lossless_remux,
                 policy.delivery.allow_audio_transcode,

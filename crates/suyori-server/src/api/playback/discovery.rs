@@ -1,24 +1,20 @@
 //! Storage and source discovery. Signed URLs are requested only for the selected item.
+mod matcher;
 mod remote;
+mod storage;
 pub(super) use remote::remote;
 use std::collections::{HashMap, HashSet};
+pub(super) use storage::Intent;
 use suyori_config::RankingProfileConfig;
 
-use super::helpers::{match_sidecar_subtitles, match_storage_videos, option_id, safe_label};
 use crate::api::conversions::episode_to_proto;
 use crate::ops::to_proto_domain;
-use crate::registry::PluginRegistry;
 use crate::state::CoreState;
 use suyori_contracts::buffa::EnumValue;
-use suyori_contracts::suyori::common::v1::{CanonicalRef, EpisodeRef, ExternalId, PageRequest};
-use suyori_contracts::suyori::plugin::v1::{
-    GetStorageCapabilitiesRequest, ListStorageItemsRequest, ReleaseCandidate, StorageItem,
-    StoragePluginServiceClient,
-};
+use suyori_contracts::suyori::common::v1::{CanonicalRef, EpisodeRef, ExternalId};
+use suyori_contracts::suyori::plugin::v1::{ReleaseCandidate, StorageItem};
 use suyori_domain::media::{CanonicalEpisode, CanonicalMedia};
-use suyori_domain::playback::{
-    CandidateAvailabilityState, CandidateInput, FallbackDecisionRecord, IntelSignal,
-};
+use suyori_domain::playback::{CandidateInput, FallbackDecisionRecord, IntelSignal};
 
 pub(super) struct Refs {
     pub media: CanonicalRef,
@@ -58,6 +54,7 @@ impl Refs {
 
 pub(super) struct StorageMatch {
     pub video: StorageItem,
+    pub episode_id: Option<uuid::Uuid>,
     pub sidecars: Vec<StorageItem>,
     pub supports_range: bool,
 }
@@ -83,82 +80,21 @@ pub(super) struct Candidates {
 pub(super) async fn discover(
     state: &CoreState,
     media: &CanonicalMedia,
+    episodes: &[CanonicalEpisode],
     episode: Option<&CanonicalEpisode>,
     refs: &Refs,
     ranking: &RankingProfileConfig,
 ) -> Candidates {
     let mut results = remote(state, refs, ranking, false).await;
-    if !allows(ranking, "storage_path") {
-        return results;
-    }
-    for storage in state.plugins.by_category("storage") {
-        let pid = &storage.config.id;
-        let items = state
-            .plugins
-            .execute_guarded(pid, |config| async move {
-                let http = PluginRegistry::http_client_for(&config)?;
-                let client = StoragePluginServiceClient::new(http, config);
-                let caps = client
-                    .get_storage_capabilities(GetStorageCapabilitiesRequest::default())
-                    .await
-                    .map_err(|_| "storage capabilities failed".to_string())?
-                    .into_view()
-                    .to_owned_message()
-                    .capabilities;
-                if !caps.supports_direct_url {
-                    return Ok((false, Vec::new()));
-                }
-                let mut all = Vec::new();
-                let mut token = String::new();
-                for _ in 0..100 {
-                    let page = client
-                        .list_storage_items(ListStorageItemsRequest {
-                            page: Some(PageRequest {
-                                page_size: 250,
-                                page_token: token.clone(),
-                                ..Default::default()
-                            })
-                            .into(),
-                            ..Default::default()
-                        })
-                        .await
-                        .map_err(|_| "storage listing failed".to_string())?
-                        .into_view()
-                        .to_owned_message();
-                    all.extend(page.items);
-                    if page.page.next_page_token.is_empty() || page.page.next_page_token == token {
-                        break;
-                    }
-                    token = page.page.next_page_token.clone();
-                }
-                Ok((caps.supports_byte_range, all))
-            })
-            .await;
-        let Ok((supports_range, items)) = items else {
-            results.reject("storage_listing", pid, "storage listing unavailable");
-            continue;
-        };
-        for video in match_storage_videos(&items, media, episode) {
-            let id = option_id("storage", pid, &video.item_id);
-            let sidecars = match_sidecar_subtitles(&items, &video.path);
-            results.inputs.push(CandidateInput {
-                candidate_id: id.clone(),
-                title: safe_label(&video.path),
-                protocol: "storage_path".into(),
-                size_bytes: video.size_bytes,
-                availability: CandidateAvailabilityState::InstantCached,
-                source_plugin_id: pid.clone(),
-            });
-            results.storage.insert(
-                id,
-                StorageMatch {
-                    video,
-                    sidecars,
-                    supports_range,
-                },
-            );
-        }
-    }
+    results
+        .discover_storage(
+            state,
+            media,
+            episodes,
+            ranking,
+            Intent::Playback(episode.map(|ep| ep.canonical_episode_id)),
+        )
+        .await;
     results
 }
 

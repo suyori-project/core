@@ -1,6 +1,7 @@
 //! PostgreSQL persistence (with unit-test memory mirror) for canonical media, episodes, and view projection.
 
 mod dataset;
+mod library;
 pub(crate) use dataset::{CatalogMembers, PresentedMedia};
 mod rows;
 mod sources;

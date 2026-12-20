@@ -1,13 +1,40 @@
 //! Normalize client playback hints and return the ranked, opaque selection list.
-use super::super::helpers::normalize_container;
-use super::super::source::hdr_profile;
-use super::super::transform::{canonical_codec, hdr_name};
+use super::helpers::normalize_container;
+use super::source::hdr_profile;
+use super::transform::{canonical_codec, hdr_name};
 use crate::ops::to_proto_delivery_mode;
+use crate::state::CoreState;
+use crate::store::ProfileRecord;
 use suyori_contracts::buffa::EnumValue;
+use suyori_contracts::connectrpc::{ConnectError, RequestContext};
 use suyori_contracts::suyori::api::v1::RankedStreamOption;
 use suyori_contracts::suyori::common::v1::ClientCapabilities;
 use suyori_contracts::suyori::plugin::v1::AvailabilityState;
-use suyori_domain::playback::{CandidateAvailabilityState, ClientProfile, RankedCandidate};
+use suyori_domain::playback::{
+    CandidateAvailabilityState, ClientProfile, PlaybackPolicy, RankedCandidate, effective_policy,
+    matching_variant,
+};
+
+pub(super) fn policy(
+    state: &CoreState,
+    ctx: &RequestContext,
+    profile: &ProfileRecord,
+    capabilities: &ClientCapabilities,
+) -> Result<PlaybackPolicy, ConnectError> {
+    let config = &state.effective_config.config;
+    let user_agent = ctx
+        .header(http::header::USER_AGENT)
+        .and_then(|v| v.to_str().ok())
+        .unwrap_or_default();
+    let variant = matching_variant(
+        config,
+        &capabilities.platform,
+        &capabilities.player_engine,
+        user_agent,
+    );
+    effective_policy(config, profile.profile_id, &profile.roles, variant)
+        .map_err(|_| ConnectError::permission_denied("no permitted playback protocols"))
+}
 
 pub(super) fn profile(client_proto: &ClientCapabilities) -> ClientProfile {
     ClientProfile {

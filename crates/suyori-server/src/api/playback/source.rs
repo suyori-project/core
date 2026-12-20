@@ -12,7 +12,7 @@ use crate::registry::PluginRegistry;
 use crate::state::CoreState;
 use crate::store::playback_pg::{Handle, Resources};
 
-use super::discovery::{Candidates, Refs};
+use super::discovery::{Candidates, Refs, StorageMatch};
 use super::helpers::{file_extension, normalize_container, valid_url};
 
 pub(super) async fn storage_url(
@@ -48,6 +48,28 @@ pub(super) async fn storage_url(
     Ok(direct)
 }
 
+/// The same technical fields are available before signing a storage URL.
+pub(super) fn storage_descriptor(
+    sm: &StorageMatch,
+    chosen: &RankedCandidate,
+) -> Result<MediaStreamDescriptor, ()> {
+    let parsed = &chosen.parsed;
+    let container = file_extension(&sm.video.path)
+        .map(normalize_container)
+        .ok_or(())?;
+    Ok(MediaStreamDescriptor {
+        delivery_mode: DeliveryMode::DELIVERY_MODE_DIRECT_STREAM.into(),
+        container,
+        video_codec: parsed.video_codec.clone().unwrap_or_default(),
+        audio_codec: parsed.audio_codec.clone().unwrap_or_default(),
+        hdr_profile: hdr_profile(&parsed.hdr_profile).into(),
+        height: parsed.height.unwrap_or_default(),
+        size_bytes: sm.video.size_bytes,
+        supports_byte_range: sm.supports_range,
+        ..Default::default()
+    })
+}
+
 pub(super) async fn open(
     state: &CoreState,
     candidates: &Candidates,
@@ -67,23 +89,11 @@ pub(super) async fn open(
             },
         )
         .await?;
-        let parsed = &chosen.parsed;
-        let container = file_extension(&sm.video.path)
-            .map(normalize_container)
-            .ok_or(())?;
         return Ok(MediaStreamDescriptor {
-            delivery_mode: DeliveryMode::DELIVERY_MODE_DIRECT_STREAM.into(),
             stream_url: direct.url,
             required_headers: direct.headers,
-            container,
-            video_codec: parsed.video_codec.clone().unwrap_or_default(),
-            audio_codec: parsed.audio_codec.clone().unwrap_or_default(),
-            hdr_profile: hdr_profile(&parsed.hdr_profile).into(),
-            height: parsed.height.unwrap_or_default(),
-            size_bytes: sm.video.size_bytes,
-            supports_byte_range: sm.supports_range,
             expires_at: direct.expires_at,
-            ..Default::default()
+            ..storage_descriptor(sm, chosen)?
         });
     }
     let route = candidates.releases.get(key).ok_or(())?;

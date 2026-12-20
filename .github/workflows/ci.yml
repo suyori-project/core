@@ -32,6 +32,7 @@ jobs:
       - name: Test PostgreSQL TLS persistence, auth, media delivery and multi-replica sync
         run: |
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/run.py
+          "$RUNNER_TEMP/core-tests/bin/python" tests/container/inventory.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/features.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/runtime.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/discovery.py

@@ -53,6 +53,14 @@ Reauthorizing the same tracker account keeps pending changes. Unlinking or switc
 
 Operators can inspect pending and failed changes by tracker in `OpsService.ListSyncStatuses`. The isolated `/metrics` endpoint exposes the totals as `suyori_pending_outbox_items` and `suyori_failed_outbox_items`.
 
+## Browse a profile's files
+
+Set `include_media` on `ListLibraryEntries` to receive canonical details in entry order. Follow `next_page_token` for libraries larger than a page. Core returns up to 200 entries per page.
+
+For a title in that profile's library, pass the player's capabilities as `file_client` to `GetMedia`. The inventory lists compatible direct files from storage in playback preference order. It includes the observed size, container and available modification time. Core uses the same filename hints as playback to check codecs and identify individual episodes. Ambiguous episode matches and files with unknown sizes are omitted.
+
+An empty inventory means no file qualified. An unavailable or incomplete storage listing returns `unavailable`. Listing opens no streams. To start playback, send the same capabilities, media and optional episode to `ResolvePlayback` with the file's `option_id` as `preferred_option_id`. Check `selected_option_id` before serving bytes because storage availability can change.
+
 ## Playback and Watch Together
 
 Core tries direct playback first. For incompatible streams, configure a [worker](https://github.com/suyori-project/worker-ffmpeg) in `plugins` with `categories: [playback_transform]`. Its `timeout_ms` must cover probing and startup. Allow the source origin on the worker and set a worker public base URL the player can reach. A delivery policy can permit remuxing, audio conversion and video conversion independently. A worker must advertise each required preservation capability. Clients must call `StopPlaybackSession` when finished to release the source and worker.
