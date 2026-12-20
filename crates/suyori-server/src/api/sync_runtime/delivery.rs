@@ -137,20 +137,8 @@ async fn send(
     let auth = credentials::authorized(state, &mut link).await?;
     let current = state.store.get_library_entry(profile, media_id).await?;
     let entry = current.as_ref();
-    let episodes = if media.domain == suyori_domain::media::MediaDomain::Show
-        && entry.is_some_and(|e| e.progress_count > 0)
-    {
-        state
-            .store
-            .tracker_episodes(&link, media_id)
-            .await?
-            .iter()
-            .filter_map(|ep| {
-                crate::api::conversions::episode_to_proto(ep)
-                    .episode_ref
-                    .into_option()
-            })
-            .collect()
+    let episodes = if entry.is_some_and(|e| e.progress_count > 0) {
+        super::coordinates::outgoing(state, &link, &media, &ext).await?
     } else {
         Vec::new()
     };

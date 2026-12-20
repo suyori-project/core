@@ -22,6 +22,23 @@ Use `ViewService.GetLayout` to list the shelves available to the current profile
 
 Catalogs and recommendations can serve their last successful results during a refresh. A degraded shelf identifies stale results. After the configured stale window, the shelf is empty or hidden until its provider recovers.
 
+### Combining providers
+
+Configure `metadata.domain_precedence` per domain. Each field accepts an ordered list of plugin IDs. For example, a Show can use the episode list from one provider and the synopsis and artwork from another.
+
+```yaml
+metadata:
+  domain_precedence:
+    show:
+      episodes: [metadata_tvdb, metadata_tmdb]
+      synopses: [metadata_tmdb, metadata_tvdb]
+      artwork: [metadata_tmdb, metadata_tvdb]
+```
+
+Core matches IDs within one domain and uses the first available value for each field. It combines distinct relations and uses the configured order to select their source. A link becomes available when its target has a canonical record. The same policy applies to titles discovered in search, catalogs and tracker imports.
+
+Episode mappings translate regular episodes within their declared ranges. A special keeps its own episode kind. Core fetches episode details on demand and keeps progress counts independent of each tracker's episode numbering.
+
 ## Profiles and tracker sync
 
 An authenticated user can edit their own profile name, preferred languages and default media domain. The role's `multi_profile` and `max_profiles` settings govern profile creation. To remove a default profile, choose another default first.

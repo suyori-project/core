@@ -263,6 +263,8 @@ pub struct RuntimeStore {
     pub dataset: InMemoryDataset,
     /// Canonical episodes keyed by `canonical_media_id`.
     pub episodes_by_media: HashMap<Uuid, Vec<CanonicalEpisode>>,
+    /// Ingestion provenance for isolated store tests.
+    pub(crate) metadata: HashMap<Uuid, media_pg::MetadataRecord>,
     /// Watched episodes keyed by `(profile_id, canonical_episode_id)`.
     pub watched_episodes: HashMap<(Uuid, Uuid), WatchedEpisodeRecord>,
     /// Users keyed by `user_id`.

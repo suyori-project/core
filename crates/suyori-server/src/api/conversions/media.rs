@@ -11,10 +11,9 @@ use suyori_contracts::suyori::plugin::v1::{
 };
 use suyori_domain::media::{
     AnimeFormat, Artwork, CanonicalEpisode, CanonicalMedia, EpisodeKind, ExternalId, LocalizedText,
-    MediaDomain, ReleaseStatus,
+    MediaDomain, MetadataContribution, ReleaseStatus,
 };
 use suyori_domain::sync::LibraryEntryState;
-use time::OffsetDateTime;
 use uuid::Uuid;
 
 use super::{library_entry_to_proto, proto_domain_to_domain, proto_ts_to_offset};
@@ -157,28 +156,20 @@ pub(crate) fn episode_to_proto(ep: &CanonicalEpisode) -> ProtoEpisodeMetadata {
     }
 }
 
-pub(crate) fn proto_metadata_to_canonical(
-    canonical_id: Uuid,
+pub(crate) fn metadata_contribution(
+    domain: MediaDomain,
     meta: &ProtoMediaMetadata,
     source_plugin_id: &str,
-) -> CanonicalMedia {
-    let domain = proto_domain_to_domain(meta.domain).unwrap_or(MediaDomain::Anime);
+) -> MetadataContribution {
     let titles: Vec<LocalizedText> = meta
         .titles
         .iter()
+        .filter(|t| !t.value.trim().is_empty())
         .map(|t| LocalizedText {
             language: t.language.clone(),
             value: t.value.clone(),
         })
         .collect();
-    let primary_title = titles
-        .iter()
-        .find(|t| t.language.eq_ignore_ascii_case("en"))
-        .or_else(|| titles.first())
-        .map(|t| t.value.clone())
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or_else(|| format!("Untitled ({canonical_id})"));
-
     let external_ids: Vec<ExternalId> = meta
         .external_ids
         .iter()
@@ -196,16 +187,16 @@ pub(crate) fn proto_metadata_to_canonical(
         })
         .collect();
 
-    CanonicalMedia {
-        canonical_id,
+    MetadataContribution {
+        plugin_id: source_plugin_id.to_owned(),
         domain,
         anime_format: proto_anime_format_to_domain(meta.anime_format),
         release_status: proto_release_status_to_domain(meta.release_status),
-        primary_title,
         titles,
         synopses: meta
             .synopses
             .iter()
+            .filter(|s| !s.value.trim().is_empty())
             .map(|s| LocalizedText {
                 language: s.language.clone(),
                 value: s.value.clone(),
@@ -223,6 +214,7 @@ pub(crate) fn proto_metadata_to_canonical(
         artwork: meta
             .artwork
             .iter()
+            .filter(|a| !a.url.trim().is_empty())
             .map(|a| Artwork {
                 kind: if a.kind.trim().is_empty() {
                     "poster".to_owned()
@@ -237,10 +229,8 @@ pub(crate) fn proto_metadata_to_canonical(
             })
             .collect(),
         is_adult: meta.is_adult,
-        franchise_root_id: None,
         external_ids,
         relations: Vec::new(),
-        updated_at: OffsetDateTime::now_utc(),
     }
 }
 

@@ -2,8 +2,8 @@
 
 mod media;
 pub(crate) use media::{
-    deterministic_episode_uuid, episode_to_proto, media_to_proto, proto_episode_to_canonical,
-    proto_metadata_to_canonical,
+    deterministic_episode_uuid, episode_to_proto, media_to_proto, metadata_contribution,
+    proto_episode_to_canonical,
 };
 
 use std::collections::BTreeSet;

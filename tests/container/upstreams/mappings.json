@@ -1,0 +1,106 @@
+[
+  {
+    "domain": "anime",
+    "ids": {
+      "anilist": "101",
+      "mal": "102",
+      "anidb": "103",
+      "simkl": "104",
+      "tvdb": "71",
+      "tmdb": "1399"
+    },
+    "episode_rules": [
+      {
+        "source_provider": "anilist",
+        "target_provider": "anidb",
+        "source_episode_start": 1,
+        "source_episode_end": 12,
+        "episode_offset": 2
+      },
+      {
+        "source_provider": "anilist",
+        "target_provider": "tvdb",
+        "target_season": 2,
+        "source_episode_start": 1,
+        "source_episode_end": 12,
+        "episode_offset": 12
+      },
+      {
+        "source_provider": "mal",
+        "target_provider": "tvdb",
+        "target_season": 2,
+        "source_episode_start": 1,
+        "source_episode_end": 12,
+        "episode_offset": 12
+      },
+      {
+        "source_provider": "simkl",
+        "target_provider": "tvdb",
+        "target_season": 2,
+        "source_episode_start": 1,
+        "source_episode_end": 12,
+        "episode_offset": 12
+      },
+      {
+        "source_provider": "anidb",
+        "target_provider": "tvdb",
+        "target_season": 2,
+        "source_episode_start": 3,
+        "source_episode_end": 14,
+        "episode_offset": 10
+      }
+    ]
+  },
+  {
+    "domain": "show",
+    "ids": {
+      "tmdb": "1399",
+      "tvdb": "121361",
+      "imdb": "tt0944947",
+      "trakt": "201",
+      "simkl": "202"
+    },
+    "episode_rules": [
+      {
+        "source_provider": "tvdb",
+        "target_provider": "trakt",
+        "source_episode_start": 1,
+        "source_episode_end": 2,
+        "episode_offset": 20
+      },
+      {
+        "source_provider": "tvdb",
+        "target_provider": "simkl",
+        "source_episode_start": 1,
+        "source_episode_end": 2,
+        "episode_offset": 10
+      }
+    ]
+  },
+  {
+    "domain": "movie",
+    "ids": {
+      "tmdb": "11",
+      "tvdb": "71",
+      "imdb": "tt0076759",
+      "trakt": "301",
+      "simkl": "302"
+    }
+  },
+  {
+    "domain": "anime",
+    "ids": {
+      "anilist": "105",
+      "mal": "106",
+      "anidb": "107"
+    }
+  },
+  {
+    "domain": "anime",
+    "ids": {
+      "anilist": "109",
+      "mal": "110",
+      "anidb": "111"
+    }
+  }
+]

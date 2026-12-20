@@ -1,7 +1,7 @@
 //! `suyori.api.v1.MediaService` — PostgreSQL canonical media lookup with live
 //! `MetadataPluginService` search & episode ingestion.
 
-mod episodes;
+pub(super) mod episodes;
 mod relations;
 mod search;
 

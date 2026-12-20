@@ -1,7 +1,9 @@
 //! Commit optimistic tracker merges and outbound acknowledgements. A local
 //! edit made while the tracker was being queried always wins the race.
 
+use suyori_domain::media::CanonicalEpisode;
 use suyori_domain::sync::LibraryEntryState;
+mod watches;
 use suyori_infra::OutboxItem;
 use suyori_infra::postgres::DeliveryResult;
 use time::OffsetDateTime;
@@ -28,6 +30,7 @@ pub(crate) enum Baseline {
 
 pub(crate) struct Reconciliation<'a> {
     pub media: Uuid,
+    pub watched: Vec<CanonicalEpisode>,
     pub expected: Option<&'a LibraryEntryState>,
     pub local: LocalChange,
     pub baseline: Baseline,
@@ -143,7 +146,8 @@ impl CoreState {
                 library_pg::delete_library_entry(&mut *tx, profile, media).await?;
             }
             LocalChange::Save(entry) => {
-                library_pg::upsert_library_entry(&mut *tx, profile, media, &entry, None).await?
+                library_pg::upsert_library_entry(&mut *tx, profile, media, &entry, None).await?;
+                watches::merge(&mut tx, profile, media, &change.watched, entry.updated_at).await?;
             }
         }
         let mut result = Applied::Saved;
