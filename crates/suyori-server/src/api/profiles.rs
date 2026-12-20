@@ -174,6 +174,7 @@ impl ProfileService for ProfileServiceImpl {
             .map_err(|e| ConnectError::internal(format!("failed listing profiles: {e}")))?;
 
         Ok(Response::new(ListProfilesResponse {
+            available_trackers: oauth::available_trackers(&self.state).await,
             profiles: profiles
                 .iter()
                 .map(|p| profile_to_proto(&self.state, p))

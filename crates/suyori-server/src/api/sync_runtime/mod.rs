@@ -1,30 +1,32 @@
 //! Live tracker synchronization runtime (`SyncNow` + 3-way reconciliation).
 
+pub(crate) mod credentials;
 mod delivery;
 pub(crate) use delivery::deliver_one;
 mod ingest;
 mod ingest_rpc;
 mod tracker_io;
 
+pub(crate) use ingest::{hydrate_catalog, valid_metadata};
 pub use ingest::{resolve_or_ingest_media, resolve_or_ingest_media_batch};
 
 mod delta;
 use std::collections::{BTreeSet, HashMap};
 use suyori_config::TrackerSyncConfig;
-use suyori_contracts::buffa::MessageField;
 use suyori_contracts::suyori::plugin::v1::{
-    GetLibraryCapabilitiesRequest, LibraryPluginServiceClient, TrackerAuthContext,
+    GetLibraryCapabilitiesRequest, LibraryPluginServiceClient,
 };
 use suyori_domain::media::MediaDomain;
 use suyori_domain::sync::{entry_semantically_eq, reconcile_entry};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
-use crate::registry::{PluginRegistry, chrono_to_proto_ts};
+use crate::registry::PluginRegistry;
 use crate::runtime::{TrackerAccess, with_tracker};
 use crate::state::CoreState;
+use crate::store::library_write::Clears;
 use crate::store::reconcile_pg::{Applied, Baseline, LocalChange, Reconciliation};
-use crate::store::{OpenSyncConflict, StoredTrackerLink, SyncSnapshotRecord, TrackerTokenSecret};
+use crate::store::{OpenSyncConflict, StoredTrackerLink, SyncSnapshotRecord};
 
 use self::tracker_io::{build_reconcile_policy, find_provider_external_id};
 
@@ -41,33 +43,6 @@ pub struct SyncRunSummary {
     pub pushed: u32,
     /// Open conflicts recorded for review.
     pub conflicts: u32,
-}
-
-/// Decrypt a profile's stored tracker OAuth credentials into a `TrackerAuthContext`.
-pub fn decrypt_tracker_auth(
-    state: &CoreState,
-    link: &StoredTrackerLink,
-) -> Result<TrackerAuthContext, String> {
-    let aad = format!("tracker:{}:{}", link.profile_id, link.plugin_id);
-    let raw = state.secrets.cipher.decrypt(
-        &link.encrypted_tokens_aead,
-        &link.aead_nonce,
-        aad.as_bytes(),
-    )?;
-    let secret: TrackerTokenSecret =
-        serde_json::from_slice(&raw).map_err(|e| format!("invalid tracker secret JSON: {e}"))?;
-    Ok(TrackerAuthContext {
-        account_handle: link.account_handle.clone(),
-        access_token: secret.access_token,
-        refresh_token: secret.refresh_token.unwrap_or_default(),
-        expires_at: secret
-            .expires_at_unix
-            .and_then(|s| OffsetDateTime::from_unix_timestamp(s).ok())
-            .map(chrono_to_proto_ts)
-            .map(MessageField::some)
-            .unwrap_or_default(),
-        ..Default::default()
-    })
 }
 
 /// Synchronize one or all linked library trackers for `profile_id`.
@@ -114,7 +89,7 @@ pub(crate) async fn sync_link(
     with_tracker(state, profile_id, plugin, access, async {
         // Resolve credentials and the latest cursor only after the previous
         // lease holder has committed, even for a freshly authorized link.
-        let Some(link) = state
+        let Some(mut link) = state
             .store
             .list_stored_tracker_links(profile_id)
             .await?
@@ -123,19 +98,27 @@ pub(crate) async fn sync_link(
         else {
             return Ok(SyncRunSummary::default());
         };
-        sync_single_tracker(state, &link, binding, pull_remote, push_local).await
+        let (mut summary, events) =
+            plan_sync(state, &mut link, binding, pull_remote, push_local).await?;
+        for event in events {
+            if delivery::deliver_change(state, binding, event).await? {
+                summary.pushed += 1;
+            }
+        }
+        Ok(summary)
     })
     .await
 }
 
-async fn sync_single_tracker(
+async fn plan_sync(
     state: &CoreState,
-    link: &StoredTrackerLink,
+    link: &mut StoredTrackerLink,
     binding: &TrackerSyncConfig,
     pull_remote: bool,
     push_local: bool,
-) -> Result<SyncRunSummary, String> {
-    let auth = decrypt_tracker_auth(state, link)?;
+) -> Result<(SyncRunSummary, Vec<Uuid>), String> {
+    let mut events = Vec::new();
+    let auth = credentials::authorized(state, link).await?;
     let plugin_id = &link.plugin_id;
     let policy = build_reconcile_policy(Some(binding));
     let domains = binding
@@ -163,6 +146,7 @@ async fn sync_single_tracker(
     let caps = tracker_io::tracker_capabilities(&caps_proto);
     let pull = pull_remote && binding.sync_role != "push_only" && caps.supports_pull;
     let push = push_local && binding.sync_role != "pull_only" && caps.supports_push;
+    let review = binding.sync_role == "bidirectional" && binding.conflict_policy == "manual_review";
     let now = OffsetDateTime::now_utc();
     let mut summary = SyncRunSummary::default();
     let mut cursor = None;
@@ -178,12 +162,15 @@ async fn sync_single_tracker(
         }
         // A per-link watermark cannot safely be shared across multiple domains.
         let delta = if pull {
-            let since = if single_domain {
+            let since = if single_domain && !review {
                 link.last_watermark.as_deref()
             } else {
                 None
             };
-            let delta = delta::pull(state, plugin_id, &auth, domain, since, now).await?;
+            let delta = delta::pull(state, plugin_id, &auth, domain, since).await?;
+            if review && !delta.full {
+                return Err("review requires a complete tracker snapshot".into());
+            }
             if single_domain {
                 cursor = delta.cursor.clone();
             }
@@ -204,23 +191,45 @@ async fn sync_single_tracker(
         if delta.full || push {
             media_ids.extend(local.keys().copied());
         }
-        for media in media_ids {
-            let expected = local.get(&media).map(|(_, e)| e);
+        if review && delta.full && push {
+            media_ids.extend(state.store.review_targets(link, domain).await?);
+        }
+        // Two trackers can import the same title concurrently. Re-evaluate
+        // against the winning row before advancing this account's watermark.
+        let mut changes = HashMap::new();
+        while let Some(media) = media_ids.pop_first() {
+            let expected = match changes.get(&media) {
+                Some(value) => Option::as_deref(value),
+                None => local.get(&media).map(|(_, e)| e),
+            };
             let snapshot = snapshots.get(&media);
             let base = snapshot.map(|s| &s.state);
             let remote = delta.entries.get(&media);
             let deleted = delta.deleted.contains(&media);
-            let observed = if deleted {
-                None
-            } else {
-                remote.map(|(_, e)| e)
-            };
+            let value = remote.and_then(|raw| {
+                tracker_io::remote_entry_to_state(raw, base.or(expected), &caps, now)
+            });
+            // Standalone ratings have no canonical watch status. They are
+            // evidence of presence, never evidence of a new watch or a deletion.
+            if remote.is_some() && value.is_none() {
+                continue;
+            }
+            let observed = value.as_ref();
             let unknown = !delta.full && observed.is_none() && !deleted;
             let can_push = push
                 && (remote.is_some()
                     || find_provider_external_id(local.get(&media).map(|(m, _)| m), plugin_id)
                         .is_some());
-            let change = if unknown {
+            let change = if expected.is_none() && observed.is_none() && !unknown {
+                Reconciliation {
+                    media,
+                    expected,
+                    local: LocalChange::Keep,
+                    baseline: Baseline::Remove,
+                    review: review && push,
+                    conflicts: Vec::new(),
+                }
+            } else if unknown {
                 // Absence from an incremental page is never a remote deletion.
                 if !can_push
                     || expected
@@ -232,7 +241,8 @@ async fn sync_single_tracker(
                     media,
                     expected,
                     local: LocalChange::Keep,
-                    baseline: Baseline::Queue,
+                    baseline: Baseline::Queue(Clears::default()),
+                    review: false,
                     conflicts: Vec::new(),
                 }
             } else {
@@ -240,6 +250,7 @@ async fn sync_single_tracker(
                 else {
                     continue;
                 };
+                let clears = Clears::between(observed, Some(&outcome.merged_local));
                 let local = if outcome.should_delete_local {
                     LocalChange::Remove
                 } else if outcome.should_update_local {
@@ -247,13 +258,19 @@ async fn sync_single_tracker(
                 } else {
                     LocalChange::Keep
                 };
-                let baseline = if outcome.should_delete_local {
+                let baseline = if !outcome.conflicts.is_empty() {
+                    Baseline::Review(if expected.is_none() {
+                        value.clone().map(Box::new)
+                    } else {
+                        None
+                    })
+                } else if outcome.should_delete_local {
                     Baseline::Remove
                 } else if can_push
                     && (outcome.remote_push.is_some()
                         || (caps_proto.supports_delete && outcome.should_delete_remote))
                 {
-                    Baseline::Queue
+                    Baseline::Queue(clears)
                 } else if outcome.should_delete_remote
                     || (observed.is_none() && outcome.conflicts.is_empty())
                 {
@@ -267,14 +284,18 @@ async fn sync_single_tracker(
                         plugin_id: plugin_id.clone(),
                         canonical_media_id: media,
                         remote_entry_id: remote
-                            .map(|(id, _)| id.clone())
+                            .map(|raw| raw.remote_entry_id.clone())
                             .or_else(|| snapshot.map(|s| s.remote_entry_id.clone()))
                             .unwrap_or_default(),
-                        state: outcome.new_snapshot,
+                        state: if !push && outcome.remote_push.is_some() {
+                            observed.cloned().unwrap_or(outcome.new_snapshot)
+                        } else {
+                            outcome.new_snapshot
+                        },
                         synced_at: now,
                     }))
                 };
-                let conflicts = outcome
+                let conflicts: Vec<_> = outcome
                     .conflicts
                     .into_iter()
                     .map(|conflict| OpenSyncConflict {
@@ -293,6 +314,7 @@ async fn sync_single_tracker(
                     expected,
                     local,
                     baseline,
+                    review: review && pull && (push || !conflicts.is_empty()),
                     conflicts,
                 }
             };
@@ -301,12 +323,15 @@ async fn sync_single_tracker(
             let conflicts = change.conflicts.len() as u32;
             match state.reconcile(link, change).await? {
                 Applied::Superseded => continue,
-                Applied::Saved => {}
-                Applied::Queued(event) => {
-                    if delivery::deliver_change(state, binding, event).await? {
-                        summary.pushed += 1;
+                Applied::Changed(latest) => {
+                    if changes.insert(media, latest).is_some() {
+                        return Err("concurrent library changes require a fresh scan".into());
                     }
+                    media_ids.insert(media);
+                    continue;
                 }
+                Applied::Saved => {}
+                Applied::Queued(event) => events.push(event),
             }
             summary.conflicts += conflicts;
             if deleted {
@@ -328,5 +353,5 @@ async fn sync_single_tracker(
             .update_tracker_sync_cursor(link, cursor, OffsetDateTime::now_utc())
             .await?;
     }
-    Ok(summary)
+    Ok((summary, events))
 }

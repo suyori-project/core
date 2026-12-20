@@ -13,7 +13,7 @@ use suyori_domain::sync::prepare_remote_push;
 use suyori_infra::{OutboxItem, OutboxQueue, postgres::DeliveryResult};
 use uuid::Uuid;
 
-use super::{decrypt_tracker_auth, tracker_io::*};
+use super::{credentials, tracker_io::*};
 use crate::api::conversions::watch_status_to_proto;
 use crate::registry::{PluginCallError, PluginRegistry};
 use crate::runtime::{BUSY, TrackerAccess, with_tracker};
@@ -106,13 +106,22 @@ async fn send(
     media_id: Uuid,
 ) -> Result<bool, String> {
     let plugin = &binding.plugin_id;
-    let link = state
+    let mut link = state
         .store
         .list_stored_tracker_links(profile)
         .await?
         .into_iter()
         .find(|l| l.plugin_id == *plugin)
         .ok_or("tracker unavailable")?;
+    if binding.sync_role == "bidirectional"
+        && binding.conflict_policy == "manual_review"
+        && item.payload["reviewed"] != true
+    {
+        // One read pass reviews all outstanding edits for this account.
+        // Only the newly approved revisions can be claimed for delivery.
+        super::plan_sync(state, &mut link, binding, true, true).await?;
+        return Err(BUSY.into());
+    }
     let media = state
         .store
         .get_media(media_id)
@@ -125,9 +134,26 @@ async fn send(
     }
     let ext =
         find_provider_external_id(Some(&media), plugin).ok_or("tracker mapping unavailable")?;
-    let auth = decrypt_tracker_auth(state, &link)?;
+    let auth = credentials::authorized(state, &mut link).await?;
     let current = state.store.get_library_entry(profile, media_id).await?;
     let entry = current.as_ref();
+    let episodes = if media.domain == suyori_domain::media::MediaDomain::Show
+        && entry.is_some_and(|e| e.progress_count > 0)
+    {
+        state
+            .store
+            .tracker_episodes(&link, media_id)
+            .await?
+            .iter()
+            .filter_map(|ep| {
+                crate::api::conversions::episode_to_proto(ep)
+                    .episode_ref
+                    .into_option()
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
     if state
         .outbox
         .postgres()?
@@ -139,6 +165,7 @@ async fn send(
         return Err(BUSY.into());
     }
 
+    let verify_delete = entry.is_none().then(|| auth.clone());
     let saved_id = state
         .plugins
         .execute_guarded(plugin, |cfg| async move {
@@ -161,10 +188,14 @@ async fn send(
                 if !caps.supports_push || (entry.is_private && !caps.supports_private_flag) {
                     return Err("tracker cannot accept this change".into());
                 }
+                let detail = caps.supports_episode_granularity;
                 let caps = tracker_capabilities(&caps);
                 let projected =
                     prepare_remote_push(entry, &caps, &build_reconcile_policy(Some(binding)));
                 let mut payload = build_remote_entry_payload(ext.clone(), entry, "");
+                if detail {
+                    payload.watched_episodes = episodes;
+                }
                 payload.status = projected
                     .status
                     .map(watch_status_to_proto)
@@ -206,7 +237,7 @@ async fn send(
                                 && id.domain == ext.domain
                         })
                     })
-                    .map(|saved| saved.remote_entry_id)
+                    .map(|saved| Some(saved.remote_entry_id))
                     .ok_or_else(|| "tracker did not acknowledge update".into())
             } else {
                 if !caps.supports_delete {
@@ -223,10 +254,13 @@ async fn send(
                     .map_err(|_| "tracker deletion failed")?
                     .into_view()
                     .to_owned_message();
-                if !result.deleted_external_ids.contains(&id) {
+                if result.deleted_external_ids.contains(&id) {
+                    return Ok(Some(String::new()));
+                }
+                if !caps.supports_pull || !result.deleted_external_ids.is_empty() {
                     return Err("tracker did not acknowledge deletion".into());
                 }
-                Ok(String::new())
+                Ok(None)
             }
         })
         .await
@@ -234,6 +268,18 @@ async fn send(
             PluginCallError::CircuitOpen(_) | PluginCallError::BulkheadSaturated(_) => BUSY,
             _ => "tracker unavailable",
         })?;
+    // A retry after an acknowledged write was lost can encounter a missing
+    // entry. Require a complete fresh read before accepting such a response.
+    let saved_id = if let Some(id) = saved_id {
+        id
+    } else {
+        let grant = verify_delete.ok_or("missing deletion grant")?;
+        let observed = super::delta::pull(state, plugin, &grant, media.domain, None).await?;
+        if !observed.full || observed.entries.contains_key(&media_id) {
+            return Err("tracker deletion unconfirmed".into());
+        }
+        String::new()
+    };
     state
         .confirm_delivery(item, &link, media_id, current, saved_id)
         .await

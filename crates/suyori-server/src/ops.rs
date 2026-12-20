@@ -226,8 +226,9 @@ impl OpsService for OpsServiceImpl {
                 }),
                 plugin_id: c.plugin_id,
                 field_name: c.field_name,
-                local_value: c.local_value,
-                remote_value: c.remote_value,
+                // Personal notes and custom lists belong only in the owner's inbox.
+                local_value: String::new(),
+                remote_value: String::new(),
                 detected_at: MessageField::some(chrono_to_proto_ts(c.detected_at)),
                 ..Default::default()
             });

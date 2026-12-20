@@ -18,6 +18,12 @@ pub fn rank_candidates(
     let mut decisions = Vec::new();
     let mut signal_index: BTreeMap<&str, Vec<&IntelSignal>> = BTreeMap::new();
     for sig in signals {
+        if let Some(pack) = &sig.pack_id
+            && !profile.rule_packs.is_empty()
+            && !profile.rule_packs.contains(pack)
+        {
+            continue;
+        }
         signal_index
             .entry(sig.candidate_id.as_str())
             .or_default()

@@ -16,11 +16,21 @@ Native clients use the bearer token until the deadline in `SessionTokens.expires
 
 Browsers use an independent HttpOnly cookie for the full session interval. Existing sessions retain their previous credentials until refresh, logout or expiry.
 
+## Discovery
+
+Use `ViewService.GetLayout` to list the shelves available to the current profile. `ViewService.EvaluateSmartView` pages through a named view. Catalogs target one media domain. A `mixed` view can place titles from multiple domains side by side. Relations and provider identifiers stay within their original domain.
+
+Catalogs and recommendations can serve their last successful results during a refresh. A degraded shelf identifies stale results. After the configured stale window, the shelf is empty or hidden until its provider recovers.
+
 ## Profiles and tracker sync
 
 An authenticated user can edit their own profile name, preferred languages and default media domain. The role's `multi_profile` and `max_profiles` settings govern profile creation. To remove a default profile, choose another default first.
 
 Core polls linked trackers at `library_sync.poll_interval_seconds`. Use the PostgreSQL lease coordinator for multiple replicas. The PostgreSQL outbox records eligible changes with the library update. If a tracker is unavailable, Core retries with increasing delays. After eight unsuccessful attempts, the change counts as failed. A later edit for the same profile, title and tracker schedules a fresh attempt.
+
+For self-service linking, choose a provider from `ListProfiles.available_trackers`. Register the exact callback with the provider and include the client's origin in `server.cors_allowed_origins`. Complete the callback with the same signed-in profile, provider, redirect URI and single-use state.
+
+With `conflict_policy: manual_review` on a bidirectional tracker, Core compares pending edits to a complete remote snapshot before sending them. Use `ListSyncConflicts` and `ResolveSyncConflict` to choose the local value, the remote value or a non-regressive merge per field. A merge keeps the higher progress count and combines list memberships. Delivery for the title resumes after the last open field is resolved.
 
 Reauthorizing the same tracker account keeps pending changes. Unlinking or switching to a different account handle clears the previous account's queued changes, sync snapshots and open conflicts. Your local library stays in place.
 

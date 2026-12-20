@@ -2,7 +2,7 @@
 //! comparisons within one indexer, then rank all eligible source pairs together.
 
 use super::super::helpers::{option_id, protocol_name, safe_label};
-use super::{Candidates, Refs, allows};
+use super::{Candidates, Refs, ReleaseRoute, allows};
 use crate::registry::PluginRegistry;
 use crate::state::CoreState;
 use std::collections::{HashMap, HashSet};
@@ -42,6 +42,7 @@ pub(in crate::api::playback) async fn remote(
                 let resp = client
                     .search_by_ids(SearchByIdsRequest {
                         media: MessageField::some(media_ref),
+                        search_title: refs.search_title.clone(),
                         episode: ep_clone.map(MessageField::some).unwrap_or_default(),
                         include_season_packs: true,
                         max_results: 50,
@@ -91,7 +92,7 @@ async fn add_releases(
     let mut release_candidates = HashMap::new();
     for source_plugin in state.plugins.by_category("source") {
         let spid = source_plugin.config.id.clone();
-        let mut cands_clone = indexed_candidates.clone();
+        let mut cands_clone = for_analysis(&indexed_candidates);
         let ep_clone = refs.episode.clone();
         if let Ok((avails, acquire)) = state
             .plugins
@@ -174,7 +175,14 @@ async fn add_releases(
                     availability: mapped_avail,
                     source_plugin_id: spid.clone(),
                 });
-                release_candidates.insert(key, (spid.clone(), cand.clone()));
+                release_candidates.insert(
+                    key,
+                    ReleaseRoute {
+                        source: spid.clone(),
+                        indexer: indexer.to_owned(),
+                        candidate: cand.clone(),
+                    },
+                );
             }
         } else {
             results.reject(
@@ -188,7 +196,7 @@ async fn add_releases(
     // Intelligence signals refer to IDs within this indexer only.
     for intel in state.plugins.by_category("release_intelligence") {
         let ipid = intel.config.id.clone();
-        let cands_clone = indexed_candidates.clone();
+        let cands_clone = for_analysis(&indexed_candidates);
         let media_ref = refs.media.clone();
         let ep_clone = refs.episode.clone();
         if let Ok(sigs) = state
@@ -210,9 +218,10 @@ async fn add_releases(
             .await
         {
             for s in sigs {
-                for (key, (_, candidate)) in &release_candidates {
-                    if candidate.candidate_id == s.candidate_id {
+                for (key, route) in &release_candidates {
+                    if route.candidate.candidate_id == s.candidate_id {
                         results.signals.push(IntelSignal {
+                            pack_id: s.metadata.get("pack_id").cloned(),
                             candidate_id: key.clone(),
                             signal_key: s.signal_key.clone(),
                             score_delta_hint: s.score_delta_hint,
@@ -235,4 +244,17 @@ async fn add_releases(
         }
     }
     results.releases.extend(release_candidates);
+}
+
+/// These handles belong exclusively to the originating indexer. Neither
+/// availability checks nor release analysis need an upstream download URI.
+fn for_analysis(candidates: &[ReleaseCandidate]) -> Vec<ReleaseCandidate> {
+    use suyori_contracts::suyori::plugin::v1::ReleaseProtocol;
+    let mut visible = candidates.to_vec();
+    for candidate in &mut visible {
+        if candidate.protocol.as_known() != Some(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT) {
+            candidate.payload_uri.clear();
+        }
+    }
+    visible
 }

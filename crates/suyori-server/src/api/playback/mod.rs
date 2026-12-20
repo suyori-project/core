@@ -6,6 +6,7 @@ pub(crate) use cleanup::stop;
 mod discovery;
 mod enrichment;
 mod helpers;
+mod payload;
 mod prewarm;
 mod resolve;
 mod session;

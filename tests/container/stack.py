@@ -17,11 +17,11 @@ ENGINE = os.environ.get("CONTAINER_ENGINE", "docker")
 CORE = os.environ.get("CORE_IMAGE", "suyori-core:test")
 RUNNER = os.environ.get(
     "RUNNER_IMAGE",
-    "ghcr.io/suyori-project/plugin-runner@sha256:7c02b5ba8b8fa7d40a5f0540629bc3bffcdbd7975ec72330a269b7411e5c4f78",
+    "ghcr.io/suyori-project/plugin-runner@sha256:5757bc46170c742b5abe3cf9cf50cc12ea094d759dd3e092fef09e59068b3f97",
 )
 WORKER = os.environ.get(
     "WORKER_IMAGE",
-    "ghcr.io/suyori-project/worker-ffmpeg@sha256:592db43579d73785a0d9d1e0db641c5bd0ca39cb7ce3a3ca420c7a99cd88d71c",
+    "ghcr.io/suyori-project/worker-ffmpeg@sha256:696a8863a8ae1cc00e45b5efc4d811fedd10b27548726c5766964da55eeccecf",
 )
 ORIGIN = "https://player.example.org"
 

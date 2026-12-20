@@ -50,7 +50,13 @@
           },
           "builtin": {
             "type": "string",
-            "enum": ["continue_watching", "next_up", "missed_sequels"]
+            "enum": [
+              "continue_watching",
+              "next_up",
+              "missed_sequels",
+              "sequels_missed",
+              "plan_to_watch"
+            ]
           },
           "base_catalog_ref": {
             "type": "string",

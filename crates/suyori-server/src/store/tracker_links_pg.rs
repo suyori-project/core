@@ -19,10 +19,13 @@ async fn edit_link(
     let mut tx = pool.begin().await.map_err(|_| "cannot edit tracker link")?;
     sqlx::query(
         "SELECT p.profile_id FROM profiles p JOIN users u ON u.user_id=p.user_id
-         WHERE p.user_id=$1 AND p.profile_id=$2 AND u.active FOR UPDATE OF p",
+         WHERE p.user_id=$1 AND p.profile_id=$2 AND u.active
+         AND NOT EXISTS (SELECT 1 FROM profile_tracker_links l WHERE l.profile_id=p.profile_id
+                         AND l.plugin_id=$3 AND l.declaratively_managed) FOR UPDATE OF p",
     )
     .bind(user)
     .bind(profile)
+    .bind(plugin)
     .fetch_one(&mut *tx)
     .await
     .map_err(|_| "profile unavailable")?;

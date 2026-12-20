@@ -28,6 +28,25 @@ impl Catalog {
         fs::read_to_string(self.dir.join("mode")).unwrap()
     }
 
+    fn capture(&self, candidate: &ReleaseCandidate, payload: &[u8]) {
+        if self.mode() != "releases" {
+            assert_eq!(candidate.candidate_id, PRIMARY);
+            return;
+        }
+        // Only a normalized magnet may cross this boundary. Record the
+        // actual bytes for a byte-for-byte check in the provider fixture.
+        let bytes = if candidate.payload_uri.starts_with("magnet:?xt=") {
+            assert!(payload.is_empty());
+            format!("{}\r\n", candidate.payload_uri).into_bytes()
+        } else {
+            assert!(candidate.payload_uri.is_empty());
+            assert!(!payload.is_empty());
+            payload.to_vec()
+        };
+        fs::write(self.dir.join("payload"), bytes).unwrap();
+        fs::write(self.dir.join("received"), candidate.candidate_id.as_bytes()).unwrap();
+    }
+
     fn log(&self, event: &str) {
         let mut file = OpenOptions::new()
             .create(true)
@@ -126,7 +145,11 @@ impl SourcePluginService for Catalog {
         self.log("capabilities");
         Ok(Response::new(GetSourceCapabilitiesResponse {
             capabilities: Some(SourceCapabilities {
-                supported_protocols: vec![PROTOCOL.into()],
+                supported_protocols: vec![
+                    PROTOCOL.into(),
+                    ReleaseProtocol::RELEASE_PROTOCOL_BITTORRENT.into(),
+                    ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB.into(),
+                ],
                 supports_instant_cache_check: true,
                 supports_uncached_acquisition: true,
                 supports_prewarm: self.mode() != "unsupported",
@@ -150,10 +173,14 @@ impl SourcePluginService for Catalog {
         } else {
             AvailabilityState::AVAILABILITY_STATE_INSTANT_CACHED
         };
+        let releases = self.mode() == "releases";
+        if releases {
+            assert!(req.candidates.iter().all(|c| c.payload_uri.is_empty()));
+        }
         let items = req
             .candidates
             .into_iter()
-            .filter(|c| c.candidate_id == PRIMARY)
+            .filter(|c| releases || c.candidate_id == PRIMARY)
             .map(|c| CandidateAvailability {
                 candidate_id: c.candidate_id,
                 state: state.into(),
@@ -172,7 +199,7 @@ impl SourcePluginService for Catalog {
         request: ServiceRequest<'_, ResolveStreamRequest>,
     ) -> ServiceResult<impl Encodable<ResolveStreamResponse> + Send + use<'a>> {
         let req = request.to_owned_message();
-        assert_eq!(req.candidate.candidate_id, PRIMARY);
+        self.capture(&req.candidate, &req.raw_payload);
         self.log(&format!("resolve {}", req.allow_uncached));
         let mode = self.mode();
         if mode == "unavailable" {
@@ -218,7 +245,7 @@ impl SourcePluginService for Catalog {
         request: ServiceRequest<'_, PrewarmCandidateRequest>,
     ) -> ServiceResult<impl Encodable<PrewarmCandidateResponse> + Send + use<'a>> {
         let req = request.to_owned_message();
-        assert_eq!(req.candidate.candidate_id, PRIMARY);
+        self.capture(&req.candidate, &req.raw_payload);
         self.log(&format!(
             "hint {} {}",
             req.episode.episode_number, req.allow_uncached
@@ -263,6 +290,8 @@ async fn serve_test_catalog() {
             .category(PluginCategory::PLUGIN_CATEGORY_INDEXER)
             .category(PluginCategory::PLUGIN_CATEGORY_SOURCE)
             .domain(MediaDomain::MEDIA_DOMAIN_ANIME)
+            .domain(MediaDomain::MEDIA_DOMAIN_SHOW)
+            .domain(MediaDomain::MEDIA_DOMAIN_MOVIE)
             .build()
             .unwrap();
     let service = Catalog {

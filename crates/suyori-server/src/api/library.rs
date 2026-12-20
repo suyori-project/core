@@ -17,8 +17,7 @@ use suyori_contracts::suyori::api::v1::{
     UpdateLibraryEntryResponse,
 };
 use suyori_contracts::suyori::common::v1::{ConflictPolicy as ProtoConflictPolicy, PageResponse};
-use suyori_domain::media::MediaDomain;
-use suyori_domain::sync::{LibraryEntryState, WatchStatus};
+use suyori_domain::sync::{ConflictPolicy, LibraryEntryState, WatchStatus};
 use time::OffsetDateTime;
 use uuid::Uuid;
 
@@ -170,40 +169,40 @@ impl LibraryService for LibraryServiceImpl {
         let caller = require_caller(&self.state, &ctx).await?;
         let req = request.to_owned_message();
         let profile = require_owned_profile(&self.state, &caller, &req.profile_id).await?;
-        let limit = req
-            .page
-            .as_option()
-            .map(|p| p.page_size)
-            .filter(|&n| n > 0)
-            .unwrap_or(50) as usize;
-
-        let raw = self
+        let size = match req.page.page_size {
+            0 => 50,
+            n => n.min(200),
+        };
+        let offset = match req.page.page_token.as_str() {
+            "" => 0,
+            token => token
+                .parse::<u32>()
+                .ok()
+                .filter(|v| *v <= u32::MAX - size)
+                .ok_or_else(|| ConnectError::invalid_argument("invalid conflict page"))?,
+        };
+        let rows = self
             .state
             .store
-            .list_open_conflicts(Some(profile.profile_id), limit)
+            .owned_conflicts(&profile, offset, size + 1)
             .await
-            .map_err(|e| ConnectError::internal(format!("list_open_conflicts failed: {e}")))?;
-
-        let mut conflicts = Vec::with_capacity(raw.len());
-        for c in raw {
-            let domain = self
-                .state
-                .store
-                .get_media(c.canonical_media_id)
-                .await
-                .ok()
-                .flatten()
-                .map(|m| m.domain)
-                .unwrap_or(MediaDomain::Anime);
-            conflicts.push(conflict_to_proto(&c, domain));
-        }
-        let total = conflicts.len() as u64;
-
+            .map_err(|_| ConnectError::internal("cannot list conflicts"))?;
+        let more = rows.len() > size as usize;
+        let total = (!more).then_some(u64::from(offset) + rows.len() as u64);
+        let conflicts = rows
+            .into_iter()
+            .take(size as usize)
+            .map(|(record, domain)| conflict_to_proto(&record, domain))
+            .collect();
         Ok(Response::new(ListSyncConflictsResponse {
             conflicts,
             page: MessageField::some(PageResponse {
-                next_page_token: String::new(),
-                total_size: Some(total),
+                next_page_token: if more {
+                    (offset + size).to_string()
+                } else {
+                    String::new()
+                },
+                total_size: total,
                 ..Default::default()
             }),
             ..Default::default()
@@ -220,73 +219,30 @@ impl LibraryService for LibraryServiceImpl {
         let profile = require_owned_profile(&self.state, &caller, &req.profile_id).await?;
         let conflict_id = parse_uuid(&req.conflict_id, "conflict_id")?;
 
-        let conflict = self
-            .state
-            .store
-            .resolve_sync_conflict(conflict_id, profile.profile_id)
-            .await
-            .map_err(|e| ConnectError::internal(format!("resolve_sync_conflict failed: {e}")))?
-            .ok_or_else(|| ConnectError::not_found("open sync conflict not found"))?;
-
-        let media = self
-            .state
-            .store
-            .get_media(conflict.canonical_media_id)
-            .await
-            .map_err(|e| ConnectError::internal(format!("get_media failed: {e}")))?
-            .ok_or_else(|| ConnectError::not_found("canonical media not found"))?;
-
-        let mut entry = self
-            .state
-            .store
-            .get_library_entry(profile.profile_id, conflict.canonical_media_id)
-            .await
-            .map_err(|e| ConnectError::internal(format!("get_library_entry failed: {e}")))?
-            .unwrap_or(LibraryEntryState {
-                status: WatchStatus::PlanToWatch,
-                progress_count: 0,
-                rewatch_count: 0,
-                score_normalized: None,
-                started_at: None,
-                completed_at: None,
-                notes: String::new(),
-                is_private: false,
-                custom_lists: Vec::new(),
-                updated_at: OffsetDateTime::now_utc(),
-            });
-
-        if req.resolution.as_known() == Some(ProtoConflictPolicy::CONFLICT_POLICY_PREFER_REMOTE) {
-            match conflict.field_name.as_str() {
-                "status" => {
-                    if let Some(st) = WatchStatus::parse(&conflict.remote_value) {
-                        entry.status = st;
-                    }
-                }
-                "progress_count" => {
-                    if let Ok(p) = conflict.remote_value.parse::<u32>() {
-                        entry.progress_count = p;
-                    }
-                }
-                "score_normalized" => {
-                    entry.score_normalized = conflict.remote_value.parse::<u8>().ok();
-                }
-                _ => {}
+        let choice = match req.resolution.as_known() {
+            Some(ProtoConflictPolicy::CONFLICT_POLICY_PREFER_LOCAL) => ConflictPolicy::PreferLocal,
+            Some(ProtoConflictPolicy::CONFLICT_POLICY_PREFER_REMOTE) => {
+                ConflictPolicy::PreferRemote
             }
-            entry.updated_at = OffsetDateTime::now_utc();
-            self.state
-                .store
-                .upsert_library_entry(
-                    profile.profile_id,
-                    conflict.canonical_media_id,
-                    entry.clone(),
-                    None,
-                )
-                .await
-                .map_err(|e| ConnectError::internal(format!("upsert_library_entry failed: {e}")))?;
-        }
-
+            Some(ProtoConflictPolicy::CONFLICT_POLICY_NON_REGRESSIVE_MERGE) => {
+                ConflictPolicy::NonRegressiveMerge
+            }
+            _ => {
+                return Err(ConnectError::invalid_argument(
+                    "choose local, remote or non-regressive merge",
+                ));
+            }
+        };
+        let (media, resolved) = self
+            .state
+            .resolve_conflict(&profile, conflict_id, choice)
+            .await
+            .map_err(|_| ConnectError::internal("could not resolve conflict"))?
+            .ok_or_else(|| ConnectError::not_found("open sync conflict not found"))?;
         Ok(Response::new(ResolveSyncConflictResponse {
-            entry: MessageField::some(library_entry_to_proto(profile.profile_id, &media, &entry)),
+            entry: resolved
+                .map(|e| library_entry_to_proto(profile.profile_id, &media, &e))
+                .into(),
             ..Default::default()
         }))
     }

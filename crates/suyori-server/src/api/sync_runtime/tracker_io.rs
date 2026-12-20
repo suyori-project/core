@@ -9,7 +9,7 @@ use suyori_contracts::suyori::plugin::v1::{LibraryCapabilities, RemoteLibraryEnt
 use suyori_domain::media::CanonicalMedia;
 use suyori_domain::sync::{
     ConflictPolicy, LibraryEntryState, SyncReconcilePolicy, SyncRole, TrackerCapabilities,
-    UnsupportedStatusStrategy, WatchStatus,
+    UnsupportedStatusStrategy, WatchStatus, scale_score_from_normalized, scale_score_to_normalized,
 };
 use time::OffsetDateTime;
 
@@ -25,11 +25,43 @@ pub(super) fn find_provider_external_id(
 ) -> Option<ExternalId> {
     let media = media?;
     let expected_provider = plugin_id.strip_prefix("library_").unwrap_or(plugin_id);
-    let link = media.external_ids.iter().find(|e| {
-        e.domain == media.domain
-            && e.provider.eq_ignore_ascii_case(expected_provider)
-            && !e.value.is_empty()
-    })?;
+    // Prefer the tracker's native ID, then only documented alternatives.
+    // Keep the source namespace intact. The plugin resolves its own aliases.
+    let aliases: &[&str] = match expected_provider {
+        "mal" => &["mal_id", "myanimelist"],
+        "simkl" => &[
+            "simkl_id",
+            "mal",
+            "anilist",
+            "anidb",
+            "imdb",
+            "tmdb",
+            "tvdb",
+            "themoviedb",
+            "thetvdb",
+            "myanimelist",
+        ],
+        "trakt" => &[
+            "trakt_id",
+            "imdb",
+            "tmdb",
+            "tvdb",
+            "trakt_slug",
+            "slug",
+            "themoviedb",
+            "thetvdb",
+        ],
+        _ => &[],
+    };
+    let link = std::iter::once(expected_provider)
+        .chain(aliases.iter().copied())
+        .find_map(|name| {
+            media.external_ids.iter().find(|e| {
+                e.domain == media.domain
+                    && e.provider.eq_ignore_ascii_case(name)
+                    && !e.value.trim().is_empty()
+            })
+        })?;
     Some(ExternalId {
         provider: link.provider.clone(),
         domain: EnumValue::from(to_proto_domain(link.domain)),
@@ -39,26 +71,91 @@ pub(super) fn find_provider_external_id(
     })
 }
 
+pub(super) fn validate_entry(rem: &RemoteLibraryEntry) -> Result<(), String> {
+    if rem.status.as_known().is_none()
+        || rem
+            .score_normalized
+            .is_some_and(|v| v > 100 || rem.clear_score && v != 0)
+        || (rem.clear_notes && !rem.notes.is_empty())
+        || (rem.clear_custom_lists && !rem.custom_lists.is_empty())
+        || (proto_watch_status_to_domain(rem.status).is_none()
+            && rem.score_normalized.is_none()
+            && !rem.clear_score)
+    {
+        return Err("invalid tracker fields".into());
+    }
+    Ok(())
+}
+
+/// A missing field is unknown. Only the matching explicit clear flag
+/// authorizes a deletion. Rating-only records never create watch history.
 pub(super) fn remote_entry_to_state(
     rem: &RemoteLibraryEntry,
+    previous: Option<&LibraryEntryState>,
+    caps: &TrackerCapabilities,
     now: OffsetDateTime,
-) -> LibraryEntryState {
-    LibraryEntryState {
-        status: proto_watch_status_to_domain(rem.status).unwrap_or(WatchStatus::PlanToWatch),
+) -> Option<LibraryEntryState> {
+    let score = if rem.clear_score {
+        None
+    } else if let Some(reported) = rem.score_normalized {
+        // Do not discard local precision on a 10-point provider's round trip.
+        let echo = previous.and_then(|p| p.score_normalized).filter(|prior| {
+            scale_score_from_normalized(*prior, caps.score_max, caps.score_step)
+                .and_then(|raw| scale_score_to_normalized(raw, caps.score_max))
+                .map(u32::from)
+                == Some(reported)
+        });
+        echo.or_else(|| u8::try_from(reported).ok())
+    } else {
+        previous.and_then(|p| p.score_normalized)
+    };
+    let updated_at = rem
+        .updated_at
+        .as_option()
+        .and_then(proto_ts_to_offset)
+        .unwrap_or(now);
+    let Some(status) = proto_watch_status_to_domain(rem.status) else {
+        let mut entry = previous?.clone();
+        entry.score_normalized = score;
+        entry.updated_at = updated_at;
+        return Some(entry);
+    };
+    Some(LibraryEntryState {
+        status,
         progress_count: rem.progress_count,
-        rewatch_count: rem.rewatch_count,
-        score_normalized: rem.score_normalized.and_then(|v| u8::try_from(v).ok()),
-        started_at: rem.started_at.as_option().and_then(proto_ts_to_offset),
-        completed_at: rem.completed_at.as_option().and_then(proto_ts_to_offset),
-        notes: rem.notes.clone(),
-        is_private: rem.is_private,
-        custom_lists: rem.custom_lists.clone(),
-        updated_at: rem
-            .updated_at
+        rewatch_count: if caps.supports_rewatch_count {
+            rem.rewatch_count
+        } else {
+            previous.map_or(0, |p| p.rewatch_count)
+        },
+        score_normalized: score,
+        started_at: rem
+            .started_at
             .as_option()
             .and_then(proto_ts_to_offset)
-            .unwrap_or(now),
-    }
+            .or_else(|| previous.and_then(|p| p.started_at)),
+        completed_at: rem
+            .completed_at
+            .as_option()
+            .and_then(proto_ts_to_offset)
+            .or_else(|| previous.and_then(|p| p.completed_at)),
+        notes: if !rem.notes.is_empty() || rem.clear_notes {
+            rem.notes.clone()
+        } else {
+            previous.map(|p| p.notes.clone()).unwrap_or_default()
+        },
+        is_private: if caps.supports_private_flag {
+            rem.is_private
+        } else {
+            previous.is_some_and(|p| p.is_private)
+        },
+        custom_lists: if !rem.custom_lists.is_empty() || rem.clear_custom_lists {
+            rem.custom_lists.clone()
+        } else {
+            previous.map(|p| p.custom_lists.clone()).unwrap_or_default()
+        },
+        updated_at,
+    })
 }
 
 pub(super) fn build_remote_entry_payload(

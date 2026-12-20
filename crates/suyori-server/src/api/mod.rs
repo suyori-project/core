@@ -3,6 +3,7 @@
 
 pub mod auth;
 pub mod conversions;
+mod discovery;
 pub mod library;
 pub mod media;
 pub mod playback;

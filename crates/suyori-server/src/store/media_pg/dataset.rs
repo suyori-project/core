@@ -1,101 +1,145 @@
-use super::{DataStore, rows::media_from_row};
-use crate::store::library_pg::library_entry_from_row;
+//! PostgreSQL evaluates the full statement and returns only bounded, ordered
+//! UUIDs. Materialize just the requested page, with one owner-scoped library read.
 use sqlx::Row;
 use std::collections::{BTreeMap, HashMap};
-use suyori_domain::media::{CanonicalRelation, RelationType};
-use suyori_domain::smart_view::InMemoryDataset;
-use time::OffsetDateTime;
+use suyori_domain::media::{CanonicalMedia, MediaDomain};
+use suyori_domain::smart_view::{CompiledSql, SqlParam};
+use suyori_domain::sync::LibraryEntryState;
 use uuid::Uuid;
 
+use super::{DataStore, rows::media_from_row};
+use crate::store::{ProfileRecord, library_pg::library_entry_from_row};
+
+pub(crate) struct CatalogMembers {
+    pub domain: MediaDomain,
+    /// None is reserved for a local domain-wide catalog. An empty remote
+    /// catalog binds an empty array and can never expand to the whole domain.
+    pub ids: Option<Vec<Uuid>>,
+    pub degraded: bool,
+}
+
+pub(crate) type PresentedMedia = (CanonicalMedia, Option<LibraryEntryState>);
+
 impl DataStore {
-    /// Build a profile-scoped [`InMemoryDataset`] snapshot directly from PostgreSQL
-    /// for SmartView and Shelf layout evaluation.
-    pub async fn load_dataset_for_profile(
+    pub(crate) async fn select_view(
         &self,
-        profile_id: Uuid,
-    ) -> Result<InMemoryDataset, String> {
+        owner: &ProfileRecord,
+        compiled: CompiledSql,
+        catalogs: &BTreeMap<String, CatalogMembers>,
+    ) -> Result<Vec<Uuid>, String> {
+        let pool = self
+            .pg_pool()
+            .ok_or("SmartView execution requires PostgreSQL")?;
+        if compiled.params.first() != Some(&SqlParam::Uuid(owner.profile_id)) {
+            return Err("profile binding mismatch".into());
+        }
+        let owner_index = compiled.params.len() + 1;
+        let statement = format!(
+            "SELECT ARRAY(SELECT v.canonical_id FROM ({}) v)
+             FROM profiles p JOIN users u ON p.user_id=u.user_id
+             WHERE p.profile_id=$1 AND p.user_id=${owner_index} AND u.active",
+            compiled.sql
+        );
+        let mut query = sqlx::query_scalar::<_, Vec<Uuid>>(&statement);
+        for param in compiled.params {
+            query = match param {
+                SqlParam::Text(v) => query.bind(v),
+                SqlParam::Int(v) => query.bind(v),
+                SqlParam::Float(v) => query.bind(v),
+                SqlParam::Bool(v) => query.bind(v),
+                SqlParam::Uuid(v) => query.bind(v),
+                SqlParam::TextArray(v) => query.bind(v),
+                SqlParam::CatalogIds(id) => {
+                    query.bind(catalogs.get(&id).ok_or("unknown catalog")?.ids.as_deref())
+                }
+                SqlParam::CatalogDomain(id) => {
+                    query.bind(catalogs.get(&id).ok_or("unknown catalog")?.domain.as_str())
+                }
+            };
+        }
+        query.bind(owner.user_id).fetch_one(pool).await.map_err(|err|{
+            tracing::warn!(code=?err.as_database_error().and_then(|e|e.code()),"SmartView selection failed");
+            "view selection failed".to_owned()
+        })
+    }
+
+    pub(crate) async fn display_media(
+        &self,
+        owner: &ProfileRecord,
+        ids: &[Uuid],
+    ) -> Result<Vec<PresentedMedia>, String> {
+        if ids.is_empty() {
+            return Ok(Vec::new());
+        }
         match self {
             Self::Postgres(pool) => {
-                let media_rows = sqlx::query(
-                    "SELECT canonical_id, domain, anime_format, release_status, primary_title,
-                            titles_json, synopses_json, release_year, started_at, ended_at,
-                            total_episodes, runtime_seconds, genres, tags, studios,
-                            community_score, artwork_json, is_adult, franchise_root_id, updated_at
-                     FROM canonical_media",
+                let rows = sqlx::query(
+                    "SELECT l.* FROM library_entries l JOIN profiles p USING(profile_id)
+                     JOIN users u USING(user_id) WHERE l.profile_id=$1 AND p.user_id=$2 AND u.active
+                     AND l.canonical_media_id=ANY($3)",
                 )
+                .bind(owner.profile_id)
+                .bind(owner.user_id)
+                .bind(ids)
                 .fetch_all(pool)
                 .await
-                .map_err(|e| format!("load_dataset media failed: {e}"))?;
-
-                let mut media_map = BTreeMap::new();
-                for row in &media_rows {
-                    let m = media_from_row(row)?;
-                    media_map.insert(m.canonical_id, m);
-                }
-
-                let rel_rows = sqlx::query(
-                    "SELECT source_id, target_id, relation_type, source_plugin_id FROM media_relations",
-                )
-                .fetch_all(pool)
-                .await
-                .map_err(|e| format!("load_dataset relations failed: {e}"))?;
-                for row in rel_rows {
-                    let source_id: Uuid = row.try_get("source_id").map_err(|e| e.to_string())?;
-                    let target_id: Uuid = row.try_get("target_id").map_err(|e| e.to_string())?;
-                    let rel_raw: String =
-                        row.try_get("relation_type").map_err(|e| e.to_string())?;
-                    let plugin: String =
-                        row.try_get("source_plugin_id").map_err(|e| e.to_string())?;
-                    if let (Some(m), Ok(rt)) =
-                        (media_map.get_mut(&source_id), RelationType::parse(&rel_raw))
-                    {
-                        m.relations.push(CanonicalRelation {
-                            target_id,
-                            relation_type: rt,
-                            source_plugin_id: plugin,
-                        });
-                    }
-                }
-
-                let lib_rows = sqlx::query(
-                    "SELECT canonical_media_id, status, progress_count, rewatch_count,
-                            score_normalized, started_at, completed_at, last_watched_at,
-                            notes, is_private, custom_lists, updated_at
-                     FROM library_entries WHERE profile_id = $1",
-                )
-                .bind(profile_id)
-                .fetch_all(pool)
-                .await
-                .map_err(|e| format!("load_dataset library failed: {e}"))?;
-
-                let mut profile_lib = HashMap::new();
-                let mut last_watched = HashMap::new();
-                for row in lib_rows {
-                    let mid: Uuid = row
+                .map_err(|_| "could not load view library entries")?;
+                let mut entries = HashMap::<Uuid, LibraryEntryState>::new();
+                for row in rows {
+                    let id = row
                         .try_get("canonical_media_id")
-                        .map_err(|e| e.to_string())?;
-                    let entry = library_entry_from_row(&row)?;
-                    if let Ok(Some(lw)) =
-                        row.try_get::<Option<OffsetDateTime>, _>("last_watched_at")
-                    {
-                        last_watched.insert((profile_id, mid), lw);
-                    }
-                    profile_lib.insert(mid, entry);
+                        .map_err(|_| "invalid library key")?;
+                    entries.insert(id, library_entry_from_row(&row)?);
                 }
-
-                let mut libraries = HashMap::new();
-                libraries.insert(profile_id, profile_lib);
-
-                Ok(InMemoryDataset {
-                    media: media_map,
-                    libraries,
-                    last_watched,
-                    catalog_items: BTreeMap::new(),
-                    degraded_catalogs: BTreeMap::new(),
-                })
+                let rows=sqlx::query(
+                    "SELECT m.*,
+                      COALESCE((SELECT jsonb_agg(jsonb_build_object(
+                        'domain',x.domain,'provider',x.provider,'value',x.external_value,
+                        'confidence',x.confidence,'source_plugin_id',x.source_plugin_id)
+                        ORDER BY x.provider,x.external_value)
+                      FROM media_external_ids x WHERE x.canonical_id=m.canonical_id AND x.domain=m.domain),
+                      '[]'::jsonb) AS external_ids
+                     FROM unnest($1::uuid[]) WITH ORDINALITY AS selected(id,ord)
+                     JOIN canonical_media m ON m.canonical_id=selected.id
+                     WHERE EXISTS(SELECT 1 FROM profiles p JOIN users u USING(user_id)
+                         WHERE p.profile_id=$2 AND p.user_id=$3 AND u.active)
+                     ORDER BY selected.ord"
+                ).bind(ids).bind(owner.profile_id).bind(owner.user_id)
+                 .fetch_all(pool).await.map_err(|_| "could not load view titles")?;
+                rows.into_iter()
+                    .map(|row| {
+                        let mut media = media_from_row(&row)?;
+                        media.external_ids = serde_json::from_value(
+                            row.try_get("external_ids")
+                                .map_err(|_| "missing external IDs")?,
+                        )
+                        .map_err(|_| "invalid external IDs")?;
+                        let entry = entries.remove(&media.canonical_id);
+                        Ok((media, entry))
+                    })
+                    .collect()
             }
             #[cfg(test)]
-            Self::Memory(lock) => Ok(lock.read().await.dataset.clone()),
+            Self::Memory(lock) => {
+                let data = lock.read().await;
+                if data
+                    .profiles
+                    .get(&owner.profile_id)
+                    .is_none_or(|p| p.user_id != owner.user_id)
+                {
+                    return Err("wrong profile".into());
+                }
+                let library = data.dataset.libraries.get(&owner.profile_id);
+                Ok(ids
+                    .iter()
+                    .filter_map(|id| {
+                        Some((
+                            data.dataset.media.get(id)?.clone(),
+                            library.and_then(|l| l.get(id)).cloned(),
+                        ))
+                    })
+                    .collect())
+            }
         }
     }
 }

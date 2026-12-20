@@ -19,7 +19,21 @@ pub(crate) struct Clears {
 }
 
 impl Clears {
-    fn flags(&self) -> serde_json::Value {
+    pub(crate) fn between(
+        before: Option<&LibraryEntryState>,
+        after: Option<&LibraryEntryState>,
+    ) -> Self {
+        let (Some(before), Some(after)) = (before, after) else {
+            return Self::default();
+        };
+        Self {
+            score: before.score_normalized.is_some() && after.score_normalized.is_none(),
+            notes: !before.notes.is_empty() && after.notes.is_empty(),
+            custom_lists: !before.custom_lists.is_empty() && after.custom_lists.is_empty(),
+        }
+    }
+
+    pub(super) fn flags(&self) -> serde_json::Value {
         let mut flags = serde_json::json!({});
         for (key, clear) in [
             ("clear_score", self.score),
@@ -169,26 +183,9 @@ impl<'a> LibraryEdit<'a> {
                     library_pg::delete_library_entry(&mut *tx, self.profile, media).await?;
                 }
                 if let Some(clears) = dispatch {
-                    let queue = self.state.outbox.postgres()?;
-                    for binding in &self.state.effective_config.config.library_sync.trackers {
-                        if matches!(binding.sync_role.as_str(), "bidirectional" | "push_only")
-                            && binding
-                                .domains
-                                .iter()
-                                .any(|d| d == self.media.domain.as_str())
-                        {
-                            queue
-                                .enqueue_tracker_in(
-                                    &mut tx,
-                                    self.profile,
-                                    &binding.plugin_id,
-                                    media,
-                                    clears.flags(),
-                                )
-                                .await
-                                .map_err(|_| "cannot queue tracker update")?;
-                        }
-                    }
+                    self.state
+                        .queue_library_changes(&mut tx, self.profile, self.media, clears, None)
+                        .await?;
                 }
                 tx.commit()
                     .await
@@ -210,5 +207,36 @@ impl<'a> LibraryEdit<'a> {
                 }
             }
         }
+    }
+}
+
+impl CoreState {
+    pub(super) async fn queue_library_changes(
+        &self,
+        tx: &mut sqlx::PgConnection,
+        profile: Uuid,
+        media: &CanonicalMedia,
+        clears: Clears,
+        approved: Option<&str>,
+    ) -> Result<(), String> {
+        let queue = self.outbox.postgres()?;
+        for binding in &self.effective_config.config.library_sync.trackers {
+            if !matches!(binding.sync_role.as_str(), "bidirectional" | "push_only")
+                || !binding.domains.iter().any(|d| d == media.domain.as_str())
+            {
+                continue;
+            }
+            let mut flags = clears.flags();
+            if binding.sync_role == "bidirectional" && binding.conflict_policy == "manual_review" {
+                // A new local edit invalidates any earlier approval in a
+                // coalesced outbox row. Other trackers have separate baselines.
+                flags["reviewed"] = (approved == Some(binding.plugin_id.as_str())).into();
+            }
+            queue
+                .enqueue_tracker_in(tx, profile, &binding.plugin_id, media.canonical_id, flags)
+                .await
+                .map_err(|_| "cannot queue tracker update")?;
+        }
+        Ok(())
     }
 }

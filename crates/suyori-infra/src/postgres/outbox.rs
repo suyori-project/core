@@ -109,6 +109,9 @@ impl PostgresOutbox {
                 WHERE topic = $1 AND ($5::uuid IS NULL OR o.event_id = $5)
                   AND (profile_id IS NULL OR EXISTS (SELECT 1 FROM profiles p
                       JOIN users u ON u.user_id=p.user_id WHERE p.profile_id=o.profile_id AND u.active))
+                  AND NOT EXISTS (SELECT 1 FROM sync_conflicts c
+                      WHERE c.profile_id=o.profile_id AND c.canonical_media_id=o.canonical_media_id
+                        AND NOT c.resolved)
                   AND completed_at IS NULL AND dead_lettered_at IS NULL
                   AND available_at <= NOW()
                   AND (locked_until IS NULL OR locked_until <= NOW())
@@ -213,6 +216,9 @@ impl PostgresOutbox {
              JOIN profiles p ON p.profile_id=o.profile_id JOIN users u ON u.user_id=p.user_id
              WHERE event_id=$1 AND claim_id=$2 AND o.plugin_id=$3 AND o.attempts>0
                 AND o.completed_at IS NULL AND o.dead_lettered_at IS NULL AND u.active
+                AND NOT EXISTS (SELECT 1 FROM sync_conflicts c
+                    WHERE c.profile_id=o.profile_id AND c.canonical_media_id=o.canonical_media_id
+                      AND NOT c.resolved)
                 AND o.locked_until>NOW()",
         )
         .bind(item.event_id)

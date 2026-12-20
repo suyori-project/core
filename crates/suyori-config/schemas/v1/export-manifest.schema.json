@@ -36,7 +36,8 @@
     },
     "scope": {
       "type": "string",
-      "enum": ["profile", "instance"]
+      "enum": ["profile", "user", "instance"],
+      "description": "A single profile, all profiles owned by one user, or an entire instance. Only the first two scopes are supported by DataPortabilityService."
     },
     "includes_secrets": {
       "const": false,
@@ -61,6 +62,7 @@
               "canonical_media_refs",
               "library_entries",
               "watched_episodes",
+              "playback_progress",
               "custom_lists",
               "playback_preferences"
             ]
