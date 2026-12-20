@@ -44,6 +44,7 @@ fn playback_guardrails_and_delivery_negotiation_cascade_transparently() {
 
     let candidates = vec![
         CandidateInput {
+            parsed: None,
             candidate_id: "uncached_1".into(),
             title: "[Group] Show - 01 [1080p][H264][AAC].mp4".into(),
             protocol: "http_direct".into(),
@@ -52,6 +53,7 @@ fn playback_guardrails_and_delivery_negotiation_cascade_transparently() {
             source_plugin_id: "source_http".into(),
         },
         CandidateInput {
+            parsed: None,
             candidate_id: "cached_1".into(),
             title: "[Group] Show - 01 [1080p][HEVC][FLAC].mkv".into(),
             protocol: "http_direct".into(),

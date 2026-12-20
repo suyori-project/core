@@ -418,6 +418,44 @@
             "type": "integer",
             "minimum": 0
           },
+          "exclude_tags": {
+            "type": "array",
+            "uniqueItems": true,
+            "items": { "type": "string", "pattern": "^[a-z][a-z0-9_.-]{0,63}$" },
+            "description": "Reject releases with any of these normalized traits, such as cam, ts, hardsub or dv_only. Empty or absent allows all traits."
+          },
+          "preferred_audio_languages": {
+            "$ref": "#/$defs/languagePreferences",
+            "description": "Ordered audio language preferences. Missing or empty gives no bonus."
+          },
+          "preferred_subtitle_languages": {
+            "$ref": "#/$defs/languagePreferences",
+            "description": "Ordered subtitle language preferences. Missing or empty gives no bonus."
+          },
+          "preferred_groups": {
+            "$ref": "#/$defs/releaseGroups",
+            "description": "Prefer these release groups in order. Missing or empty gives no bonus."
+          },
+          "blocked_groups": {
+            "$ref": "#/$defs/releaseGroups",
+            "description": "Reject these groups even if preferred. Missing or empty adds no exclusions."
+          },
+          "min_episode_size_bytes": {
+            "$ref": "#/$defs/episodeBytes",
+            "description": "Inclusive lower bound on known bytes per episode or film. Omit for no lower bound."
+          },
+          "max_episode_size_bytes": {
+            "$ref": "#/$defs/episodeBytes",
+            "description": "Inclusive upper bound on known bytes per episode or film. Never overrides max_size_bytes on the whole release. Omit for no upper bound."
+          },
+          "min_bitrate_kbps": {
+            "$ref": "#/$defs/bitrate",
+            "description": "Minimum known kilobits per second, inclusive. Omit for no minimum."
+          },
+          "max_bitrate_kbps": {
+            "$ref": "#/$defs/bitrate",
+            "description": "Maximum known kilobits per second, inclusive. Omit for no maximum."
+          },
           "discovery_cache_ttl_seconds": {
             "type": "integer",
             "minimum": 0,
@@ -592,6 +630,26 @@
     }
   },
   "$defs": {
+    "episodeBytes": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 18446744073709551615
+    },
+    "bitrate": {
+      "type": "integer",
+      "minimum": 1,
+      "maximum": 4294967295
+    },
+    "languagePreferences": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "pattern": "^[A-Za-z]{2,3}(-[A-Za-z0-9]{1,8})*$" }
+    },
+    "releaseGroups": {
+      "type": "array",
+      "uniqueItems": true,
+      "items": { "type": "string", "maxLength": 128, "pattern": "^\\S(?:[^\\r\\n\\t]*\\S)?$" }
+    },
     "clientTrait": {
       "type": "string",
       "maxLength": 256,

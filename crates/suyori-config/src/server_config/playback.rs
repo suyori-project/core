@@ -24,6 +24,33 @@ pub struct RankingProfileConfig {
     /// Optional maximum release size in bytes.
     #[serde(default)]
     pub max_size_bytes: Option<u64>,
+    /// Release traits that disqualify a candidate.
+    #[serde(default)]
+    pub exclude_tags: Vec<String>,
+    /// Audio language preferences in descending order.
+    #[serde(default)]
+    pub preferred_audio_languages: Vec<String>,
+    /// Subtitle language preferences in descending order.
+    #[serde(default)]
+    pub preferred_subtitle_languages: Vec<String>,
+    /// Release groups in descending preference order.
+    #[serde(default)]
+    pub preferred_groups: Vec<String>,
+    /// Excluded release groups, including preferred groups.
+    #[serde(default)]
+    pub blocked_groups: Vec<String>,
+    /// Minimum known bytes per episode or film.
+    #[serde(default)]
+    pub min_episode_size_bytes: Option<u64>,
+    /// Maximum known bytes per episode or film, independent of the whole release cap.
+    #[serde(default)]
+    pub max_episode_size_bytes: Option<u64>,
+    /// Minimum known bitrate in kilobits per second.
+    #[serde(default)]
+    pub min_bitrate_kbps: Option<u32>,
+    /// Maximum known bitrate in kilobits per second.
+    #[serde(default)]
+    pub max_bitrate_kbps: Option<u32>,
     /// Fresh discovery lifetime in seconds. Zero disables reuse.
     #[serde(default = "default_discovery_ttl")]
     pub discovery_cache_ttl_seconds: u64,
@@ -46,12 +73,34 @@ impl Default for RankingProfileConfig {
         Self {
             cached_only: true,
             max_size_bytes: None,
+            exclude_tags: Vec::new(),
+            preferred_audio_languages: Vec::new(),
+            preferred_subtitle_languages: Vec::new(),
+            preferred_groups: Vec::new(),
+            blocked_groups: Vec::new(),
+            min_episode_size_bytes: None,
+            max_episode_size_bytes: None,
+            min_bitrate_kbps: None,
+            max_bitrate_kbps: None,
             discovery_cache_ttl_seconds: default_discovery_ttl(),
             indexer_budgets: BTreeMap::new(),
             allowed_protocols: Vec::new(),
             rule_packs: Vec::new(),
             signal_weights: BTreeMap::new(),
         }
+    }
+}
+
+impl RankingProfileConfig {
+    /// Size and bitrate intervals must remain nonempty after policy intersection.
+    pub fn valid_bounds(&self) -> bool {
+        self.min_episode_size_bytes
+            .zip(self.max_episode_size_bytes)
+            .is_none_or(|(min, max)| min <= max)
+            && self
+                .min_bitrate_kbps
+                .zip(self.max_bitrate_kbps)
+                .is_none_or(|(min, max)| min <= max)
     }
 }
 
@@ -151,7 +200,12 @@ pub struct ClientConditions {
 
 impl ServerConfig {
     pub(super) fn validate_playback(&self) -> Result<(), ConfigError> {
-        for ranking in self.ranking_profiles.values() {
+        for (name, ranking) in &self.ranking_profiles {
+            if !ranking.valid_bounds() {
+                return Err(ConfigError::InvalidPlaybackBinding(format!(
+                    "ranking profile {name} has a minimum larger than its maximum"
+                )));
+            }
             for id in ranking.indexer_budgets.keys() {
                 if !self.plugins.iter().any(|plugin| {
                     plugin.id == *id

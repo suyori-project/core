@@ -139,6 +139,10 @@ fn bindings<'a, T>(
     Ok(chosen.into_iter())
 }
 
+fn cap<T: Ord>(left: Option<T>, right: Option<T>) -> Option<T> {
+    left.into_iter().chain(right).min()
+}
+
 fn restrict_ranking(
     choice: &mut RankingProfileConfig,
     limits: &RankingProfileConfig,
@@ -151,8 +155,43 @@ fn restrict_ranking(
         let selected = choice.indexer_budgets.entry(id.clone()).or_insert(*budget);
         selected.timeout_ms = selected.timeout_ms.min(budget.timeout_ms);
     }
-    if let Some(cap) = limits.max_size_bytes {
-        choice.max_size_bytes = Some(choice.max_size_bytes.map_or(cap, |n| n.min(cap)));
+    choice.max_size_bytes = cap(choice.max_size_bytes, limits.max_size_bytes);
+    choice.min_episode_size_bytes = choice
+        .min_episode_size_bytes
+        .max(limits.min_episode_size_bytes);
+    choice.max_episode_size_bytes =
+        cap(choice.max_episode_size_bytes, limits.max_episode_size_bytes);
+    choice.min_bitrate_kbps = choice.min_bitrate_kbps.max(limits.min_bitrate_kbps);
+    choice.max_bitrate_kbps = cap(choice.max_bitrate_kbps, limits.max_bitrate_kbps);
+    if !choice.valid_bounds() {
+        return Err(DomainError::Forbidden(
+            "no permitted episode size or bitrate".into(),
+        ));
+    }
+    for (fields, required) in [
+        (&mut choice.exclude_tags, &limits.exclude_tags),
+        (&mut choice.blocked_groups, &limits.blocked_groups),
+    ] {
+        for value in required {
+            if !fields.iter().any(|old| old.eq_ignore_ascii_case(value)) {
+                fields.push(value.clone());
+            }
+        }
+    }
+    for (fields, fallback) in [
+        (&mut choice.preferred_groups, &limits.preferred_groups),
+        (
+            &mut choice.preferred_audio_languages,
+            &limits.preferred_audio_languages,
+        ),
+        (
+            &mut choice.preferred_subtitle_languages,
+            &limits.preferred_subtitle_languages,
+        ),
+    ] {
+        if fields.is_empty() {
+            fields.clone_from(fallback);
+        }
     }
     if choice.allowed_protocols.is_empty() {
         choice

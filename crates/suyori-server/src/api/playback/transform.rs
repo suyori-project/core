@@ -30,11 +30,16 @@ pub(super) struct Delivery<'a> {
     pub profile: &'a ClientProfile,
     pub policy: &'a DeliveryPolicyConfig,
     pub plugin: &'a str,
+    pub release: &'a suyori_domain::playback::ParsedRelease,
 }
 
 impl Delivery<'_> {
     pub fn spec(&self, stream: &MediaStreamDescriptor) -> StreamSpec {
         let mut spec = stream_spec(self.plugin, stream);
+        spec.hdr_profile = self
+            .release
+            .compatible_hdr(&spec.hdr_profile, &self.profile.hdr_profiles)
+            .to_owned();
         if !self.client.supports_custom_headers && !stream.required_headers.is_empty() {
             // A player unable to send source headers needs a separate worker URL.
             spec.container.clear();

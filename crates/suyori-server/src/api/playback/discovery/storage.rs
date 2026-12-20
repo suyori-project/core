@@ -13,7 +13,9 @@ use suyori_contracts::suyori::plugin::v1::{
     GetStorageCapabilitiesRequest, ListStorageItemsRequest, StorageItem, StoragePluginServiceClient,
 };
 use suyori_domain::media::{CanonicalEpisode, CanonicalMedia};
-use suyori_domain::playback::{CandidateAvailabilityState, CandidateInput};
+use suyori_domain::playback::{
+    CandidateAvailabilityState, CandidateInput, EpisodeContext, parse_release_title,
+};
 use uuid::Uuid;
 
 pub(in crate::api::playback) enum Intent {
@@ -56,9 +58,19 @@ impl Candidates {
                     Intent::Inventory => Vec::new(),
                 };
                 let id = option_id("storage", pid, &video.item_id);
+                let title = safe_label(&video.path);
+                let mut parsed = parse_release_title(&title);
+                let episode = episodes
+                    .iter()
+                    .find(|ep| Some(ep.canonical_episode_id) == episode_id);
+                parsed.estimate(
+                    video.size_bytes,
+                    EpisodeContext::new(media, episode, episodes),
+                );
                 self.inputs.push(CandidateInput {
                     candidate_id: id.clone(),
-                    title: safe_label(&video.path),
+                    title,
+                    parsed: Some(parsed),
                     protocol: "storage_path".into(),
                     size_bytes: video.size_bytes,
                     availability: CandidateAvailabilityState::InstantCached,

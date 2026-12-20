@@ -7,6 +7,7 @@ mod discovery;
 mod enrichment;
 mod helpers;
 mod inventory;
+mod metadata;
 pub(super) use inventory::file_inventory;
 mod options;
 mod payload;

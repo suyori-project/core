@@ -75,6 +75,10 @@ Core tries direct playback first. For incompatible streams, configure a [worker]
 
 The [configuration example](https://github.com/suyori-project/contracts/blob/main/examples/v1/config.example.yaml) shows role defaults, `profile_policy_overrides` keyed by profile UUID, and ordered `client_variants`. An explicit profile binding replaces the corresponding role default. Multiple assigned roles share the strictest limits. Unbound profiles use the policy named `default`, a single configured policy, or the shared limits of all policies if there is no default. The first matching client variant may narrow those limits. A disjoint protocol selection denies playback.
 
+Ranking profiles can reject releases by `exclude_tags` or `blocked_groups`. A TV variant can exclude `dv_only`, `truehd` and `dts-hd` while keeping releases with an explicit HDR10 base layer. A client variant retains the profile’s exclusions and can tighten its size and bitrate limits. Use `preferred_audio_languages`, `preferred_subtitle_languages` and `preferred_groups` to favor eligible releases in preference order.
+
+`max_size_bytes` caps the whole release. Set `min_episode_size_bytes` and `max_episode_size_bytes` to compare individual episodes or films. For packs, Core uses an explicit episode range or the known regular episode count for the anime entry or show season. For example, a 40 GB pack of 20 episodes averages 2 GB per episode. Core can estimate bitrate from this size and the episode runtime. A release must have a known value to meet a configured size or bitrate limit. All limits are inclusive.
+
 A profile's `stream_selection_mode` defaults to `AUTO_BEST`. Use `ALWAYS_CHOOSE` to show the options before playback. Both profile update calls preserve the current mode when omitted. To reset it, send `AUTO_BEST`.
 
 Call `ListPlaybackOptions` with the owned profile, title, optional episode and client capabilities to browse ranked releases. This opens no streams, starts no downloads and leaves watch progress and presence unchanged. Releases with the same content identity share a single option per source. `merged_indexer_ids` lists the contributing indexers.

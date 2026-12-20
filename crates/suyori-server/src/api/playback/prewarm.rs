@@ -103,7 +103,7 @@ async fn prewarm(
     let episodes = state.store.list_episodes(media_id).await.ok()?;
     let next = following(&episodes, episode)?;
     let media = state.store.get_media(media_id).await.ok()??;
-    let refs = Refs::new(&media, Some(next));
+    let refs = Refs::new(&media, Some(next), &episodes);
     let candidates = remote(state, &refs, &policy.ranking, true).await;
     let (ranked, _) = rank_candidates(
         &candidates.inputs,

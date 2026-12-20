@@ -38,7 +38,33 @@ ranking_profiles:
     indexer_budgets: {{slow: {{timeout_ms: 650}}}}
   uncached:
     discovery_cache_ttl_seconds: 0
+    max_size_bytes: 50000000000
+    max_episode_size_bytes: 2500000000
+    exclude_tags: [ts, hardsub, cam]
+    preferred_audio_languages: [ja, en]
+    preferred_subtitle_languages: [en, fr]
+    preferred_groups: [Orbit, Pine]
+    blocked_groups: [Reject]
     indexer_budgets: {{slow: {{timeout_ms: 650}}}}
+  bounded:
+    min_episode_size_bytes: 1500000000
+    max_episode_size_bytes: 3000000000
+    min_bitrate_kbps: 7000
+    max_bitrate_kbps: 9000
+  compatible:
+    cached_only: false
+    min_episode_size_bytes: 1500000000
+    max_episode_size_bytes: 3000000000
+    min_bitrate_kbps: 7000
+    max_bitrate_kbps: 9000
+    exclude_tags: [dv_only, truehd, dts_hd]
+client_variants:
+  - id: theater
+    match: {{platform: cinema}}
+    ranking_profile: bounded
+  - id: living_room
+    match: {{platform: television}}
+    ranking_profile: compatible
 profile_policy_overrides:
   "{self.actors[1][1]}": {{ranking_profile: short}}
   "{self.actors[2][1]}": {{ranking_profile: uncached}}
@@ -199,6 +225,47 @@ def check_batches(stack):
           flush=True)
 
 
+def check_ranking(stack):
+    (stack.catalog / "mode").write_text("ranking")
+    stack.sql(f"UPDATE canonical_media SET total_episodes=20, runtime_seconds=2000 WHERE canonical_id='{stack.media}'")
+    access = stack.actors[2][2]
+    client = {**CLIENT, "platform": "cinema", "hdrProfiles": ["HDR_PROFILE_HDR10", "HDR_PROFILE_SDR"]}
+    listing = rpc(stack.a, LIST, stack.request(2, client=client), access)
+    options = listing["options"]
+    assert len(options) == 6
+    pack, single = options[:2]
+    assert [pack["releaseGroup"], single["releaseGroup"]] == ["Orbit", "Pine"]
+    assert pack["totalScore"] > single["totalScore"]
+    assert pack["audioLanguages"] == ["ja"] and pack["subtitleLanguages"] == ["en"]
+    assert pack["revisionTag"] == "v2" and pack["sourceTier"] == "web-dl"
+    assert pack["isSeasonPack"] and int(pack["sizeBytes"]) == 40_000_000_000
+    assert int(pack["perEpisodeSizeBytes"]) == 2_000_000_000 and pack["bitrateKbps"] == 8000
+    assert pack["predictedMode"] == "DELIVERY_MODE_DIRECT_STREAM"
+    assert pack["dolbyVisionProfile"] == "DOLBY_VISION_PROFILE_DV_HDR10"
+    assert {"season_pack", "dv_hdr10"} <= set(pack["tags"])
+    assert {"Pack", "10-bit", "DV + HDR10", "Batch"} <= set(pack["badges"])
+    reported = next(o for o in options if o.get("releaseGroup") == "Reported")
+    assert reported["dolbyVisionProfile"] == "DOLBY_VISION_PROFILE_DV_ONLY"
+    assert reported["audioLanguages"] == ["fr"] and reported["subtitleLanguages"] == ["es"]
+    assert {"multi", "dv_only"} <= set(reported["tags"])
+    assert "http:" not in json.dumps(listing)
+    assert "typed analysis" in stack.events()
+
+    body = stack.request(2, client={**client, "platform": "television"})
+    narrowed = rpc(stack.b, LIST, body, access)
+    assert [o["optionId"] for o in narrowed["options"]] == [pack["optionId"], single["optionId"]]
+    reasons = [d["reason"] for d in narrowed["trace"]["decisions"] if d["outcome"] == "rejected"]
+    for field in ["min_episode_size_bytes", "max_episode_size_bytes", "min_bitrate_kbps", "max_bitrate_kbps",
+                  "max_size_bytes", "blocked_groups", "cam", "ts", "hardsub", "dv_only", "truehd", "dts_hd"]:
+        assert any(field in reason for reason in reasons), (field, reasons)
+    assert sum("rejects cam" in reason for reason in reasons) == 2
+    rpc(stack.a, RESOLVE, {**body, "preferredOptionId": reported["optionId"]}, access, "not_found")
+    assert stack.sql("SELECT count(*) FROM playback_traces WHERE decisions_json::text LIKE '%dv_only%'") == "1"
+    assert stack.sql("SELECT count(*) FROM playback_sessions") == "0"
+    print("Typed signals, 40 GB season sizing, language order, TV restrictions and persisted rejections passed",
+          flush=True)
+
+
 def check_valkey(stack):
     address = port()
     stack.start("valkey", VALKEY, "valkey-server", "--bind", "127.0.0.1", "--port", str(address))
@@ -227,6 +294,7 @@ def main():
                 check_preferences(stack)
                 check_discovery(stack)
                 check_batches(stack)
+                check_ranking(stack)
             check_valkey(stack)
         finally:
             server.shutdown()
