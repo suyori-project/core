@@ -14,7 +14,9 @@ Core server for [Suyori](https://github.com/suyori-project), licensed under `AGP
 
 Native clients use the bearer token until the deadline in `SessionTokens.expires_at`. Its lifetime is 15 minutes or half of `identity.session_ttl_seconds`, whichever is shorter. Keep the refresh token in the platform credential store. Call `RefreshSession` before the session expires and replace both saved tokens together. Each successful refresh consumes the old refresh token, replaces the browser cookie, and starts a new session interval.
 
-Browsers use an independent HttpOnly cookie for the full session interval. Existing sessions retain their previous credentials until refresh, logout or expiry.
+Browsers use an independent HttpOnly cookie for the full session interval. Credentials remain valid until refresh, logout, revocation or expiry.
+
+[SCIM provisioning](docs/scim.md) is optional. Group changes take effect on the next authenticated request. Deactivating or deleting an account revokes all of its sessions, including refresh tokens. Reactivation requires a new sign-in.
 
 ## Discovery
 

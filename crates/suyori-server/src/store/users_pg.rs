@@ -1,116 +1,141 @@
-//! PostgreSQL persistence (with unit-test memory mirror) for user identity records.
+//! OIDC sign-in and default profile creation under the same account lock as SCIM.
 
-use std::collections::BTreeSet;
-
-use sqlx::Row;
-#[cfg(test)]
-use time::OffsetDateTime;
+use sqlx::{PgConnection, Row};
 use uuid::Uuid;
 
-use super::{DataStore, UserRecord};
+use super::{DataStore, NewSession, ProfileRecord, UserRecord, scim_pg};
+
+/// Lock the account before calling this function. Never replace a chosen name,
+/// preferences or an existing default on login, reactivation or group changes.
+pub(super) async fn ensure_profile(
+    conn: &mut PgConnection,
+    user: &UserRecord,
+) -> Result<(), sqlx::Error> {
+    let profile = ProfileRecord::new(user.user_id, user.display_name.clone(), user.roles.clone());
+    sqlx::query(
+        "INSERT INTO profiles(profile_id,user_id,name,is_default,playback_prefs_json)
+         SELECT $1,$2,$3,TRUE,$4 WHERE NOT EXISTS (SELECT FROM profiles WHERE user_id=$2)",
+    )
+    .bind(profile.profile_id)
+    .bind(user.user_id)
+    .bind(&profile.name)
+    .bind(sqlx::types::Json(profile.preferences()))
+    .execute(conn)
+    .await?;
+    Ok(())
+}
 
 impl DataStore {
-    /// Upsert a user by `(identity_plugin_id, external_subject)` returning the stable `UserRecord`.
-    #[allow(clippy::too_many_arguments)]
-    pub async fn upsert_user(
+    /// Both browser and device sign-ins use the current account and grants.
+    /// A stale IdP response cannot overwrite a SCIM binding or revive a tombstone.
+    pub(crate) async fn sign_in(
         &self,
-        identity_plugin_id: &str,
-        external_subject: &str,
-        username: &str,
-        display_name: &str,
-        email: &str,
-        active: bool,
-        roles: &BTreeSet<String>,
-    ) -> Result<UserRecord, String> {
-        let roles_vec: Vec<String> = roles.iter().cloned().collect();
+        candidate: UserRecord,
+        managed_only: bool,
+        session: NewSession,
+    ) -> Result<Option<UserRecord>, sqlx::Error> {
         match self {
             Self::Postgres(pool) => {
-                let candidate_id = Uuid::now_v7();
-                let row = sqlx::query(
-                    "INSERT INTO users (user_id, identity_plugin_id, external_subject, username, display_name, email, active, roles)
-                     VALUES ($1, $2, $3, $4, $5, $6, $7, $8)
-                     ON CONFLICT (identity_plugin_id, external_subject) DO UPDATE
-                       SET username = EXCLUDED.username,
-                           display_name = EXCLUDED.display_name,
-                           email = EXCLUDED.email,
-                           active = EXCLUDED.active,
-                           roles = EXCLUDED.roles,
-                           updated_at = NOW()
-                     RETURNING user_id, identity_plugin_id, external_subject, username, display_name, email, active, roles",
-                )
-                .bind(candidate_id)
-                .bind(identity_plugin_id)
-                .bind(external_subject)
-                .bind(username)
-                .bind(display_name)
-                .bind(email)
-                .bind(active)
-                .bind(&roles_vec)
-                .fetch_one(pool)
-                .await
-                .map_err(|e| format!("upsert_user failed: {e}"))?;
-                Ok(user_from_row(&row)?)
-            }
-            #[cfg(test)]
-            Self::Memory(lock) => {
-                let mut store = lock.write().await;
-                if let Some(existing) = store.users.values_mut().find(|u| {
-                    u.identity_plugin_id == identity_plugin_id
-                        && u.external_subject == external_subject
-                }) {
-                    existing.username = username.to_owned();
-                    existing.display_name = display_name.to_owned();
-                    existing.email = email.to_owned();
-                    existing.active = active;
-                    existing.roles = roles.clone();
-                    return Ok(existing.clone());
+                let mut tx = pool.begin().await?;
+                let provider = &candidate.identity_plugin_id;
+                if !scim_pg::ready(&mut tx, provider).await? {
+                    return Ok(None);
                 }
-                let rec = UserRecord {
-                    user_id: Uuid::now_v7(),
-                    identity_plugin_id: identity_plugin_id.to_owned(),
-                    external_subject: external_subject.to_owned(),
-                    username: username.to_owned(),
-                    display_name: display_name.to_owned(),
-                    email: email.to_owned(),
-                    active,
-                    roles: roles.clone(),
-                };
-                store.users.insert(rec.user_id, rec.clone());
-                Ok(rec)
-            }
-        }
-    }
+                if !managed_only {
+                    sqlx::query(
+                        "INSERT INTO users (user_id,identity_plugin_id,external_subject,
+                                           username,display_name,email,active,roles)
+                         VALUES ($1,$2,$3,$4,$5,$6,TRUE,$7)
+                         ON CONFLICT (identity_plugin_id,external_subject) DO UPDATE
+                          SET username=EXCLUDED.username,display_name=EXCLUDED.display_name,
+                              email=EXCLUDED.email,roles=EXCLUDED.roles,updated_at=NOW()
+                          WHERE users.active AND users.scim_id IS NULL",
+                    )
+                    .bind(candidate.user_id)
+                    .bind(provider)
+                    .bind(&candidate.external_subject)
+                    .bind(&candidate.username)
+                    .bind(&candidate.display_name)
+                    .bind(&candidate.email)
+                    .bind(candidate.roles.iter().collect::<Vec<_>>())
+                    .execute(&mut *tx)
+                    .await?;
+                }
 
-    /// Look up a user by `(identity_plugin_id, external_subject)` (used by `scim_only` mode).
-    pub async fn get_user_by_subject(
-        &self,
-        identity_plugin_id: &str,
-        external_subject: &str,
-    ) -> Result<Option<UserRecord>, String> {
-        match self {
-            Self::Postgres(pool) => {
-                let row = sqlx::query(
-                    "SELECT user_id, identity_plugin_id, external_subject, username, display_name, email, active, roles
-                     FROM users WHERE identity_plugin_id = $1 AND external_subject = $2",
+                let Some(row) = sqlx::query(
+                    "SELECT user_id,identity_plugin_id,external_subject,username,display_name,email,active,roles
+                     FROM users WHERE identity_plugin_id=$1 AND external_subject=$2 AND active
+                       AND (NOT $3 OR scim_id IS NOT NULL) FOR UPDATE",
                 )
-                .bind(identity_plugin_id)
-                .bind(external_subject)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| format!("get_user_by_subject failed: {e}"))?;
-                row.as_ref().map(user_from_row).transpose()
+                .bind(provider)
+                .bind(&candidate.external_subject)
+                .bind(managed_only)
+                .fetch_optional(&mut *tx)
+                .await? else {
+                    return Ok(None);
+                };
+                let user = user_from_row(&row)?;
+                ensure_profile(&mut tx, &user).await?;
+                let grants = session.grants;
+                sqlx::query(
+                    "INSERT INTO user_sessions (
+                        session_id, user_id, identity_plugin_id, access_token_hash,
+                        refresh_token_hash, roles, idp_refresh_token_aead, idp_refresh_nonce,
+                        expires_at, bearer_token_hash, bearer_expires_at
+                     ) VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11)",
+                )
+                .bind(session.session_id)
+                .bind(user.user_id)
+                .bind(provider)
+                .bind(grants.cookie_hash)
+                .bind(grants.refresh_hash)
+                .bind(user.roles.iter().collect::<Vec<_>>())
+                .bind(session.idp_refresh_token_aead)
+                .bind(session.idp_refresh_nonce)
+                .bind(grants.expires_at)
+                .bind(grants.bearer_hash)
+                .bind(grants.bearer_expires_at)
+                .execute(&mut *tx)
+                .await?;
+                tx.commit().await?;
+                Ok(Some(user))
             }
             #[cfg(test)]
             Self::Memory(lock) => {
-                let store = lock.read().await;
-                Ok(store
-                    .users
-                    .values()
-                    .find(|u| {
-                        u.identity_plugin_id == identity_plugin_id
-                            && u.external_subject == external_subject
-                    })
-                    .cloned())
+                if managed_only {
+                    return Ok(None); // The directory requires PostgreSQL.
+                }
+                let mut data = lock.write().await;
+                let mut user = candidate;
+                if let Some(previous) = data.users.values().find(|u| {
+                    u.identity_plugin_id == user.identity_plugin_id
+                        && u.external_subject == user.external_subject
+                }) {
+                    if !previous.active {
+                        return Ok(None);
+                    }
+                    user.user_id = previous.user_id;
+                }
+                data.users.insert(user.user_id, user.clone());
+                if !data.profiles.values().any(|p| p.user_id == user.user_id) {
+                    let mut profile = ProfileRecord::new(
+                        user.user_id,
+                        user.display_name.clone(),
+                        user.roles.clone(),
+                    );
+                    profile.is_default = true;
+                    data.profiles.insert(profile.profile_id, profile);
+                }
+                data.sessions.insert(
+                    session.session_id,
+                    super::SessionRecord {
+                        session_id: session.session_id,
+                        user_id: user.user_id,
+                        grants: session.grants,
+                        revoked_at: None,
+                    },
+                );
+                Ok(Some(user))
             }
         }
     }
@@ -126,86 +151,28 @@ impl DataStore {
                 .bind(user_id)
                 .fetch_optional(pool)
                 .await
-                .map_err(|e| format!("get_user failed: {e}"))?;
-                row.as_ref().map(user_from_row).transpose()
+                .map_err(|_| "account lookup failed")?;
+                row.as_ref()
+                    .map(user_from_row)
+                    .transpose()
+                    .map_err(|_| "account read failed".into())
             }
             #[cfg(test)]
             Self::Memory(lock) => Ok(lock.read().await.users.get(&user_id).cloned()),
         }
     }
-
-    /// Deactivate a user and immediately revoke all active sessions (used by inbound SCIM).
-    pub async fn set_user_active_by_subject(
-        &self,
-        identity_plugin_id: &str,
-        external_subject: &str,
-        active: bool,
-    ) -> Result<(), String> {
-        match self {
-            Self::Postgres(pool) => {
-                let row = sqlx::query(
-                    "UPDATE users SET active = $3, updated_at = NOW()
-                     WHERE identity_plugin_id = $1 AND external_subject = $2
-                     RETURNING user_id",
-                )
-                .bind(identity_plugin_id)
-                .bind(external_subject)
-                .bind(active)
-                .fetch_optional(pool)
-                .await
-                .map_err(|e| format!("set_user_active failed: {e}"))?;
-                if !active && let Some(r) = row {
-                    let uid: Uuid = r.try_get("user_id").map_err(|e| e.to_string())?;
-                    sqlx::query(
-                        "UPDATE user_sessions SET revoked_at = NOW() WHERE user_id = $1 AND revoked_at IS NULL",
-                    )
-                    .bind(uid)
-                    .execute(pool)
-                    .await
-                    .map_err(|e| format!("revoke sessions on deactivate failed: {e}"))?;
-                }
-                Ok(())
-            }
-            #[cfg(test)]
-            Self::Memory(lock) => {
-                let mut store = lock.write().await;
-                let uid = store
-                    .users
-                    .values_mut()
-                    .find(|u| {
-                        u.identity_plugin_id == identity_plugin_id
-                            && u.external_subject == external_subject
-                    })
-                    .map(|u| {
-                        u.active = active;
-                        u.user_id
-                    });
-                if !active && let Some(uid) = uid {
-                    let now = OffsetDateTime::now_utc();
-                    for sess in store.sessions.values_mut() {
-                        if sess.user_id == uid && sess.revoked_at.is_none() {
-                            sess.revoked_at = Some(now);
-                        }
-                    }
-                }
-                Ok(())
-            }
-        }
-    }
 }
 
-fn user_from_row(row: &sqlx::postgres::PgRow) -> Result<UserRecord, String> {
-    let roles_vec: Vec<String> = row.try_get("roles").unwrap_or_default();
+pub(super) fn user_from_row(row: &sqlx::postgres::PgRow) -> Result<UserRecord, sqlx::Error> {
+    let roles: Vec<String> = row.try_get("roles")?;
     Ok(UserRecord {
-        user_id: row.try_get("user_id").map_err(|e| e.to_string())?,
-        identity_plugin_id: row
-            .try_get("identity_plugin_id")
-            .map_err(|e| e.to_string())?,
-        external_subject: row.try_get("external_subject").map_err(|e| e.to_string())?,
-        username: row.try_get("username").map_err(|e| e.to_string())?,
-        display_name: row.try_get("display_name").map_err(|e| e.to_string())?,
-        email: row.try_get("email").unwrap_or_default(),
-        active: row.try_get("active").map_err(|e| e.to_string())?,
-        roles: roles_vec.into_iter().collect(),
+        user_id: row.try_get("user_id")?,
+        identity_plugin_id: row.try_get("identity_plugin_id")?,
+        external_subject: row.try_get("external_subject")?,
+        username: row.try_get("username")?,
+        display_name: row.try_get("display_name")?,
+        email: row.try_get("email")?,
+        active: row.try_get("active")?,
+        roles: roles.into_iter().collect(),
     })
 }

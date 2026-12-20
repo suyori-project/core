@@ -33,7 +33,7 @@ jobs:
         uses: actions/checkout@v4
         with:
           repository: suyori-project/cli
-          ref: a955ad0591368f381b33e08805cc5733ed152104
+          ref: 402686a41d2ab11c8b78b9daaf578823005f70d8
           path: target/portable-cli
           persist-credentials: false
       - name: Verify streaming exports and restores on disposable PostgreSQL clusters
@@ -44,6 +44,7 @@ jobs:
           SUYORI_CLI="$PWD/target/debug/suyori" "$RUNNER_TEMP/core-tests/bin/python" tests/container/portability.py
       - name: Test PostgreSQL TLS persistence, auth, media delivery and multi-replica sync
         run: |
+          "$RUNNER_TEMP/core-tests/bin/python" tests/container/scim.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/run.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/inventory.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/activity.py

@@ -15,6 +15,7 @@ pub(crate) mod reconcile_pg;
 mod rooms_pg;
 mod rotation;
 pub mod runtime_pg;
+pub(crate) mod scim_pg;
 mod sessions_pg;
 pub mod sync_pg;
 mod tracker_links_pg;
@@ -65,7 +66,9 @@ pub struct UserRecord {
     pub roles: BTreeSet<String>,
 }
 
-pub(crate) use sessions_pg::{Credential, SessionGrants, SessionRecord};
+#[cfg(test)]
+use sessions_pg::SessionRecord;
+pub(crate) use sessions_pg::{Credential, NewSession, SessionGrants};
 
 /// Pending OIDC PKCE + nonce login state (single-use).
 #[derive(Debug, Clone)]
@@ -275,7 +278,7 @@ pub struct RuntimeStore {
     /// Users keyed by `user_id`.
     pub users: BTreeMap<Uuid, UserRecord>,
     /// Sessions keyed by `session_id`.
-    pub(crate) sessions: BTreeMap<Uuid, SessionRecord>,
+    sessions: BTreeMap<Uuid, SessionRecord>,
     /// Pending OIDC auth states keyed by `state`.
     pub oidc_auth_states: HashMap<String, OidcAuthState>,
     /// Pending tracker OAuth states keyed by `state`.
