@@ -24,6 +24,12 @@ Use `ViewService.GetLayout` to list the shelves available to the current profile
 
 Catalogs and recommendations can serve their last successful results during a refresh. A degraded shelf identifies stale results. After the configured stale window, the shelf is empty or hidden until its provider recovers.
 
+### Airing calendar
+
+Call `MediaService.GetAiringSchedule` with an inclusive `start_at` and exclusive `end_at` in UTC. The calendar includes known episode air times for Anime and Shows, ordered by time, title ID and episode ID. Filter by one domain or omit it for both. Include an owned `profile_id` to see status and progress for titles in that library. Leave it out for a calendar without personal data. Reuse the same filters with each `next_page_token`.
+
+`library.has_unwatched_aired_episodes` compares progress with regular episodes that have aired. For finished titles, Core uses the total episode count when air dates are missing. A scheduled future episode never counts as aired. The `sequels_you_missed` view follows sequel links within one domain from a completed title or a Watching entry at its finale. It includes released or airing titles that are missing from that profile’s library or marked Plan to Watch.
+
 ### Combining providers
 
 Configure `metadata.domain_precedence` per domain. Each field accepts an ordered list of plugin IDs. For example, a Show can use the episode list from one provider and the synopsis and artwork from another.
@@ -39,7 +45,7 @@ metadata:
 
 Core matches IDs within one domain and uses the first available value for each field. It combines distinct relations and uses the configured order to select their source. A link becomes available when its target has a canonical record. The same policy applies to titles discovered in search, catalogs and tracker imports.
 
-Episode mappings translate regular episodes within their declared ranges. A special keeps its own episode kind. Core fetches episode details on demand and keeps progress counts independent of each tracker's episode numbering.
+Episode mappings translate regular episodes within their declared ranges. A special keeps its own episode kind. Core fetches episode details on demand and keeps progress counts independent of each tracker's episode numbering. Matching providers can fill missing dates, images, filler and recap markers, and episode IDs. An omitted marker means the classification is unknown.
 
 ## Profiles and tracker sync
 
@@ -99,7 +105,9 @@ For Watch Together, create or join a room through `WatchTogetherService` before 
 
 ## Notifications and playback sharing
 
-Configure [notification endpoints](https://github.com/suyori-project/plugin-notify-webhook) with `categories: [notifications]`. Core sends `sync.conflict`, `playback.failed` and `plugin.health_degraded` to endpoints that advertise those events. Messages omit profile IDs, titles, tracker values and stream URLs. A health alert identifies the affected plugin. Core sends one alert per outage until a successful probe confirms recovery.
+Configure [notification endpoints](https://github.com/suyori-project/plugin-notify-webhook) with `categories: [notifications]`. Core sends `new_episode_aired`, `sync.conflict`, `playback.failed` and `plugin.health_degraded` to endpoints that advertise those events. Messages omit profile IDs, titles, tracker values and stream URLs. A health alert identifies the affected plugin. Core sends one alert per outage until a successful probe confirms recovery.
+
+With notifications enabled, Core records one event per profile and regular episode that airs while the profile is Watching the Anime or Show. Older episodes do not trigger a backlog when a title is added. After a restart, Core checks stored air times for premieres it missed.
 
 PostgreSQL queues each delivery independently. A timeout or rejected delivery retries with backoff, up to eight attempts. A receiver can see the same event again after a restart or lost acknowledgement. Deduplicate by `event_id`. Keep webhook URLs and signing keys on the notification plugin.
 
@@ -125,6 +133,8 @@ python3 tests/container/run.py
 python3 tests/container/portability.py
 python3 tests/container/activity.py
 python3 tests/container/notifications.py
+python3 tests/container/airing.py
+python3 tests/container/metadata.py
 python3 tests/container/features.py
 python3 tests/container/options.py
 python3 tests/container/runtime.py

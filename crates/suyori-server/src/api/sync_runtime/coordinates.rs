@@ -113,6 +113,10 @@ pub(super) async fn incoming(
             absolute_number: (domain == MediaDomain::Anime && kind == EpisodeKind::Regular)
                 .then_some(at.number),
             titles: Vec::new(),
+            still_url: None,
+            is_filler: None,
+            is_recap: None,
+            external_ids: Vec::new(),
             aired_at: None,
             runtime_seconds: None,
         });

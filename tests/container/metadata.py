@@ -36,7 +36,15 @@ def check_search(stack):
     )
     assert not stack.detail(film).get("episodes")
     assert stack.sql("SELECT count(*) FROM media_ingestion WHERE jsonb_array_length(sources)=2") == "2"
-    episodes = stack.detail(show)["episodes"]
+    # Count the two concurrent title lookups before episode hydration. TMDB
+    # also needs one series detail request to enumerate seasons.
+    counts = stack.provider.metadata.metrics()["providers"]
+    assert all(1 <= counts[p]["detail"] <= 4 for p in ("tmdb", "tvdb"))
+    detail = stack.detail(show)
+    assert detail["media"]["metadata"]["backdropUrl"].endswith("/tmdb/1399/backdrop.png")
+    assert detail["media"]["metadata"]["nextAiringAt"] == "2032-01-02T00:00:00Z"
+    assert detail["media"]["metadata"]["nextAiringEpisode"] == 2
+    episodes = detail["episodes"]
     assert len(episodes) == 4
     [episode] = [
         e
@@ -44,17 +52,27 @@ def check_search(stack):
         if e["episodeRef"].get("seasonNumber") == 1 and e["episodeRef"]["episodeNumber"] == 1
     ]
     assert episode["runtimeSeconds"] == 2580
+    assert episode["airedAt"] == "2011-04-17T00:00:00Z"
+    assert episode["stillUrl"].endswith("/tvdb/3254641/still.png")
+    assert {
+        (entry["provider"], entry["value"], entry["domain"]) for entry in episode["episodeRef"]["externalIds"]
+    } == {("tvdb", "3254641", "MEDIA_DOMAIN_SHOW"), ("tmdb", "63056", "MEDIA_DOMAIN_SHOW")}
     assert (
         stack.sql(
             f"SELECT runtime_seconds FROM canonical_episodes WHERE canonical_media_id='{show}' AND season_number=1 AND episode_number=1"
         )
         == "2580"
     )
-    counts = stack.provider.metadata.metrics()["providers"]
-    assert all(1 <= counts[p]["detail"] <= 4 for p in ("tmdb", "tvdb"))
+    fetched = stack.provider.metadata.metrics()["providers"]
+    assert fetched["tmdb"]["detail"] <= counts["tmdb"]["detail"] + 1
+    assert fetched["tvdb"]["detail"] == counts["tvdb"]["detail"]
+    assert all(fetched[p]["episodes"] > 0 for p in ("tmdb", "tvdb"))
     assert stack.search("show", "Harbor Signal") == [show]
-    assert counts["tmdb"]["detail"] == stack.provider.metadata.metrics()["providers"]["tmdb"]["detail"]
-    assert counts["tvdb"]["detail"] == stack.provider.metadata.metrics()["providers"]["tvdb"]["detail"]
+    assert stack.detail(show)["episodes"] == episodes
+    repeated = stack.provider.metadata.metrics()["providers"]
+    for provider in ("tmdb", "tvdb"):
+        assert fetched[provider]["episodes"] == repeated[provider]["episodes"]
+        assert fetched[provider]["detail"] == repeated[provider]["detail"]
     print(
         "Two concurrent replica searches converged on one ID per domain with five aliases, opposite field precedence and TVDB episode data"
     )
@@ -103,6 +121,9 @@ def check_anime(stack):
     )
     stack.restart()
     detail = stack.detail(cid)
+    planned = stack.detail(find(stack, "anilist", 109))["media"]["metadata"]
+    assert planned["nextAiringEpisode"] == 1
+    assert planned["nextAiringAt"] == "2032-01-02T03:04:05Z"
     target = find(stack, "anilist", 105)
     assert {r["relationType"]: r["target"]["canonicalId"] for r in detail["relations"]} == {
         "RELATION_TYPE_SEQUEL": target,
@@ -116,6 +137,12 @@ def check_anime(stack):
     start = next(e for e in regular if e["episodeRef"]["episodeNumber"] == 1)
     assert start["titles"][0]["value"] == "The First Sounding"
     assert start["runtimeSeconds"] == 1500
+    assert detail["media"]["metadata"]["backdropUrl"].endswith("/anilist/101-banner.svg")
+    assert start["airedAt"] == "2023-04-15T00:00:00Z"
+    assert start["stillUrl"].endswith("/anilist/101-episode-1.svg")
+    assert {
+        (entry["provider"], entry["value"], entry["domain"]) for entry in start["episodeRef"]["externalIds"]
+    } == {("anidb_episode", "103003", "MEDIA_DOMAIN_ANIME"), ("anilist", "101:1", "MEDIA_DOMAIN_ANIME")}
     assert start["episodeRef"]["absoluteNumber"] == 1
     assert [e["episodeRef"]["episodeNumber"] for e in episodes if e not in regular] == [3]
     assert len({e["episodeRef"]["canonicalEpisodeId"] for e in episodes}) == 13

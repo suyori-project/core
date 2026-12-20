@@ -2,6 +2,7 @@
 
 use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 
+mod airing;
 mod fields;
 use fields::{compare_by_sort_rule, eval_field_predicate};
 use suyori_config::{DeduplicateBy, Predicate, RelationPredicate, SmartViewDefinition};
@@ -17,6 +18,8 @@ use crate::sync::{LibraryEntryState, WatchStatus};
 pub struct InMemoryDataset {
     /// Canonical media records keyed by canonical UUID.
     pub media: BTreeMap<Uuid, CanonicalMedia>,
+    /// Persisted episodes by owning title. Unknown air times stay unknown.
+    pub episodes: HashMap<Uuid, Vec<crate::media::CanonicalEpisode>>,
     /// Per-profile library entries: `profile_id -> (canonical_media_id -> entry)`.
     pub libraries: HashMap<Uuid, HashMap<Uuid, LibraryEntryState>>,
     /// Per-profile last-watched timestamps for ordering (`(profile_id, media_id) -> ts`).
@@ -192,6 +195,7 @@ fn matches_builtin(
                     .is_none_or(|total| e.progress_count < total)
         })),
         "plan_to_watch" => Ok(entry.is_some_and(|e| e.status == WatchStatus::PlanToWatch)),
+        "sequels_you_missed" => Ok(airing::sequel(media, entry, dataset, profile_id)),
         "missed_sequels" | "sequels_missed" => {
             let not_started = entry.is_none_or(|e| e.status == WatchStatus::PlanToWatch);
             if !not_started {

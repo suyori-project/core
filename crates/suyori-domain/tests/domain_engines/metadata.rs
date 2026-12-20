@@ -8,7 +8,7 @@ fn metadata_merger_respects_per_field_precedence_and_blocks_cross_domain() {
         plugin_id: "metadata_anidb".into(),
         domain: MediaDomain::Anime,
         anime_format: Some(AnimeFormat::Tv),
-        release_status: ReleaseStatus::Finished,
+        release_status: ReleaseStatus::Releasing,
         titles: vec![LocalizedText {
             language: "en".into(),
             value: "Frieren (AniDB Title)".into(),
@@ -17,6 +17,9 @@ fn metadata_merger_respects_per_field_precedence_and_blocks_cross_domain() {
         release_year: Some(2023),
         started_at: None,
         ended_at: None,
+        backdrop_url: None,
+        next_airing_episode: None,
+        next_airing_at: Some(now + Duration::days(1)),
         total_episodes: Some(28),
         runtime_seconds: Some(1440),
         genres: vec!["Fantasy".into()],
@@ -38,7 +41,7 @@ fn metadata_merger_respects_per_field_precedence_and_blocks_cross_domain() {
         plugin_id: "metadata_anilist".into(),
         domain: MediaDomain::Anime,
         anime_format: Some(AnimeFormat::Tv),
-        release_status: ReleaseStatus::Finished,
+        release_status: ReleaseStatus::Releasing,
         titles: vec![LocalizedText {
             language: "en".into(),
             value: "Frieren: Beyond Journey's End".into(),
@@ -50,6 +53,9 @@ fn metadata_merger_respects_per_field_precedence_and_blocks_cross_domain() {
         release_year: Some(2023),
         started_at: None,
         ended_at: None,
+        backdrop_url: Some("https://example.org/art.png".into()),
+        next_airing_episode: Some(5),
+        next_airing_at: Some(now + Duration::days(2)),
         total_episodes: Some(28),
         runtime_seconds: Some(1440),
         genres: vec!["Adventure".into(), "Fantasy".into()],
@@ -91,6 +97,13 @@ fn metadata_merger_respects_per_field_precedence_and_blocks_cross_domain() {
     assert_eq!(merged.primary_title, "Frieren: Beyond Journey's End");
     assert_eq!(merged.external_ids.len(), 2);
     assert_eq!(merged.total_episodes, Some(28));
+    assert_eq!(
+        merged.backdrop_url.as_deref(),
+        Some("https://example.org/art.png")
+    );
+    assert_eq!(merged.next_airing_at, Some(now + Duration::days(1)));
+    // Never pair a reliable air date with another provider's different slot.
+    assert_eq!(merged.next_airing_episode, None);
 
     // Reject cross-domain mix
     let err = merge_metadata(

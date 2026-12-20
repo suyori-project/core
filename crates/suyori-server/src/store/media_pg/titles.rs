@@ -1,98 +1,122 @@
-//! Persist provider titles without replacing existing episode IDs or watch history.
-
-use sqlx::types::Json;
-use std::collections::HashMap;
-use suyori_domain::media::CanonicalEpisode;
-use uuid::Uuid;
-
-use super::DataStore;
+//! Store all providers' episode observations in one transaction. Lock only
+//! after network requests finish and merge against the latest canonical rows.
+use super::{DataStore, episode_from_row};
+use sqlx::{Row, types::Json};
+use suyori_domain::media::{
+    CanonicalEpisode, CanonicalMedia,
+    episodes::{EpisodeOrigins, merge_episodes},
+};
 
 impl DataStore {
-    pub(crate) async fn episode_origins(
+    pub(crate) async fn cache_episode_metadata(
         &self,
-        media: Uuid,
-    ) -> Result<HashMap<Uuid, String>, String> {
-        match self {
-            Self::Postgres(pool) => sqlx::query_as::<_, (Uuid, String)>(
-                "SELECT canonical_episode_id,metadata_plugin_id FROM canonical_episodes
-                 WHERE canonical_media_id=$1 AND metadata_plugin_id IS NOT NULL",
-            )
-            .bind(media)
-            .fetch_all(pool)
-            .await
-            .map(|rows| rows.into_iter().collect())
-            .map_err(|_| "cannot read episode sources".into()),
-            #[cfg(test)]
-            Self::Memory(_) => Ok(HashMap::new()),
-        }
-    }
-
-    pub(crate) async fn cache_episode_titles(
-        &self,
-        media_id: Uuid,
-        episodes: &[CanonicalEpisode],
-        plugin_id: &str,
-        lower_priority: &[String],
-    ) -> Result<(), String> {
+        media: &CanonicalMedia,
+        order: &[String],
+        batches: Vec<(String, Vec<CanonicalEpisode>)>,
+    ) -> Result<Vec<CanonicalEpisode>, String> {
+        let id = media.canonical_id;
         match self {
             Self::Postgres(pool) => {
-                let rows = episodes
-                    .iter()
-                    .map(|ep| {
-                        serde_json::json!({
-                            "id": ep.canonical_episode_id, "kind": ep.kind.as_str(),
-                            "season": ep.season_number, "number": ep.episode_number,
-                            "absolute": ep.absolute_number, "titles": ep.titles,
-                            "aired_at": ep.aired_at.map(|time| time.unix_timestamp()),
-                            "runtime": ep.runtime_seconds
-                        })
+                let mut tx = pool
+                    .begin()
+                    .await
+                    .map_err(|_| "cannot start episode merge")?;
+                sqlx::query("SELECT canonical_id FROM canonical_media WHERE canonical_id=$1 AND domain=$2 FOR UPDATE")
+                    .bind(id).bind(media.domain.as_str()).fetch_one(&mut *tx).await.map_err(|_|"unknown episode owner")?;
+                let rows = sqlx::query(
+                    "SELECT * FROM canonical_episodes WHERE canonical_media_id=$1 FOR UPDATE",
+                )
+                .bind(id)
+                .fetch_all(&mut *tx)
+                .await
+                .map_err(|_| "cannot read current episodes")?;
+                let mut episodes = Vec::with_capacity(rows.len());
+                let mut origins = EpisodeOrigins::new();
+                for row in rows {
+                    let ep = episode_from_row(&row)?;
+                    let mut fields = row
+                        .try_get::<Json<std::collections::BTreeMap<String, String>>, _>(
+                            "field_sources",
+                        )
+                        .map_err(|_| "invalid episode origins")?
+                        .0;
+                    if fields.is_empty()
+                        && let Some(source) = row
+                            .try_get::<Option<String>, _>("metadata_plugin_id")
+                            .map_err(|_| "invalid episode source")?
+                    {
+                        fields.insert("titles".into(), source.clone());
+                        if ep.runtime_seconds.is_some() {
+                            fields.insert("runtime".into(), source.clone());
+                        }
+                        if ep.aired_at.is_some() {
+                            fields.insert("aired_at".into(), source);
+                        }
+                    }
+                    origins.insert(ep.canonical_episode_id, fields);
+                    episodes.push(ep);
+                }
+                merge_episodes(
+                    media.domain,
+                    id,
+                    &mut episodes,
+                    &mut origins,
+                    order,
+                    batches,
+                );
+                let records=episodes.iter().map(|ep|{
+                    let fields=origins.get(&ep.canonical_episode_id);
+                    serde_json::json!({
+                        "id":ep.canonical_episode_id,"kind":ep.kind.as_str(),"season":ep.season_number,
+                        "number":ep.episode_number,"absolute":ep.absolute_number,"titles":ep.titles,
+                        "runtime":ep.runtime_seconds,"air":ep.aired_at.map(|t|t.unix_timestamp()),
+                        "micros":ep.aired_at.map(|t|t.microsecond()),"still":ep.still_url,
+                        "filler":ep.is_filler,"recap":ep.is_recap,"ids":ep.external_ids,
+                        "source":fields.and_then(|f|f.get("titles")),"origins":fields
                     })
-                    .collect::<Vec<_>>();
+                }).collect::<Vec<_>>();
                 sqlx::query(
                     "INSERT INTO canonical_episodes AS existing
-                     (canonical_episode_id, canonical_media_id, kind, season_number,
-                      episode_number, absolute_number, titles_json, aired_at, runtime_seconds,metadata_plugin_id)
-                     SELECT id, $1, kind, season, number, absolute, titles, to_timestamp(aired_at), runtime,$3
-                     FROM jsonb_to_recordset($2) AS updates(
-                       id uuid, kind text, season int, number int, absolute int,
-                       titles jsonb, aired_at double precision, runtime int)
-                     ON CONFLICT (canonical_episode_id) DO UPDATE SET titles_json=EXCLUDED.titles_json,
-                      metadata_plugin_id=EXCLUDED.metadata_plugin_id,
-                      runtime_seconds=COALESCE(EXCLUDED.runtime_seconds,existing.runtime_seconds),
-                      aired_at=COALESCE(EXCLUDED.aired_at,existing.aired_at)
+                    (canonical_episode_id,canonical_media_id,kind,season_number,episode_number,
+                     absolute_number,titles_json,runtime_seconds,aired_at,still_url,is_filler,
+                     is_recap,external_ids_json,metadata_plugin_id,field_sources)
+                     SELECT id,$1,kind,season,number,absolute,titles,runtime,
+                            to_timestamp(air)+micros*INTERVAL '1 microsecond',
+                            still,filler,recap,ids,source,origins
+                     FROM jsonb_to_recordset($2) AS incoming(
+                         id uuid, kind text, season int, number int, absolute int,
+                         titles jsonb, runtime int, air bigint, micros int, still text,
+                         filler boolean, recap boolean, ids jsonb, source text, origins jsonb)
+                     ON CONFLICT (canonical_episode_id) DO UPDATE SET
+                         titles_json=EXCLUDED.titles_json,metadata_plugin_id=EXCLUDED.metadata_plugin_id,
+                         runtime_seconds=EXCLUDED.runtime_seconds,aired_at=EXCLUDED.aired_at,
+                         still_url=EXCLUDED.still_url,is_filler=EXCLUDED.is_filler,is_recap=EXCLUDED.is_recap,
+                         external_ids_json=EXCLUDED.external_ids_json,field_sources=EXCLUDED.field_sources
                      WHERE existing.canonical_media_id=$1 AND existing.kind=EXCLUDED.kind
                        AND existing.episode_number=EXCLUDED.episode_number
                        AND existing.season_number IS NOT DISTINCT FROM EXCLUDED.season_number
-                       AND (existing.titles_json='[]'::jsonb OR
-                          (existing.metadata_plugin_id=ANY($4) AND EXCLUDED.titles_json<>'[]'::jsonb))",
-                )
-                .bind(media_id)
-                .bind(Json(rows)).bind(plugin_id).bind(lower_priority)
-                .execute(pool)
-                .await
-                .map_err(|_| "episode title cache write failed".to_string())?;
+                       AND existing IS DISTINCT FROM EXCLUDED"
+                ).bind(id).bind(Json(records)).execute(&mut *tx).await.map_err(|_|"cannot save episode merge")?;
+                tx.commit()
+                    .await
+                    .map_err(|_| "cannot commit episode merge")?;
+                Ok(episodes)
             }
             #[cfg(test)]
             Self::Memory(lock) => {
                 let mut data = lock.write().await;
-                let current = data.episodes_by_media.entry(media_id).or_default();
-                for ep in episodes {
-                    if let Some(existing) = current
-                        .iter_mut()
-                        .find(|item| item.canonical_episode_id == ep.canonical_episode_id)
-                    {
-                        if existing.titles.is_empty() {
-                            existing.titles.clone_from(&ep.titles);
-                            existing.runtime_seconds =
-                                ep.runtime_seconds.or(existing.runtime_seconds);
-                            existing.aired_at = existing.aired_at.or(ep.aired_at);
-                        }
-                    } else {
-                        current.push(ep.clone());
-                    }
-                }
+                let mut episodes = data.dataset.episodes.remove(&id).unwrap_or_default();
+                merge_episodes(
+                    media.domain,
+                    id,
+                    &mut episodes,
+                    &mut data.episode_fields,
+                    order,
+                    batches,
+                );
+                data.dataset.episodes.insert(id, episodes.clone());
+                Ok(episodes)
             }
         }
-        Ok(())
     }
 }

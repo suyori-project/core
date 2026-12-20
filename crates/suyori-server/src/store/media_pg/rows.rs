@@ -108,6 +108,12 @@ pub(super) fn media_from_row(row: &sqlx::postgres::PgRow) -> Result<CanonicalMed
         release_year: release_year.and_then(|v| u32::try_from(v).ok()),
         started_at: row.try_get("started_at").unwrap_or(None),
         ended_at: row.try_get("ended_at").unwrap_or(None),
+        backdrop_url: row.try_get("backdrop_url").unwrap_or(None),
+        next_airing_episode: row
+            .try_get::<Option<i32>, _>("next_airing_episode")
+            .unwrap_or(None)
+            .and_then(|v| u32::try_from(v).ok()),
+        next_airing_at: row.try_get("next_airing_at").unwrap_or(None),
         total_episodes: total_ep.and_then(|v| u32::try_from(v).ok()),
         runtime_seconds: runtime.and_then(|v| u32::try_from(v).ok()),
         genres: row.try_get("genres").unwrap_or_default(),
@@ -159,6 +165,13 @@ pub(in crate::store) fn episode_from_row(
         absolute_number: abs_num.and_then(|v| u32::try_from(v).ok()),
         titles,
         aired_at: row.try_get("aired_at").unwrap_or(None),
+        still_url: row.try_get("still_url").unwrap_or(None),
+        is_filler: row.try_get("is_filler").unwrap_or(None),
+        is_recap: row.try_get("is_recap").unwrap_or(None),
+        external_ids: row
+            .try_get::<sqlx::types::Json<Vec<ExternalId>>, _>("external_ids_json")
+            .map(|ids| ids.0)
+            .unwrap_or_default(),
         runtime_seconds: runtime.and_then(|v| u32::try_from(v).ok()),
     })
 }

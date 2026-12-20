@@ -12,6 +12,8 @@ ANIDB = {row["anidb"]: row for row in WORKS}
 
 
 def date(row, index):
+    if row["anilist"] == 109:
+        return datetime.date(2032, 1, 2)
     return datetime.date(row["year"], 4, 15) + datetime.timedelta(weeks=index)
 
 
@@ -26,12 +28,20 @@ def media(row, origin):
         "id": aid,
         "idMal": row["mal"],
         "format": row["format"],
-        "status": "FINISHED",
+        "status": "NOT_YET_RELEASED" if aid == 109 else "FINISHED",
+        "nextAiringEpisode": (
+            {
+                "episode": 1,
+                "airingAt": int(datetime.datetime(2032, 1, 2, 3, 4, 5, tzinfo=datetime.UTC).timestamp()),
+            }
+            if aid == 109
+            else None
+        ),
         "title": {"english": row["title"], "romaji": row["romaji"], "native": row["native"]},
         "description": row["synopsis"],
-        "seasonYear": row["year"],
+        "seasonYear": date(row, 0).year,
         "startDate": fuzzy(date(row, 0)),
-        "endDate": fuzzy(date(row, len(row["episodes"]) - 1)),
+        "endDate": None if aid == 109 else fuzzy(date(row, len(row["episodes"]) - 1)),
         "episodes": len(row["episodes"]),
         "duration": row["duration"],
         "genres": ["Adventure"],

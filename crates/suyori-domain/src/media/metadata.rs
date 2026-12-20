@@ -24,6 +24,15 @@ pub struct MetadataContribution {
     pub started_at: Option<OffsetDateTime>,
     /// End date.
     pub ended_at: Option<OffsetDateTime>,
+    /// Preferred landscape artwork, when supplied.
+    #[serde(default)]
+    pub backdrop_url: Option<String>,
+    /// One-based episode number for the next scheduled airing.
+    #[serde(default)]
+    pub next_airing_episode: Option<u32>,
+    /// Next scheduled premiere, including when the number is unknown.
+    #[serde(default)]
+    pub next_airing_at: Option<OffsetDateTime>,
     /// Episode count.
     pub total_episodes: Option<u32>,
     /// Average runtime seconds.
@@ -135,6 +144,24 @@ pub fn merge_metadata(
         .find_map(|c| c.release_year);
     let started_at = ordered("started_at").into_iter().find_map(|c| c.started_at);
     let ended_at = ordered("ended_at").into_iter().find_map(|c| c.ended_at);
+    let backdrop_url = ordered("artwork")
+        .into_iter()
+        .find_map(|c| c.backdrop_url.clone());
+    // Keep the premiere and its number paired. Another provider may report
+    // a different season, or only know an approximate date.
+    let next = ordered("episodes")
+        .into_iter()
+        .filter(|_| domain != MediaDomain::Movie && anime_format != Some(AnimeFormat::Movie))
+        .find(|c| c.next_airing_at.is_some());
+    let next_airing_at = next.and_then(|c| c.next_airing_at);
+    let next_airing_episode = ordered("episodes")
+        .into_iter()
+        .filter(|c| {
+            domain != MediaDomain::Movie
+                && anime_format != Some(AnimeFormat::Movie)
+                && c.next_airing_at == next_airing_at
+        })
+        .find_map(|c| c.next_airing_episode);
     let total_episodes = ordered("episodes")
         .into_iter()
         .find_map(|c| c.total_episodes);
@@ -202,6 +229,9 @@ pub fn merge_metadata(
         release_year,
         started_at,
         ended_at,
+        backdrop_url,
+        next_airing_episode,
+        next_airing_at,
         total_episodes,
         runtime_seconds,
         genres,

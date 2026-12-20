@@ -27,6 +27,10 @@ class Sink(BaseHTTPRequestHandler):
         assert set(event.get("metadata", {})) <= {"source_plugin_id"}
         assert b"://" not in body and b"choice" not in body and b"Test Pattern" not in body
         assert b"Bearer " not in body and b"profile_id" not in body
+        if event["event_type"] == "new_episode_aired":
+            assert event["title"] == "New episode aired"
+            assert event["body"] == "A new episode is available."
+            assert not event.get("metadata")
         code = int((ROOT / "mode").read_text())
         line = f"{event['event_id']} {event['event_type']} {code}\n"
         with (ROOT / "events").open("a") as log:

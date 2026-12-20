@@ -1,6 +1,5 @@
 //! Hydrate detailed episodes lazily in policy order. Never fan out a bulk import per title.
 
-use std::collections::HashMap;
 use std::time::Duration;
 
 use suyori_contracts::suyori::common::v1::ExternalId;
@@ -41,12 +40,11 @@ pub(crate) async fn enrich(
             .unwrap_or(usize::MAX)
     });
     let ordered: Vec<_> = plugins.iter().map(|p| p.config.id.clone()).collect();
-    let complete = !episodes.is_empty() && episodes.iter().all(|ep| !ep.titles.is_empty());
-    if ordered.is_empty() || (complete && order.is_empty()) {
+    if ordered.is_empty() {
         return;
     }
     let key = format!(
-        "episode-titles:{}:{}",
+        "episode-metadata:v2:{}:{}",
         media.canonical_id,
         ordered.join(",")
     );
@@ -54,85 +52,29 @@ pub(crate) async fn enrich(
         return;
     }
 
-    let Ok(mut origins) = state.store.episode_origins(media.canonical_id).await else {
-        tracing::warn!("episode provenance unavailable");
-        return;
-    };
-    // Existing titles without a recorded provider are never overwritten.
-    let needs_upgrade = |origins: &HashMap<_, _>, preferred: &[String]| {
-        origins.values().any(|origin| preferred.contains(origin))
-    };
-    if complete && !needs_upgrade(&origins, &ordered[1..]) {
-        return;
-    }
     let Ok(numbering) = state.store.numbering(media.canonical_id).await else {
         tracing::warn!("episode numbering unavailable");
         return;
     };
-    let mut success = false;
+    let mut batches = Vec::new();
     let mut retry = false;
-    for (idx, pid) in ordered.iter().enumerate() {
-        let lower = &ordered[idx + 1..];
-        if !episodes.is_empty()
-            && episodes.iter().all(|ep| !ep.titles.is_empty())
-            && !needs_upgrade(&origins, lower)
-        {
-            break;
-        }
-        let Ok(fetched) = fetch(state, media, pid, &numbering).await else {
-            retry |= order.contains(pid);
-            continue;
-        };
-        if fetched.is_empty() {
-            continue;
-        }
-        let mut updated = Vec::new();
-        let mut slots: HashMap<_, _> = episodes
-            .iter()
-            .enumerate()
-            .map(|(i, e)| (slot(media.domain, e), i))
-            .collect();
-        for mut incoming in fetched {
-            let position = slot(media.domain, &incoming);
-            if let Some(index) = slots.get(&position) {
-                let ep = &mut episodes[*index];
-                if incoming.titles.is_empty()
-                    || (!ep.titles.is_empty()
-                        && !origins
-                            .get(&ep.canonical_episode_id)
-                            .is_some_and(|source| lower.contains(source)))
-                {
-                    continue;
-                }
-                ep.titles = std::mem::take(&mut incoming.titles);
-                ep.aired_at = incoming.aired_at.or(ep.aired_at);
-                ep.runtime_seconds = incoming.runtime_seconds.or(ep.runtime_seconds);
-                updated.push(ep.clone());
-            } else if !success {
-                // A tracker import may contain only watched rows. The first
-                // responding provider supplies the missing structural slots.
-                slots.insert(position, episodes.len());
-                updated.push(incoming.clone());
-                episodes.push(incoming);
-            }
-        }
-        success = true;
-        if !updated.is_empty() {
-            if state
-                .store
-                .cache_episode_titles(media.canonical_id, &updated, pid, lower)
-                .await
-                .is_err()
-            {
-                tracing::warn!("failed to cache episode metadata");
-                return;
-            }
-            for ep in updated {
-                origins.insert(ep.canonical_episode_id, pid.clone());
-            }
+    for pid in &ordered {
+        match fetch(state, media, pid, &numbering).await {
+            Ok(items) if !items.is_empty() => batches.push((pid.clone(), items)),
+            Err(()) => retry |= order.contains(pid),
+            _ => {}
         }
     }
-    if success {
+    if !batches.is_empty() {
+        let Ok(updated) = state
+            .store
+            .cache_episode_metadata(media, &ordered, batches)
+            .await
+        else {
+            tracing::warn!("failed to cache episode metadata");
+            return;
+        };
+        *episodes = updated;
         let seconds = if retry {
             5
         } else {
@@ -143,17 +85,6 @@ pub(crate) async fn enrich(
             .set(&key, vec![], Duration::from_secs(seconds), Duration::ZERO)
             .await;
     }
-}
-
-fn slot(
-    domain: MediaDomain,
-    ep: &CanonicalEpisode,
-) -> (suyori_domain::media::EpisodeKind, Option<u32>, u32) {
-    let season = match domain {
-        MediaDomain::Anime => Some(ep.season_number.unwrap_or(1)),
-        _ => ep.season_number,
-    };
-    (ep.kind, season, ep.episode_number)
 }
 
 async fn fetch(
@@ -223,7 +154,7 @@ async fn fetch(
         if raw.episode_ref.episode_number == 0 || raw.episode_ref.episode_number > i32::MAX as u32 {
             continue;
         }
-        let mut ep = proto_episode_to_canonical(media.canonical_id, &raw);
+        let mut ep = proto_episode_to_canonical(media.canonical_id, &raw, media.domain, plugin);
         if ep.season_number.is_some_and(|s| s > i32::MAX as u32) {
             continue;
         }

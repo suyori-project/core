@@ -241,7 +241,10 @@ pub(crate) fn room_to_proto(
 }
 
 pub(crate) fn proto_ts_to_offset(ts: &Timestamp) -> Option<OffsetDateTime> {
-    OffsetDateTime::from_unix_timestamp(ts.seconds).ok()
+    OffsetDateTime::from_unix_timestamp(ts.seconds)
+        .ok()?
+        .replace_nanosecond(ts.nanos.try_into().ok()?)
+        .ok()
 }
 
 pub(crate) fn proto_domain_to_domain(d: EnumValue<ProtoMediaDomain>) -> Option<MediaDomain> {

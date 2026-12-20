@@ -18,6 +18,8 @@ use uuid::Uuid;
 #[derive(Serialize, Deserialize)]
 #[serde(tag = "event_type", deny_unknown_fields)]
 pub(crate) enum Notice {
+    #[serde(rename = "new_episode_aired")]
+    EpisodeAired,
     #[serde(rename = "sync.conflict")]
     Conflict,
     #[serde(rename = "playback.failed")]
@@ -60,6 +62,11 @@ impl Notice {
             ..Default::default()
         };
         let (kind, title, body) = match self {
+            Self::EpisodeAired => (
+                "new_episode_aired",
+                "New episode aired",
+                "A new episode is available.",
+            ),
             Self::Conflict => (
                 "sync.conflict",
                 "Library sync conflict",

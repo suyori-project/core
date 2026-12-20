@@ -37,6 +37,9 @@ mod metadata;
 #[path = "domain_engines/reconciliation.rs"]
 mod reconciliation;
 
+#[path = "domain_engines/airing.rs"]
+mod airing;
+
 #[path = "domain_engines/views.rs"]
 mod views;
 

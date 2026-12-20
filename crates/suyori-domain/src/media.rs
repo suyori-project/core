@@ -1,6 +1,7 @@
 //! Strict 3-domain canonical media model (`Anime` | `Show` | `Movie`) and declarative
 //! metadata field precedence merger (ADR-0005).
 
+pub mod episodes;
 mod metadata;
 pub use metadata::{MetadataContribution, merge_metadata};
 
@@ -272,6 +273,18 @@ pub struct CanonicalEpisode {
     pub absolute_number: Option<u32>,
     /// Localized episode titles.
     pub titles: Vec<LocalizedText>,
+    /// Episode identifiers in the owning title's domain.
+    #[serde(default)]
+    pub external_ids: Vec<ExternalId>,
+    /// Preferred episode image.
+    #[serde(default)]
+    pub still_url: Option<String>,
+    /// None preserves an unknown classification.
+    #[serde(default)]
+    pub is_filler: Option<bool>,
+    /// None preserves an unknown classification.
+    #[serde(default)]
+    pub is_recap: Option<bool>,
     /// Optional air timestamp.
     pub aired_at: Option<OffsetDateTime>,
     /// Optional duration in seconds.
@@ -301,6 +314,15 @@ pub struct CanonicalMedia {
     pub started_at: Option<OffsetDateTime>,
     /// Optional end date.
     pub ended_at: Option<OffsetDateTime>,
+    /// Preferred landscape artwork, when supplied.
+    #[serde(default)]
+    pub backdrop_url: Option<String>,
+    /// One-based episode number for the next scheduled airing.
+    #[serde(default)]
+    pub next_airing_episode: Option<u32>,
+    /// Next scheduled premiere, including when the number is unknown.
+    #[serde(default)]
+    pub next_airing_at: Option<OffsetDateTime>,
     /// Total regular episodes if known.
     pub total_episodes: Option<u32>,
     /// Average episode/film runtime in seconds.

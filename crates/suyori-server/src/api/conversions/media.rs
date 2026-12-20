@@ -91,6 +91,9 @@ pub(crate) fn media_to_proto(
             .map(chrono_to_proto_ts)
             .map(MessageField::some)
             .unwrap_or_default(),
+        backdrop_url: media.backdrop_url.clone(),
+        next_airing_episode: media.next_airing_episode,
+        next_airing_at: media.next_airing_at.map(chrono_to_proto_ts).into(),
         total_episodes: media.total_episodes,
         runtime_seconds: media.runtime_seconds,
         genres: media.genres.clone(),
@@ -126,34 +129,29 @@ pub(crate) fn media_to_proto(
     }
 }
 
-pub(crate) fn episode_to_proto(ep: &CanonicalEpisode) -> ProtoEpisodeMetadata {
-    ProtoEpisodeMetadata {
-        episode_ref: MessageField::some(EpisodeRef {
-            canonical_episode_id: ep.canonical_episode_id.to_string(),
-            canonical_media_id: ep.canonical_media_id.to_string(),
-            kind: EnumValue::from(episode_kind_to_proto(ep.kind)),
-            season_number: ep.season_number,
-            episode_number: ep.episode_number,
-            absolute_number: ep.absolute_number,
-            ..Default::default()
-        }),
-        titles: ep
-            .titles
-            .iter()
-            .map(|t| ProtoLocalizedText {
-                language: t.language.clone(),
-                value: t.value.clone(),
-                ..Default::default()
+mod episode;
+pub(crate) use episode::{
+    deterministic_episode_uuid, episode_to_proto, proto_episode_to_canonical,
+};
+
+fn image(url: Option<&str>, artwork: &[ProtoArtwork], kind: &str) -> Option<String> {
+    url.into_iter()
+        .chain(
+            artwork
+                .iter()
+                .filter(|a| a.kind.eq_ignore_ascii_case(kind))
+                .map(|a| a.url.as_str()),
+        )
+        .map(str::trim)
+        .find(|v| {
+            reqwest::Url::parse(v).is_ok_and(|u| {
+                matches!(u.scheme(), "http" | "https")
+                    && u.host_str().is_some()
+                    && u.username().is_empty()
+                    && u.password().is_none()
             })
-            .collect(),
-        aired_at: ep
-            .aired_at
-            .map(chrono_to_proto_ts)
-            .map(MessageField::some)
-            .unwrap_or_default(),
-        runtime_seconds: ep.runtime_seconds,
-        ..Default::default()
-    }
+        })
+        .map(str::to_owned)
 }
 
 pub(crate) fn metadata_contribution(
@@ -205,6 +203,11 @@ pub(crate) fn metadata_contribution(
         release_year: meta.release_year.filter(|&y| y > 0),
         started_at: meta.started_at.as_option().and_then(proto_ts_to_offset),
         ended_at: meta.ended_at.as_option().and_then(proto_ts_to_offset),
+        backdrop_url: image(meta.backdrop_url.as_deref(), &meta.artwork, "backdrop"),
+        next_airing_episode: meta
+            .next_airing_episode
+            .filter(|&v| v > 0 && v <= i32::MAX as u32),
+        next_airing_at: meta.next_airing_at.as_option().and_then(proto_ts_to_offset),
         total_episodes: meta.total_episodes,
         runtime_seconds: meta.runtime_seconds,
         genres: meta.genres.clone(),
@@ -232,65 +235,6 @@ pub(crate) fn metadata_contribution(
         external_ids,
         relations: Vec::new(),
     }
-}
-
-pub(crate) fn proto_episode_to_canonical(
-    canonical_media_id: Uuid,
-    ep: &ProtoEpisodeMetadata,
-) -> CanonicalEpisode {
-    let ep_ref = ep.episode_ref.as_option();
-    let kind = ep_ref
-        .and_then(|r| r.kind.as_known())
-        .map(proto_episode_kind_to_domain)
-        .unwrap_or(EpisodeKind::Regular);
-    let episode_number = ep_ref.map(|r| r.episode_number).unwrap_or(1).max(1);
-    let season_number = ep_ref.and_then(|r| r.season_number);
-    let absolute_number = ep_ref.and_then(|r| r.absolute_number);
-    let ep_id = ep_ref
-        .and_then(|r| Uuid::parse_str(&r.canonical_episode_id).ok())
-        .unwrap_or_else(|| {
-            deterministic_episode_uuid(canonical_media_id, kind, season_number, episode_number)
-        });
-
-    CanonicalEpisode {
-        canonical_episode_id: ep_id,
-        canonical_media_id,
-        kind,
-        season_number,
-        episode_number,
-        absolute_number,
-        titles: ep
-            .titles
-            .iter()
-            .map(|t| LocalizedText {
-                language: t.language.clone(),
-                value: t.value.clone(),
-            })
-            .collect(),
-        aired_at: ep.aired_at.as_option().and_then(proto_ts_to_offset),
-        runtime_seconds: ep.runtime_seconds,
-    }
-}
-
-/// Deterministic UUID for an episode keyed by `(media_id, kind, season, ep_num)` so re-ingestion stays idempotent.
-pub(crate) fn deterministic_episode_uuid(
-    media_id: Uuid,
-    kind: EpisodeKind,
-    season_number: Option<u32>,
-    episode_number: u32,
-) -> Uuid {
-    use sha2::{Digest, Sha256};
-    let mut hasher = Sha256::new();
-    hasher.update(media_id.as_bytes());
-    hasher.update(kind.as_str().as_bytes());
-    hasher.update(season_number.unwrap_or(0).to_be_bytes());
-    hasher.update(episode_number.to_be_bytes());
-    let digest = hasher.finalize();
-    let mut bytes = [0u8; 16];
-    bytes.copy_from_slice(&digest[..16]);
-    bytes[6] = (bytes[6] & 0x0f) | 0x50;
-    bytes[8] = (bytes[8] & 0x3f) | 0x80;
-    Uuid::from_bytes(bytes)
 }
 
 fn anime_format_to_proto(fmt: AnimeFormat) -> ProtoAnimeFormat {
@@ -335,27 +279,5 @@ fn proto_release_status_to_domain(status: EnumValue<ProtoReleaseStatus>) -> Rele
         Some(ProtoReleaseStatus::RELEASE_STATUS_CANCELLED) => ReleaseStatus::Cancelled,
         Some(ProtoReleaseStatus::RELEASE_STATUS_HIATUS) => ReleaseStatus::Hiatus,
         _ => ReleaseStatus::Unknown,
-    }
-}
-
-fn episode_kind_to_proto(kind: EpisodeKind) -> ProtoEpisodeKind {
-    match kind {
-        EpisodeKind::Regular => ProtoEpisodeKind::EPISODE_KIND_REGULAR,
-        EpisodeKind::Special => ProtoEpisodeKind::EPISODE_KIND_SPECIAL,
-        EpisodeKind::Credit => ProtoEpisodeKind::EPISODE_KIND_CREDIT,
-        EpisodeKind::Trailer => ProtoEpisodeKind::EPISODE_KIND_TRAILER,
-        EpisodeKind::Parody => ProtoEpisodeKind::EPISODE_KIND_PARODY,
-        EpisodeKind::Other => ProtoEpisodeKind::EPISODE_KIND_OTHER,
-    }
-}
-
-fn proto_episode_kind_to_domain(kind: ProtoEpisodeKind) -> EpisodeKind {
-    match kind {
-        ProtoEpisodeKind::EPISODE_KIND_SPECIAL => EpisodeKind::Special,
-        ProtoEpisodeKind::EPISODE_KIND_CREDIT => EpisodeKind::Credit,
-        ProtoEpisodeKind::EPISODE_KIND_TRAILER => EpisodeKind::Trailer,
-        ProtoEpisodeKind::EPISODE_KIND_PARODY => EpisodeKind::Parody,
-        ProtoEpisodeKind::EPISODE_KIND_OTHER => EpisodeKind::Other,
-        _ => EpisodeKind::Regular,
     }
 }

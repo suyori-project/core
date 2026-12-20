@@ -3,6 +3,7 @@
 
 pub(super) mod episodes;
 mod relations;
+mod schedule;
 mod search;
 
 use std::sync::Arc;
@@ -36,12 +37,11 @@ impl MediaServiceImpl {
 impl MediaService for MediaServiceImpl {
     async fn get_airing_schedule<'a>(
         &'a self,
-        _: RequestContext,
-        _: ServiceRequest<'_, GetAiringScheduleRequest>,
+        ctx: RequestContext,
+        request: ServiceRequest<'_, GetAiringScheduleRequest>,
     ) -> ServiceResult<impl Encodable<GetAiringScheduleResponse> + Send + use<'a>> {
-        Err::<Response<GetAiringScheduleResponse>, _>(ConnectError::unimplemented(
-            "airing schedule is unavailable",
-        ))
+        let result = schedule::get(&self.state, &ctx, request.to_owned_message()).await?;
+        Ok(Response::new(result))
     }
 
     async fn get_media<'a>(
