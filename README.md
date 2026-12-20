@@ -53,6 +53,12 @@ Reauthorizing the same tracker account keeps pending changes. Unlinking or switc
 
 Operators can inspect pending and failed changes by tracker in `OpsService.ListSyncStatuses`. The isolated `/metrics` endpoint exposes the totals as `suyori_pending_outbox_items` and `suyori_failed_outbox_items`.
 
+## Export and restore a library
+
+Use `DataPortabilityService` on the public listener to export one owned profile or all your profiles. The archive includes library notes, lists, watch history, resume positions and playback preferences. Treat it as private. Account credentials, tracker links, active sessions and permission to share playback stay on the original server.
+
+Save the stream as a `.tar.zst` file and verify it with [`suyori verify-export`](https://github.com/suyori-project/cli). Preview a restore with `dry_run` before choosing whether to keep or replace existing records. See the [transfer guide](docs/portability.md) for the stream format, merge rules and limits.
+
 ## Browse a profile's files
 
 Set `include_media` on `ListLibraryEntries` to receive canonical details in entry order. Follow `next_page_token` for libraries larger than a page. Core returns up to 200 entries per page.
@@ -93,15 +99,16 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-The Linux integration suite runs two Core containers, PostgreSQL with TLS, a plugin runner and a transform worker. It uses loopback host networking and a separate bridge network for the HTTPS receiver. It needs Docker, Python 3.11+ with `websockets` 15+, OpenSSL, FFmpeg with libass, x264 and x265, Fontconfig, and DejaVu Sans. Run it from the repository root with the Rust toolchain available.
+The Linux integration suite runs two Core containers, PostgreSQL with TLS, a plugin runner and a transform worker. It uses loopback host networking and a separate bridge network for the HTTPS receiver. It needs Docker, Python 3.11+ with `websockets` 15+, OpenSSL, zstd, FFmpeg with libass, x264 and x265, Fontconfig, and DejaVu Sans. Run it from the repository root with the Rust toolchain available.
 
 ```bash
 docker build -t suyori-core:test .
 python3 tests/container/run.py
+python3 tests/container/portability.py
 python3 tests/container/activity.py
 python3 tests/container/notifications.py
 python3 tests/container/features.py
 python3 tests/container/runtime.py
 ```
 
-For Podman, set `CONTAINER_ENGINE=podman` and `CORE_IMAGE` to the local image name.
+Set `SUYORI_CLI` to the local `suyori` executable to run the independent archive verification that CI performs. For Podman, set `CONTAINER_ENGINE=podman` and `CORE_IMAGE` to the local image name.

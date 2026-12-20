@@ -155,6 +155,31 @@ impl<'a> LibraryEdit<'a> {
         }
     }
 
+    /// Save whole-title progress in the same owned transaction as the
+    /// library edit. Late offline reports must not rewind a newer position.
+    pub(crate) async fn title_progress(
+        &mut self,
+        position: f64,
+        duration: f64,
+        at: OffsetDateTime,
+    ) -> Result<(), String> {
+        match &mut self.write {
+            Write::Postgres(tx) => {
+                sqlx::query("INSERT INTO playback_progress(profile_id,canonical_media_id,position_seconds,duration_seconds,recorded_at)
+                   VALUES ($1,$2,$3,$4,$5)
+                   ON CONFLICT (profile_id,canonical_media_id) DO UPDATE SET
+                     position_seconds=EXCLUDED.position_seconds,duration_seconds=EXCLUDED.duration_seconds,
+                     recorded_at=EXCLUDED.recorded_at
+                   WHERE EXCLUDED.recorded_at>=playback_progress.recorded_at")
+                    .bind(self.profile).bind(self.media.canonical_id).bind(position).bind(duration).bind(at)
+                    .execute(&mut **tx).await.map_err(|_|"cannot save title progress")?;
+                Ok(())
+            }
+            #[cfg(test)]
+            Write::Memory => Ok(()),
+        }
+    }
+
     pub async fn watched(&mut self, rec: WatchedEpisodeRecord) -> Result<(), String> {
         if rec.profile_id != self.profile
             || rec.canonical_media_id != self.media.canonical_id

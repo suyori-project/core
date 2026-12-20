@@ -126,6 +126,10 @@ pub(super) async fn report_playback_progress_impl(
         edit.watched(rec)
             .await
             .map_err(|_| ConnectError::internal("episode progress write failed"))?;
+    } else {
+        edit.title_progress(req.position_seconds, req.duration_seconds, now)
+            .await
+            .map_err(|_| ConnectError::internal("title progress write failed"))?;
     }
     let mut entry = edit.current.clone().unwrap_or(LibraryEntryState {
         status: WatchStatus::Watching,

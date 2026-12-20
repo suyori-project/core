@@ -51,6 +51,23 @@ fn preferences(p: PlaybackPreferences) -> PlaybackPrefsJson {
     }
 }
 
+pub(super) fn profile_cap(
+    state: &CoreState,
+    caller: &crate::auth_ctx::CallerContext,
+) -> Option<u32> {
+    let roles = &state.effective_config.config.identity.rbac.roles;
+    (!roles.is_empty()).then(|| {
+        caller
+            .roles
+            .iter()
+            .filter_map(|role| roles.get(role))
+            .filter(|role| role.multi_profile)
+            .map(|role| role.max_profiles)
+            .max()
+            .unwrap_or(1)
+    })
+}
+
 fn not_owned() -> ConnectError {
     ConnectError::permission_denied("profile does not belong to the authenticated user")
 }
@@ -245,17 +262,7 @@ impl ProfileService for ProfileServiceImpl {
     ) -> ServiceResult<impl Encodable<CreateProfileResponse> + Send + use<'a>> {
         let caller = require_caller(&self.state, &ctx).await?;
         let profile_name = name(request.to_owned_message().name)?;
-        let roles = &self.state.effective_config.config.identity.rbac.roles;
-        let cap = (!roles.is_empty()).then(|| {
-            caller
-                .roles
-                .iter()
-                .filter_map(|role| roles.get(role))
-                .filter(|role| role.multi_profile)
-                .map(|role| role.max_profiles)
-                .max()
-                .unwrap_or(1)
-        });
+        let cap = profile_cap(&self.state, &caller);
         let record = ProfileRecord::new(caller.user_id, profile_name, caller.roles);
         let saved = self
             .state

@@ -7,6 +7,7 @@ mod discovery;
 pub mod library;
 pub mod media;
 pub mod playback;
+mod portability;
 pub mod profiles;
 pub mod sync_runtime;
 pub mod views;
@@ -21,8 +22,8 @@ use axum::response::IntoResponse;
 use axum::routing::{any, get};
 use suyori_contracts::connectrpc::Router as ConnectRouter;
 use suyori_contracts::suyori::api::v1::{
-    AuthServiceExt, LibraryServiceExt, MediaServiceExt, PlaybackServiceExt, ProfileServiceExt,
-    ViewServiceExt, WatchTogetherServiceExt,
+    AuthServiceExt, DataPortabilityServiceExt, LibraryServiceExt, MediaServiceExt,
+    PlaybackServiceExt, ProfileServiceExt, ViewServiceExt, WatchTogetherServiceExt,
 };
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
@@ -37,10 +38,11 @@ use self::profiles::ProfileServiceImpl;
 use self::views::ViewServiceImpl;
 use self::watch_together::WatchTogetherServiceImpl;
 
-/// Assemble the ConnectRPC Public API router (7 services, zero `OpsService`).
+/// Assemble the ConnectRPC Public API router (8 services, zero `OpsService`).
 pub fn build_public_router(state: Arc<CoreState>) -> ConnectRouter {
     let router = ConnectRouter::new();
     let router = Arc::new(AuthServiceImpl::new(state.clone())).register(router);
+    let router = Arc::new(portability::Service::new(state.clone())).register(router);
     let router = Arc::new(ProfileServiceImpl::new(state.clone())).register(router);
     let router = Arc::new(LibraryServiceImpl::new(state.clone())).register(router);
     let router = Arc::new(MediaServiceImpl::new(state.clone())).register(router);
@@ -50,7 +52,7 @@ pub fn build_public_router(state: Arc<CoreState>) -> ConnectRouter {
 }
 
 /// Assemble the complete Public API Axum router with `/healthz`, `/readyz`,
-/// inbound `/scim/v2/*`, CORS, and the 7 ConnectRPC Public API services.
+/// inbound `/scim/v2/*`, CORS, and the 8 ConnectRPC Public API services.
 pub fn build_public_axum_router(state: Arc<CoreState>) -> axum::Router {
     let connect_service = build_public_router(state.clone()).into_axum_service();
     let cors = build_cors_layer(&state.effective_config.config.server.cors_allowed_origins);

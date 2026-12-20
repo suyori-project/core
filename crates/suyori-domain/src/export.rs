@@ -4,14 +4,16 @@
 //! `schemas/v1/export-manifest.schema.json`.
 
 use std::collections::BTreeMap;
-use std::io::{Cursor, Read};
+use std::io::Write;
+
+mod verify;
+pub use verify::unpack;
 
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 use sha2::{Digest, Sha256};
 use suyori_config::schema::{EXPORT_MANIFEST_SCHEMA_JSON, validate_against_schema};
 use time::OffsetDateTime;
-use uuid::Uuid;
 
 use crate::DomainError;
 
@@ -21,12 +23,15 @@ use crate::DomainError;
 pub enum ExportScope {
     /// Single profile library, watched episodes, custom lists, and playback preferences.
     Profile,
+    /// Every profile owned by one authenticated account.
+    User,
     /// Full instance portable user data (still excluding credentials and secrets).
     Instance,
 }
 
 /// Stream entry recorded inside `manifest.json`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExportStreamEntry {
     /// Archive path (e.g., `data/library_entries.ndjson`).
     pub path: String,
@@ -40,20 +45,21 @@ pub struct ExportStreamEntry {
 
 /// Manifest stored at `manifest.json` inside every `.tar.zst` archive.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct ExportArchiveManifest {
     /// Must be `suyori.io/v1`.
     #[serde(rename = "apiVersion")]
     pub api_version: String,
     /// Must be `ExportArchiveManifest`.
     pub kind: String,
-    /// Unique archive ID.
+    /// Content identifier of this snapshot.
     pub archive_id: String,
     /// RFC 3339 UTC timestamp.
     #[serde(with = "time::serde::rfc3339")]
     pub exported_at: OffsetDateTime,
     /// Exporting server version.
     pub server_version: String,
-    /// Archive scope (`profile` or `instance`).
+    /// Archive scope.
     pub scope: ExportScope,
     /// Must always be `false`.
     pub includes_secrets: bool,
@@ -78,6 +84,8 @@ pub struct ExportBundleInput {
     pub library_entries: Vec<Value>,
     /// Per-episode watch records.
     pub watched_episodes: Vec<Value>,
+    /// Episode and whole-title playback positions.
+    pub playback_progress: Vec<Value>,
     /// Custom list definitions.
     pub custom_lists: Vec<Value>,
     /// Personal playback preferences.
@@ -93,199 +101,187 @@ pub struct VerifiedExportArchive {
     pub records_by_type: BTreeMap<String, Vec<Value>>,
 }
 
-/// Serialize, SHA-256 hash, JSON-Schema validate, and zstd-compress a portable export archive.
-pub fn write_export_archive(input: &ExportBundleInput) -> Result<Vec<u8>, DomainError> {
-    let stream_specs: [(&str, &str, &[Value]); 6] = [
-        ("data/profiles.ndjson", "profiles", &input.profiles),
-        (
-            "data/canonical_media_refs.ndjson",
-            "canonical_media_refs",
-            &input.canonical_media_refs,
-        ),
-        (
-            "data/library_entries.ndjson",
-            "library_entries",
-            &input.library_entries,
-        ),
-        (
-            "data/watched_episodes.ndjson",
-            "watched_episodes",
-            &input.watched_episodes,
-        ),
-        (
-            "data/custom_lists.ndjson",
-            "custom_lists",
-            &input.custom_lists,
-        ),
-        (
-            "data/playback_preferences.ndjson",
-            "playback_preferences",
-            &input.playback_preferences,
-        ),
-    ];
+/// Maximum compressed archive size. The uncompressed data limit leaves
+/// space for tar headers, the manifest and zstd overhead.
+pub const MAX_ARCHIVE: usize = 34 * 1024 * 1024;
+const MAX_DATA: usize = 32 * 1024 * 1024;
+const MAX_RECORDS: usize = 150_000;
+/// Maximum byte length of a single NDJSON record.
+pub const MAX_LINE: usize = 256 * 1024;
 
-    let mut rendered_streams: Vec<(String, Vec<u8>, ExportStreamEntry)> =
-        Vec::with_capacity(stream_specs.len());
+/// Fixed v1 member names, in stable archive order.
+pub const STREAMS: [&str; 7] = [
+    "profiles",
+    "canonical_media_refs",
+    "library_entries",
+    "watched_episodes",
+    "playback_progress",
+    "custom_lists",
+    "playback_preferences",
+];
 
-    for (path, record_type, records) in stream_specs {
-        let mut buf = Vec::new();
-        for rec in records {
-            let line = serde_json::to_string(rec)?;
-            buf.extend_from_slice(line.as_bytes());
-            buf.push(b'\n');
-        }
-        let digest = sha256_hex(&buf);
-        rendered_streams.push((
-            path.to_string(),
-            buf,
-            ExportStreamEntry {
-                path: path.to_string(),
-                record_type: record_type.to_string(),
-                record_count: records.len() as u64,
-                sha256: digest,
-            },
-        ));
-    }
-
-    let manifest = ExportArchiveManifest {
-        api_version: "suyori.io/v1".into(),
-        kind: "ExportArchiveManifest".into(),
-        archive_id: Uuid::now_v7().to_string(),
-        exported_at: input.exported_at,
-        server_version: input.server_version.clone(),
-        scope: input.scope,
-        includes_secrets: false,
-        streams: rendered_streams.iter().map(|(_, _, s)| s.clone()).collect(),
-    };
-
-    let manifest_value = serde_json::to_value(&manifest)?;
-    validate_against_schema(
-        "export-manifest.schema.json",
-        EXPORT_MANIFEST_SCHEMA_JSON,
-        &manifest_value,
-    )?;
-    let manifest_bytes = serde_json::to_vec_pretty(&manifest)?;
-
-    let mut tar_buf = Vec::new();
-    {
-        let mut builder = tar::Builder::new(&mut tar_buf);
-        append_tar_file(&mut builder, "manifest.json", &manifest_bytes)?;
-        for (path, bytes, _) in &rendered_streams {
-            append_tar_file(&mut builder, path, bytes)?;
-        }
-        builder
-            .finish()
-            .map_err(|err| DomainError::Export(format!("failed finalizing tar archive: {err}")))?;
-    }
-
-    zstd::stream::encode_all(Cursor::new(tar_buf), 3)
-        .map_err(|err| DomainError::Export(format!("zstd compression failed: {err}")))
+/// Bounded, uncompressed NDJSON. Rows retain their original JSON so typed
+/// deserializers can also reject duplicate keys during import.
+pub struct Records {
+    data: BTreeMap<String, Vec<u8>>,
+    size: usize,
+    count: usize,
 }
 
-/// Decompress, JSON-Schema validate, and cryptographically verify every NDJSON stream
-/// inside a portable `.tar.zst` export archive.
-pub fn read_and_verify_export_archive(
-    archive_bytes: &[u8],
-) -> Result<VerifiedExportArchive, DomainError> {
-    let tar_bytes = zstd::stream::decode_all(Cursor::new(archive_bytes))
-        .map_err(|err| DomainError::Export(format!("zstd decompression failed: {err}")))?;
+impl Default for Records {
+    fn default() -> Self {
+        Self {
+            data: STREAMS.map(|s| (s.into(), Vec::new())).into(),
+            size: 0,
+            count: 0,
+        }
+    }
+}
 
-    let mut archive = tar::Archive::new(Cursor::new(tar_bytes));
-    let mut files: BTreeMap<String, Vec<u8>> = BTreeMap::new();
-    let entries = archive
-        .entries()
-        .map_err(|err| DomainError::Export(format!("invalid tar archive: {err}")))?;
-
-    for entry_res in entries {
-        let mut entry =
-            entry_res.map_err(|err| DomainError::Export(format!("corrupt tar entry: {err}")))?;
-        let path = entry
-            .path()
-            .map_err(|err| DomainError::Export(format!("invalid tar entry path: {err}")))?
-            .to_string_lossy()
-            .into_owned();
-        let mut content = Vec::new();
-        entry
-            .read_to_end(&mut content)
-            .map_err(|err| DomainError::Export(format!("failed reading `{path}`: {err}")))?;
-        files.insert(path, content);
+impl Records {
+    /// Append one JSON line in deterministic key order from a trusted producer.
+    pub fn push(&mut self, name: &str, line: &[u8]) -> Result<(), DomainError> {
+        if line.is_empty()
+            || line.len() > MAX_LINE
+            || line.contains(&b'\n')
+            || self.size + line.len() + 1 > MAX_DATA
+            || self.count >= MAX_RECORDS
+        {
+            return Err(invalid());
+        }
+        let data = self.data.get_mut(name).ok_or_else(invalid)?;
+        data.extend_from_slice(line);
+        data.push(b'\n');
+        self.size += line.len() + 1;
+        self.count += 1;
+        Ok(())
     }
 
-    let manifest_raw = files
-        .get("manifest.json")
-        .ok_or_else(|| DomainError::Export("export archive missing manifest.json".into()))?;
-    let manifest_val: Value = serde_json::from_slice(manifest_raw)?;
+    /// Deserialize a complete stream into its version-specific row type.
+    pub fn rows<T: serde::de::DeserializeOwned>(&self, name: &str) -> Result<Vec<T>, DomainError> {
+        let raw = self.data.get(name).ok_or_else(invalid)?;
+        raw.split(|c| *c == b'\n')
+            .filter(|line| !line.is_empty())
+            .map(|line| serde_json::from_slice(line).map_err(|_| invalid()))
+            .collect()
+    }
+
+    /// Write the manifest first, then stream members directly through zstd.
+    /// The timestamp denotes the most recent change in the snapshot.
+    pub fn write_to(
+        &self,
+        output: impl Write,
+        scope: ExportScope,
+        exported_at: OffsetDateTime,
+        server_version: &str,
+    ) -> Result<(), DomainError> {
+        let mut streams = Vec::new();
+        for name in STREAMS {
+            let data = &self.data[name];
+            streams.push(ExportStreamEntry {
+                path: format!("data/{name}.ndjson"),
+                record_type: name.to_owned(),
+                record_count: data.iter().filter(|c| **c == b'\n').count() as u64,
+                sha256: digest(data),
+            });
+        }
+        let mut manifest = ExportArchiveManifest {
+            api_version: "suyori.io/v1".into(),
+            kind: "ExportArchiveManifest".into(),
+            archive_id: String::new(),
+            exported_at,
+            server_version: server_version.to_owned(),
+            scope,
+            includes_secrets: false,
+            streams,
+        };
+        manifest.archive_id = digest(&serde_json::to_vec(&manifest)?);
+        check_manifest(&manifest)?;
+        let mut compressor = zstd::Encoder::new(output, 3).map_err(|_| invalid())?;
+        compressor.include_checksum(true).map_err(|_| invalid())?;
+        {
+            let mut tar = tar::Builder::new(&mut compressor);
+            append(
+                &mut tar,
+                "manifest.json",
+                &serde_json::to_vec_pretty(&manifest)?,
+            )?;
+            for spec in &manifest.streams {
+                append(&mut tar, &spec.path, &self.data[&spec.record_type])?;
+            }
+            tar.finish().map_err(|_| invalid())?;
+        }
+        compressor.finish().map_err(|_| invalid())?;
+        Ok(())
+    }
+}
+
+fn digest(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+
+fn invalid() -> DomainError {
+    DomainError::Export("invalid or oversized portable archive".into())
+}
+
+fn check_manifest(manifest: &ExportArchiveManifest) -> Result<(), DomainError> {
     validate_against_schema(
         "export-manifest.schema.json",
         EXPORT_MANIFEST_SCHEMA_JSON,
-        &manifest_val,
+        &serde_json::to_value(manifest)?,
     )?;
+    Ok(())
+}
 
-    let manifest: ExportArchiveManifest = serde_json::from_value(manifest_val)?;
-    if manifest.includes_secrets {
-        return Err(DomainError::Export(
-            "portable export archive must never set includes_secrets=true".into(),
-        ));
+fn append<W: Write>(
+    builder: &mut tar::Builder<W>,
+    path: &str,
+    data: &[u8],
+) -> Result<(), DomainError> {
+    let mut header = tar::Header::new_gnu();
+    header.set_size(data.len() as u64);
+    header.set_mode(0o600);
+    header.set_cksum();
+    builder
+        .append_data(&mut header, path, data)
+        .map_err(|_| invalid())
+}
+
+/// Build an in-memory archive for callers with small, already structured data.
+pub fn write_export_archive(input: &ExportBundleInput) -> Result<Vec<u8>, DomainError> {
+    let mut rows = Records::default();
+    for (name, records) in STREAMS.into_iter().zip([
+        &input.profiles,
+        &input.canonical_media_refs,
+        &input.library_entries,
+        &input.watched_episodes,
+        &input.playback_progress,
+        &input.custom_lists,
+        &input.playback_preferences,
+    ]) {
+        for row in records {
+            rows.push(name, &serde_json::to_vec(row)?)?;
+        }
     }
+    let mut bytes = Vec::new();
+    rows.write_to(
+        &mut bytes,
+        input.scope,
+        input.exported_at,
+        &input.server_version,
+    )?;
+    Ok(bytes)
+}
 
-    let mut records_by_type: BTreeMap<String, Vec<Value>> = BTreeMap::new();
-    for stream in &manifest.streams {
-        let raw = files.get(&stream.path).ok_or_else(|| {
-            DomainError::Export(format!("archive missing declared stream `{}`", stream.path))
-        })?;
-        let actual_sha = sha256_hex(raw);
-        if actual_sha != stream.sha256 {
-            return Err(DomainError::Export(format!(
-                "SHA-256 mismatch on `{}`: expected {}, got {}",
-                stream.path, stream.sha256, actual_sha
-            )));
-        }
-        let text = std::str::from_utf8(raw).map_err(|err| {
-            DomainError::Export(format!(
-                "stream `{}` is not valid UTF-8: {err}",
-                stream.path
-            ))
-        })?;
-        let mut rows = Vec::new();
-        for line in text.lines() {
-            if line.trim().is_empty() {
-                continue;
-            }
-            rows.push(serde_json::from_str::<Value>(line)?);
-        }
-        if rows.len() as u64 != stream.record_count {
-            return Err(DomainError::Export(format!(
-                "record count mismatch on `{}`: manifest={}, actual={}",
-                stream.path,
-                stream.record_count,
-                rows.len()
-            )));
-        }
-        records_by_type.insert(stream.record_type.clone(), rows);
+/// Verify every member, then parse its individual NDJSON records.
+pub fn read_and_verify_export_archive(bytes: &[u8]) -> Result<VerifiedExportArchive, DomainError> {
+    let (manifest, rows) = unpack(bytes)?;
+    let mut records_by_type = BTreeMap::new();
+    for name in STREAMS {
+        records_by_type.insert(name.to_owned(), rows.rows(name)?);
     }
-
     Ok(VerifiedExportArchive {
         manifest,
         records_by_type,
     })
-}
-
-fn append_tar_file(
-    builder: &mut tar::Builder<&mut Vec<u8>>,
-    path: &str,
-    bytes: &[u8],
-) -> Result<(), DomainError> {
-    let mut header = tar::Header::new_gnu();
-    header.set_size(bytes.len() as u64);
-    header.set_mode(0o644);
-    header.set_cksum();
-    builder
-        .append_data(&mut header, path, bytes)
-        .map_err(|err| DomainError::Export(format!("failed appending `{path}` to tar: {err}")))
-}
-
-fn sha256_hex(bytes: &[u8]) -> String {
-    let mut hasher = Sha256::new();
-    hasher.update(bytes);
-    format!("{:x}", hasher.finalize())
 }
