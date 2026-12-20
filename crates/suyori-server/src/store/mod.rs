@@ -108,6 +108,17 @@ pub struct TrackerOAuthState {
     pub expires_at: OffsetDateTime,
 }
 
+/// How this profile starts playback.
+#[derive(Clone, Copy, Debug, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamSelection {
+    /// Resolve the highest-ranked option immediately.
+    #[default]
+    AutoBest,
+    /// Show available options first.
+    AlwaysChoose,
+}
+
 /// Profile record managed by core (1 User -> 1-to-N Profiles).
 #[derive(Debug, Clone)]
 pub struct ProfileRecord {
@@ -133,6 +144,8 @@ pub struct ProfileRecord {
     pub auto_skip_outro: bool,
     /// Prefer original audio track.
     pub prefer_original_audio: bool,
+    /// How to select a stream for this profile.
+    pub stream_selection_mode: StreamSelection,
     /// Explicit playback sharing destination selected by this profile's owner.
     pub presence_plugin_id: Option<String>,
     /// Linked external trackers summary (tokens are never exposed).
@@ -259,6 +272,8 @@ pub(crate) struct PlaybackPrefsJson {
     pub auto_skip_outro: bool,
     #[serde(default)]
     pub prefer_original_audio: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub stream_selection_mode: Option<StreamSelection>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub presence_plugin_id: Option<String>,
 }

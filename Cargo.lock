@@ -2462,7 +2462,7 @@ dependencies = [
 [[package]]
 name = "suyori-contracts"
 version = "0.1.0"
-source = "git+https://github.com/suyori-project/sdk-rust?rev=df54ad80fbcccd8d5822c88670abd6800d824b43#df54ad80fbcccd8d5822c88670abd6800d824b43"
+source = "git+https://github.com/suyori-project/sdk-rust?rev=f2deb85345679ed53352d5b0cf6e57e44abe9209#f2deb85345679ed53352d5b0cf6e57e44abe9209"
 dependencies = [
  "buffa",
  "buffa-types",
@@ -2503,7 +2503,7 @@ dependencies = [
 [[package]]
 name = "suyori-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/suyori-project/sdk-rust?rev=df54ad80fbcccd8d5822c88670abd6800d824b43#df54ad80fbcccd8d5822c88670abd6800d824b43"
+source = "git+https://github.com/suyori-project/sdk-rust?rev=f2deb85345679ed53352d5b0cf6e57e44abe9209#f2deb85345679ed53352d5b0cf6e57e44abe9209"
 dependencies = [
  "axum",
  "buffa",
@@ -2527,6 +2527,7 @@ dependencies = [
  "aes-gcm",
  "axum",
  "base64 0.22.1",
+ "futures-util",
  "hex",
  "http",
  "prometheus-client",

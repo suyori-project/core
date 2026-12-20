@@ -111,6 +111,7 @@ fn profile_from_row(row: &sqlx::postgres::PgRow) -> Result<ProfileRecord, String
         auto_skip_intro: prefs.auto_skip_intro,
         auto_skip_outro: prefs.auto_skip_outro,
         prefer_original_audio: prefs.prefer_original_audio,
+        stream_selection_mode: prefs.stream_selection_mode.unwrap_or_default(),
         presence_plugin_id: prefs.presence_plugin_id.filter(|id| !id.is_empty()),
         tracker_links: Vec::new(),
     })
@@ -134,6 +135,7 @@ impl ProfileRecord {
             auto_skip_intro: false,
             auto_skip_outro: false,
             prefer_original_audio: true,
+            stream_selection_mode: Default::default(),
             presence_plugin_id: None,
             tracker_links: Vec::new(),
         }
@@ -146,6 +148,7 @@ impl ProfileRecord {
             auto_skip_intro: self.auto_skip_intro,
             auto_skip_outro: self.auto_skip_outro,
             prefer_original_audio: self.prefer_original_audio,
+            stream_selection_mode: Some(self.stream_selection_mode),
             presence_plugin_id: self.presence_plugin_id.clone(),
         }
     }
@@ -175,6 +178,9 @@ impl ProfileChange {
             current.auto_skip_intro = p.auto_skip_intro;
             current.auto_skip_outro = p.auto_skip_outro;
             current.prefer_original_audio = p.prefer_original_audio;
+            if let Some(mode) = p.stream_selection_mode {
+                current.stream_selection_mode = mode;
+            }
             // Older clients omit this optional field. Only an explicit empty
             // selection turns sharing off during a preference replacement.
             if let Some(id) = p.presence_plugin_id {

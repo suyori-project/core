@@ -1,6 +1,9 @@
 //! Test-only wire peer for indexer/source behavior that the public HTTP source
 //! does not provide. Launched as a separate process by tests/container/features.py.
 
+#[path = "playback_plugins/discovery.rs"]
+mod discovery;
+
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::PathBuf;
@@ -29,6 +32,11 @@ impl Catalog {
     }
 
     fn capture(&self, candidate: &ReleaseCandidate, payload: &[u8]) {
+        if self.mode() == "parallel" {
+            discovery::verify(std::slice::from_ref(candidate));
+            assert!(payload.is_empty());
+            return;
+        }
         if self.mode() != "releases" {
             assert_eq!(candidate.candidate_id, PRIMARY);
             return;
@@ -94,6 +102,9 @@ impl IndexerPluginService for Catalog {
         req: ServiceRequest<'_, SearchByIdsRequest>,
     ) -> ServiceResult<impl Encodable<SearchByIdsResponse> + Send + use<'a>> {
         let n = req.to_owned_message().episode.episode_number;
+        if self.mode() == "parallel" {
+            return Ok(Response::new(discovery::search(self).await));
+        }
         self.log(&format!("search {n}"));
         let color = if self.mode() == "hdr" {
             "HEVC HDR10"
@@ -167,6 +178,9 @@ impl SourcePluginService for Catalog {
     ) -> ServiceResult<impl Encodable<CheckAvailabilityResponse> + Send + use<'a>> {
         let req = request.to_owned_message();
         let n = req.episode.episode_number;
+        if self.mode() == "parallel" {
+            return Ok(Response::new(discovery::availability(self, req).await));
+        }
         self.log(&format!("availability {n}"));
         let state = if n == 2 && self.mode() == "uncached" {
             AvailabilityState::AVAILABILITY_STATE_UNCACHED_DOWNLOAD_REQUIRED
@@ -299,14 +313,32 @@ async fn serve_test_catalog() {
         origin,
         manifest,
     };
+    if dir.join("parallel").exists() {
+        let mut peers = tokio::task::JoinSet::new();
+        for id in ["alpha", "bravo", "slow", "source", "analyst"] {
+            let mut peer = service.clone();
+            peer.manifest.id = id.into();
+            peers.spawn(serve(peer, id));
+        }
+        while let Some(done) = peers.join_next().await {
+            done.unwrap();
+        }
+    } else {
+        serve(service, "address").await;
+    }
+}
+
+async fn serve(service: Catalog, address: &str) {
+    let dir = service.dir.clone();
     let handler = Arc::new(service.clone());
     let bound = PluginServer::with_lifecycle(service)
         .register(|router| IndexerPluginServiceExt::register(handler.clone(), router))
-        .register(|router| SourcePluginServiceExt::register(handler, router))
+        .register(|router| SourcePluginServiceExt::register(handler.clone(), router))
+        .register(|router| ReleaseIntelligencePluginServiceExt::register(handler, router))
         .bind("127.0.0.1:0".parse().unwrap())
         .await
         .unwrap();
-    fs::write(dir.join("address"), bound.local_addr().to_string()).unwrap();
+    fs::write(dir.join(address), bound.local_addr().to_string()).unwrap();
     bound
         .serve_until(async move {
             while !dir.join("stop").exists() {

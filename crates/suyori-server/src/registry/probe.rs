@@ -16,6 +16,7 @@ impl PluginRegistry {
     pub async fn probe_plugin(&self, plugin_id: &str) -> Result<(), PluginCallError> {
         self.recorded_call(
             plugin_id,
+            None,
             |cfg| async move {
                 let http = Self::http_client_for(&cfg)?;
                 let client = PluginServiceClient::new(http, cfg);

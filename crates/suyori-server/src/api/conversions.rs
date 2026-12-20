@@ -12,7 +12,7 @@ use suyori_contracts::buffa::{EnumValue, MessageField};
 use suyori_contracts::buffa_types::google::protobuf::Timestamp;
 use suyori_contracts::suyori::api::v1::{
     LibraryEntry as ProtoLibraryEntry, PlaybackPreferences, Profile as ProtoProfile,
-    SyncConflict as ProtoSyncConflict, TrackerLinkSummary, UserAccount,
+    StreamSelectionMode, SyncConflict as ProtoSyncConflict, TrackerLinkSummary, UserAccount,
     WatchTogetherRoom as ProtoWatchTogetherRoom,
 };
 use suyori_contracts::suyori::common::v1::{
@@ -29,7 +29,7 @@ use uuid::Uuid;
 use crate::ops::{to_proto_delivery_mode, to_proto_domain};
 use crate::registry::chrono_to_proto_ts;
 use crate::state::CoreState;
-use crate::store::{OpenSyncConflict, ProfileRecord};
+use crate::store::{OpenSyncConflict, ProfileRecord, StreamSelection};
 
 pub(crate) fn user_to_proto(
     state: &CoreState,
@@ -113,6 +113,17 @@ pub(crate) fn profile_to_proto(state: &CoreState, rec: &ProfileRecord) -> ProtoP
             auto_skip_intro: rec.auto_skip_intro,
             auto_skip_outro: rec.auto_skip_outro,
             prefer_original_audio: rec.prefer_original_audio,
+            stream_selection_mode: Some(
+                match rec.stream_selection_mode {
+                    StreamSelection::AutoBest => {
+                        StreamSelectionMode::STREAM_SELECTION_MODE_AUTO_BEST
+                    }
+                    StreamSelection::AlwaysChoose => {
+                        StreamSelectionMode::STREAM_SELECTION_MODE_ALWAYS_CHOOSE
+                    }
+                }
+                .into(),
+            ),
             presence_plugin_id: rec.presence_plugin_id.clone(),
             ..Default::default()
         }),

@@ -16,7 +16,7 @@ use time::OffsetDateTime;
 use uuid::Uuid;
 
 /// Source availability state mirrored from `suyori.plugin.v1.AvailabilityState`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum CandidateAvailabilityState {
     /// Immediately cached and ready for instant direct stream/redirect.
     InstantCached,
@@ -29,7 +29,7 @@ pub enum CandidateAvailabilityState {
 }
 
 /// Candidate input for declarative guardrail filtering and ranking.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct CandidateInput {
     /// Unique candidate ID.
     pub candidate_id: String,
@@ -46,7 +46,7 @@ pub struct CandidateInput {
 }
 
 /// Advisory signal contributed by a `release_intelligence` plugin.
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IntelSignal {
     /// Originating rule pack. Independent analyst signals have no pack.
     pub pack_id: Option<String>,

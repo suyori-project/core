@@ -12,7 +12,8 @@ use suyori_contracts::connectrpc::{
     ConnectError, Encodable, RequestContext, Response, ServiceRequest, ServiceResult,
 };
 use suyori_contracts::suyori::api::v1::{
-    GetMediaRequest, GetMediaResponse, MediaService, SearchMediaRequest, SearchMediaResponse,
+    GetAiringScheduleRequest, GetAiringScheduleResponse, GetMediaRequest, GetMediaResponse,
+    MediaService, SearchMediaRequest, SearchMediaResponse,
 };
 use uuid::Uuid;
 
@@ -33,6 +34,16 @@ impl MediaServiceImpl {
 }
 
 impl MediaService for MediaServiceImpl {
+    async fn get_airing_schedule<'a>(
+        &'a self,
+        _: RequestContext,
+        _: ServiceRequest<'_, GetAiringScheduleRequest>,
+    ) -> ServiceResult<impl Encodable<GetAiringScheduleResponse> + Send + use<'a>> {
+        Err::<Response<GetAiringScheduleResponse>, _>(ConnectError::unimplemented(
+            "airing schedule is unavailable",
+        ))
+    }
+
     async fn get_media<'a>(
         &'a self,
         ctx: RequestContext,

@@ -253,12 +253,25 @@ impl PluginRegistry {
     where
         F: Future<Output = Result<T, String>>,
     {
-        self.recorded_call(plugin_id, op, |_, _| true).await
+        self.recorded_call(plugin_id, None, op, |_, _| true).await
+    }
+
+    pub(crate) async fn search_guarded<F, T>(
+        &self,
+        plugin_id: &str,
+        budget: Option<u64>,
+        op: impl FnOnce(ClientConfig) -> F,
+    ) -> Result<T, PluginCallError>
+    where
+        F: Future<Output = Result<T, String>>,
+    {
+        self.recorded_call(plugin_id, budget, op, |_, _| true).await
     }
 
     async fn recorded_call<F, T>(
         &self,
         plugin_id: &str,
+        budget: Option<u64>,
         op: impl FnOnce(ClientConfig) -> F,
         record: impl FnOnce(&T, &mut PluginRuntimeState) -> bool,
     ) -> Result<T, PluginCallError>
@@ -281,7 +294,11 @@ impl PluginRegistry {
             .map_err(|_| PluginCallError::BulkheadSaturated(plugin_id.to_string()))?;
 
         let cfg = entry.client_config()?;
-        let timeout_ms = entry.config.timeout_ms.max(100);
+        let timeout_ms = entry
+            .config
+            .timeout_ms
+            .max(100)
+            .min(budget.unwrap_or(u64::MAX));
         self.metrics.plugin_requests_total.inc();
 
         let result = match tokio::time::timeout(Duration::from_millis(timeout_ms), op(cfg)).await {

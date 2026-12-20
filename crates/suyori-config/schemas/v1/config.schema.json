@@ -418,6 +418,26 @@
             "type": "integer",
             "minimum": 0
           },
+          "discovery_cache_ttl_seconds": {
+            "type": "integer",
+            "minimum": 0,
+            "maximum": 3600,
+            "default": 180,
+            "description": "Lifetime of policy-scoped discovery results. Zero disables reuse. Never cache session handles or owner-specific acquisition progress."
+          },
+          "indexer_budgets": {
+            "type": "object",
+            "description": "Optional search deadlines by configured indexer ID. Use the shorter of this timeout and the plugin timeout. Omitted indexers keep their plugin timeout.",
+            "propertyNames": { "$ref": "#/$defs/identifier" },
+            "additionalProperties": {
+              "type": "object",
+              "additionalProperties": false,
+              "required": ["timeout_ms"],
+              "properties": {
+                "timeout_ms": { "type": "integer", "minimum": 100, "maximum": 120000 }
+              }
+            }
+          },
           "allowed_protocols": {
             "type": "array",
             "items": {

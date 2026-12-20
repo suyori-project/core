@@ -50,6 +50,7 @@ jobs:
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/activity.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/notifications.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/features.py
+          "$RUNNER_TEMP/core-tests/bin/python" tests/container/options.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/runtime.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/discovery.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/multi.py

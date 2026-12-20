@@ -15,7 +15,7 @@ use suyori_contracts::suyori::api::v1::{
     UpdatePlaybackPreferencesRequest, UpdatePlaybackPreferencesResponse, UpdateProfileRequest,
     UpdateProfileResponse,
 };
-use suyori_contracts::suyori::api::v1::{PlaybackPreferences, Profile};
+use suyori_contracts::suyori::api::v1::{PlaybackPreferences, Profile, StreamSelectionMode};
 use suyori_infra::PresenceStore;
 use uuid::Uuid;
 
@@ -24,7 +24,7 @@ use crate::auth_ctx::{require_caller, require_owned_profile};
 use crate::runtime::presence::{BindingCheck, bindings};
 use crate::state::CoreState;
 use crate::store::{
-    PlaybackPrefsJson, ProfileRecord,
+    PlaybackPrefsJson, ProfileRecord, StreamSelection,
     profiles_pg::{ProfileChange, Removal},
 };
 
@@ -40,15 +40,33 @@ fn name(raw: String) -> Result<String, ConnectError> {
     Ok(trimmed.to_owned())
 }
 
-fn preferences(p: PlaybackPreferences) -> PlaybackPrefsJson {
-    PlaybackPrefsJson {
+fn preferences(p: PlaybackPreferences) -> Result<PlaybackPrefsJson, ConnectError> {
+    let stream_selection_mode = match p.stream_selection_mode {
+        None => None,
+        Some(value) => match value.as_known() {
+            Some(StreamSelectionMode::STREAM_SELECTION_MODE_UNSPECIFIED) => None,
+            Some(StreamSelectionMode::STREAM_SELECTION_MODE_AUTO_BEST) => {
+                Some(StreamSelection::AutoBest)
+            }
+            Some(StreamSelectionMode::STREAM_SELECTION_MODE_ALWAYS_CHOOSE) => {
+                Some(StreamSelection::AlwaysChoose)
+            }
+            None => {
+                return Err(ConnectError::invalid_argument(
+                    "unknown stream selection mode",
+                ));
+            }
+        },
+    };
+    Ok(PlaybackPrefsJson {
+        stream_selection_mode,
         preferred_audio_languages: p.preferred_audio_languages,
         preferred_subtitle_languages: p.preferred_subtitle_languages,
         auto_skip_intro: p.auto_skip_intro,
         auto_skip_outro: p.auto_skip_outro,
         prefer_original_audio: p.prefer_original_audio,
         presence_plugin_id: p.presence_plugin_id,
-    }
+    })
 }
 
 pub(super) fn profile_cap(
@@ -170,7 +188,11 @@ impl ProfileService for ProfileServiceImpl {
                     make_default: req.make_default,
                     default_domain: req.default_domain.map(proto_domain_to_domain),
                     expected_presence: None,
-                    preferences: req.playback_preferences.into_option().map(preferences),
+                    preferences: req
+                        .playback_preferences
+                        .into_option()
+                        .map(preferences)
+                        .transpose()?,
                 },
             )
             .await?;
@@ -293,7 +315,7 @@ impl ProfileService for ProfileServiceImpl {
                 caller.user_id,
                 &req.profile_id,
                 ProfileChange {
-                    preferences: req.preferences.into_option().map(preferences),
+                    preferences: req.preferences.into_option().map(preferences).transpose()?,
                     ..Default::default()
                 },
             )

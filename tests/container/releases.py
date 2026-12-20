@@ -139,12 +139,13 @@ prewarm_threshold_percent: 90
              VALUES ('{episode}','{show}','regular',1,5);
         """)
 
-    def select(self, domain, actor=0, preferred=None):
+    def select(self, domain, actor=0, preferred=None, *, refresh=False):
         _, profile, access = self.actors[actor]
         media, episode = self.refs[domain]
         body = {
             "profileId": profile,
             "canonicalMediaId": media,
+            "bypassDiscoveryCache": refresh,
             "client": {
                 **CLIENT,
                 "maxHeight": 2160,
@@ -276,13 +277,13 @@ def check_hint(stack):
 def check_recovery(stack):
     fixture = stack.indexes
     fixture.offline("prowlarr")
-    reduced = stack.select("movie")
+    reduced = stack.select("movie", refresh=True)
     assert len(reduced["alternativeOptions"]) == 4
     stack.stop(reduced)
     fixture.offline("prowlarr", False)
     run(ENGINE, "restart", "-t", "3", stack.containers["runner"])
     wait_for(lambda: get(f"http://{stack.runner}/healthz")[0] == 200)
-    restored = stack.select("movie")
+    restored = stack.select("movie", refresh=True)
     assert len(restored["alternativeOptions"]) == 8
     stack.stop(restored)
     fixture.assert_clean()
