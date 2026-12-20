@@ -191,3 +191,64 @@ fn mixed_hdr_signals_never_invent_a_fallback() {
         "dolby_vision"
     );
 }
+
+#[test]
+fn cour_and_part_labels_cannot_reduce_a_single_episodes_size() {
+    use suyori_config::{DeliveryPolicyConfig, RankingProfileConfig};
+    use suyori_domain::playback::{
+        CandidateAvailabilityState, CandidateInput, ClientProfile, rank_candidates,
+    };
+    let policy = RankingProfileConfig {
+        max_episode_size_bytes: Some(2_000_000_000),
+        ..Default::default()
+    };
+    let context = EpisodeContext {
+        regular_count: Some(24),
+        runtime_seconds: Some(2_000),
+        ..Default::default()
+    };
+    for (title, pack) in [
+        ("Show.Cour.2.E01v3.10bit.mkv", false),
+        ("Series Part 2 - 17v2 [1080p]", false),
+        ("Show Cour 2 - 17", false),
+        ("Show Season 2 - 17", false),
+        ("Show Cour 2 - 13-24", true),
+        ("Series Part 2 - 01-12", true),
+        ("Show Cour 2 Complete", true),
+    ] {
+        let mut parsed = parse_release_title(title);
+        parsed.estimate(12_000_000_000, context);
+        assert_eq!(parsed.is_season_pack, Some(pack), "{title}");
+        if !pack {
+            assert_eq!(parsed.episode_count, None, "{title}");
+            assert_eq!(
+                parsed.per_episode_size_bytes,
+                Some(12_000_000_000),
+                "{title}"
+            );
+        }
+        let candidate = CandidateInput {
+            candidate_id: "item".into(),
+            title: title.into(),
+            protocol: "http_direct".into(),
+            size_bytes: 12_000_000_000,
+            availability: CandidateAvailabilityState::InstantCached,
+            source_plugin_id: "source".into(),
+            parsed: Some(parsed),
+        };
+        let (accepted, trace) = rank_candidates(
+            &[candidate],
+            &[],
+            &policy,
+            &ClientProfile::default(),
+            &DeliveryPolicyConfig::default(),
+        );
+        assert_eq!(accepted.len(), usize::from(pack), "{title}");
+        if !pack {
+            assert!(
+                trace[0].reason.contains("max_episode_size_bytes"),
+                "{title}"
+            );
+        }
+    }
+}

@@ -232,7 +232,10 @@ def check_ranking(stack):
     client = {**CLIENT, "platform": "cinema", "hdrProfiles": ["HDR_PROFILE_HDR10", "HDR_PROFILE_SDR"]}
     listing = rpc(stack.a, LIST, stack.request(2, client=client), access)
     options = listing["options"]
-    assert len(options) == 6
+    assert len(options) == 7
+    cour = next(o for o in options if "Cour" in o["releaseTitle"])
+    assert cour["isSeasonPack"] and int(cour["sizeBytes"]) == 24_000_000_000
+    assert int(cour["perEpisodeSizeBytes"]) == 2_000_000_000
     pack, single = options[:2]
     assert [pack["releaseGroup"], single["releaseGroup"]] == ["Orbit", "Pine"]
     assert pack["totalScore"] > single["totalScore"]
@@ -253,12 +256,13 @@ def check_ranking(stack):
 
     body = stack.request(2, client={**client, "platform": "television"})
     narrowed = rpc(stack.b, LIST, body, access)
-    assert [o["optionId"] for o in narrowed["options"]] == [pack["optionId"], single["optionId"]]
+    assert [o["optionId"] for o in narrowed["options"]] == [pack["optionId"], single["optionId"], cour["optionId"]]
     reasons = [d["reason"] for d in narrowed["trace"]["decisions"] if d["outcome"] == "rejected"]
     for field in ["min_episode_size_bytes", "max_episode_size_bytes", "min_bitrate_kbps", "max_bitrate_kbps",
                   "max_size_bytes", "blocked_groups", "cam", "ts", "hardsub", "dv_only", "truehd", "dts_hd"]:
         assert any(field in reason for reason in reasons), (field, reasons)
     assert sum("rejects cam" in reason for reason in reasons) == 2
+    assert sum("above max_episode_size_bytes" in reason for reason in reasons) == 4
     rpc(stack.a, RESOLVE, {**body, "preferredOptionId": reported["optionId"]}, access, "not_found")
     assert stack.sql("SELECT count(*) FROM playback_traces WHERE decisions_json::text LIKE '%dv_only%'") == "1"
     assert stack.sql("SELECT count(*) FROM playback_sessions") == "0"

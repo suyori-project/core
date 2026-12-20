@@ -31,6 +31,10 @@ pub(super) fn search(peer: &Catalog) -> SearchByIdsResponse {
                 "[Pine] Test Pattern E01 1080p WEB-DL HEVC 10bit DV P8.1 AAC 2.0 ENG Audio FRA Subs.mp4",
                 2_000_000_000,
             ),
+            item("cour", "Show.Cour.2.E01v3.10bit.mkv", 40_000_000_000),
+            item("part", "Series Part 2 - 17v2 [1080p]", 32_000_000_000),
+            item("ordinal", "Show Cour 2 - 17", 32_000_000_000),
+            item("range", "Show Cour 2 - 13-24 [1080p]", 24_000_000_000),
             file("dv", "AAC DV P5"),
             file("dts", "DTS-HD MA 5.1"),
             file("lossless", "TrueHD 7.1"),
@@ -94,6 +98,18 @@ pub(super) fn verify(items: &[ReleaseCandidate]) {
     );
     assert!(pack.tags.iter().any(|s| s == "dv_hdr10"));
     assert!(find("huge").is_none());
+    for id in ["cour", "part", "ordinal"] {
+        let Some(single) = find(id) else {
+            panic!("missing single episode")
+        };
+        assert_eq!(single.is_season_pack, Some(false));
+        assert_eq!(single.per_episode_size_bytes, Some(single.size_bytes));
+    }
+    let Some(range) = find("range") else {
+        panic!("missing cour range")
+    };
+    assert_eq!(range.is_season_pack, Some(true));
+    assert_eq!(range.per_episode_size_bytes, Some(2_000_000_000));
     let Some(reported) = find("reported") else {
         panic!("missing typed metadata")
     };

@@ -101,23 +101,27 @@ pub(super) fn parse(title: &str, release: &mut ParsedRelease) {
         .and_then(|m| m[1].parse().ok());
     release.multi_season = has!(
         title,
-        r"\bs(?:easons?[ ._-]*)?\d{1,3}\s*(?:[-~+&]|to)\s*s?\d{1,3}\b|\bcomplete[ ._-]+series\b"
+        r"\b(?:s(?:easons?[ .-]*)?\d{1,3}\s*(?:[-~+&]|to)\s*s(?:eason[ .-]*)?\d{1,3}|seasons[ .-]*\d{1,3}\s*(?:[-~+&]|to)\s*\d{1,3}|s\d{1,3}[-~]\d{1,3}|complete[ .-]+series)\b"
     );
     if !release.multi_season {
-        release.episode_count = range(title);
+        // Part, cour and season ordinals are not episode numbers. Remove
+        // them before matching ranges so "Part 2 - 13-24" retains 13-24.
+        let body =
+            pattern!(r"\b(?:part|pt|cour|season|vol(?:ume)?)[ .-]*\d{1,3}\b(?:[ .]*[-–—][ .]*)?")
+                .map(|re| re.replace_all(title, " "))
+                .unwrap_or_else(|| title.into());
+        release.episode_count = range(&body);
     }
     let episode = has!(
         title,
-        r"\b(?:s[0-9]{1,3})?e(?:p(?:isode)?)?[ ._-]*[0-9]{1,4}(?:v\d+)?\b|\b[0-9]{1,2}x[0-9]{1,3}\b| - [0-9]{1,4}(?:v\d+)?\b"
+        r"\b(?:s[0-9]{1,3})?e(?:p(?:isode)?)?[ ._-]*[0-9]{1,4}(?:v\d+)?\b|\b[0-9]{1,2}x[0-9]{1,3}\b|(?:[ .]|\b(?:part|pt|cour|season|vol(?:ume)?)[ .-]*\d{1,3})[ .]*[-–—][ .]*[0-9]{1,4}(?:v\d+)?\b"
     );
-    if release.episode_count.is_some()
-        || release.multi_season
+    let collection = release.season.is_some()
         || has!(
             title,
-            r"\b(?:complete|batch|season[ ._-]*pack|box[ ._-]*set|full[ ._-]*season|cour[ ._-]*[0-9])\b"
-        )
-        || release.season.is_some() && !episode
-    {
+            r"\b(?:complete|batch|season[ .-]*pack|box[ .-]*set|full[ .-]*season|cour[ .-]*[0-9]+)\b"
+        );
+    if release.episode_count.is_some() || release.multi_season || !episode && collection {
         release.is_season_pack = Some(true);
     } else if episode || has!(title, r"\b(?:movie|film|ova|oad)\b") {
         release.is_season_pack = Some(false);
