@@ -9,8 +9,8 @@ use suyori_contracts::suyori::common::v1::{
     ClientCapabilities, DeliveryMode as WireMode, HdrProfile,
 };
 use suyori_contracts::suyori::plugin::v1::{
-    MediaStreamDescriptor, PlaybackTransformPluginServiceClient, StartTransformSessionRequest,
-    StartTransformSessionResponse, TransformPolicyLimits,
+    MediaStreamDescriptor, StartTransformSessionRequest, StartTransformSessionResponse,
+    TransformPolicyLimits,
 };
 use suyori_domain::playback::{
     ClientProfile, DeliveryMode, FallbackDecisionRecord, FallbackTraceRecord, StreamSpec,
@@ -20,10 +20,9 @@ use time::OffsetDateTime;
 pub(super) use worker::{Worker, capabilities};
 
 use crate::ops::to_proto_delivery_mode;
-use crate::registry::PluginRegistry;
 use crate::state::CoreState;
-use crate::store::playback_pg::{Handle, Resources};
 
+use super::cleanup::PendingPlayback;
 use super::helpers::{normalize_container, valid_url};
 
 pub(super) struct Delivery<'a> {
@@ -54,7 +53,7 @@ impl Delivery<'_> {
     pub async fn deliver(
         &self,
         source: &MediaStreamDescriptor,
-        resources: &mut Resources,
+        pending: &mut PendingPlayback,
         decisions: &mut Vec<FallbackDecisionRecord>,
     ) -> Result<
         (
@@ -130,31 +129,10 @@ impl Delivery<'_> {
                 limits: Some(limits.clone()).into(),
                 ..Default::default()
             };
-            let opened = self
-                .state
-                .plugins
-                .execute_guarded(plugin, |cfg| async move {
-                    let client = PlaybackTransformPluginServiceClient::new(
-                        PluginRegistry::http_client_for(&cfg)?,
-                        cfg,
-                    );
-                    let response = client
-                        .start_transform_session(request)
-                        .await
-                        .map_err(|_| "transform start failed".to_string())?;
-                    Ok(response.into_view().to_owned_message())
-                })
-                .await;
-            let Ok(response) = opened else {
+            let Some(response) = pending.start_transform(plugin, request).await else {
                 decisions.push(reject("transform startup failed"));
                 continue;
             };
-            if !response.transform_session_id.trim().is_empty() {
-                resources.transform = Some(Handle {
-                    plugin: plugin.clone(),
-                    id: response.transform_session_id.clone(),
-                });
-            }
             let Some((stream, mode)) = validated(&response, &limits, source, self.client) else {
                 decisions.push(reject("invalid transform output"));
                 return Err("worker did not return a policy-compliant output".into());

@@ -156,10 +156,7 @@ impl Attempt<'_> {
                     plugin: &plugin,
                     release: &chosen.parsed,
                 };
-                match delivery
-                    .deliver(&source, &mut pending.resources, decisions)
-                    .await
-                {
+                match delivery.deliver(&source, pending, decisions).await {
                     Ok((stream, trace, mut response)) => {
                         if matches!(
                             trace.selected_mode,

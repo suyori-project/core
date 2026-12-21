@@ -8,7 +8,7 @@ from http.server import ThreadingHTTPServer
 
 from assets import revoked
 from expiry import active
-from inspection_faults import faults, relay
+from inspection_faults import cancelled_transform, faults, relay
 from inspection_media import decode, inspect, make_files, sheet_urls
 from run import Providers
 from stack import ENGINE, Stack, get, rpc, run, wait_for
@@ -275,6 +275,7 @@ def main():
             exclusions(stack)
             availability(stack, target)
             faults(stack, server)
+            cancelled_transform(stack, server)
     finally:
         providers.shutdown()
         providers.server_close()
