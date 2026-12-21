@@ -7,6 +7,7 @@ from pathlib import Path
 
 from linking import Accounts, upstreams
 from multi import MAL, conflicts
+from playback import worker_health
 from stack import ENGINE, RUNNER, get, port, rpc, run, wait_for, write
 
 PYTHON = (
@@ -203,8 +204,28 @@ def check(stack, provider, receiver):
     assert queue(stack, event) == receipts(event, 204)
     print("Three contested fields produced one signed, content-free review notification")
 
-    run(ENGINE, "stop", "-t", "1", stack.containers["runner"])
     event = "plugin.health_degraded"
+    worker = "AND payload_json->>'source_plugin_id'='worker_ffmpeg'"
+    assert worker_health(stack, "HEALTHY")
+    # A paused worker accepts connections but cannot answer. Its normal
+    # conversion timeout is two minutes, much longer than the observation.
+    run(ENGINE, "pause", stack.containers["worker"])
+    try:
+        wait_for(lambda: worker_health(stack, "UNHEALTHY"), timeout=20)
+        wait_for(lambda: len(queue(stack, event, worker + " AND completed_at IS NOT NULL")) == 1)
+    finally:
+        run(ENGINE, "unpause", stack.containers["worker"])
+    wait_for(lambda: worker_health(stack, "HEALTHY"), timeout=20)
+    wait_for(
+        lambda: (
+            stack.sql("SELECT count(*) FROM notification_incidents WHERE plugin_id='worker_ffmpeg'") == "0"
+        )
+    )
+    [alert] = queue(stack, event, worker)
+    assert receipts(event, 204).count(alert) == 1
+    print("Both replicas detected a stalled worker, delivered one signed alert and observed recovery")
+
+    run(ENGINE, "stop", "-t", "1", stack.containers["runner"])
     storage = "AND payload_json->>'source_plugin_id'='storage_local'"
     wait_for(lambda: len(queue(stack, event, storage + " AND completed_at IS NOT NULL")) == 1)
     [alert] = queue(stack, event, storage)

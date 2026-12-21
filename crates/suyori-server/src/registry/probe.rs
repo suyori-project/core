@@ -6,9 +6,26 @@ use suyori_contracts::suyori::common::v1::HealthState;
 use suyori_contracts::suyori::plugin::v1::{
     GetManifestRequest, GetRateLimitStatusRequest, HealthCheckRequest, PluginServiceClient,
 };
-use time::OffsetDateTime;
 
-use super::{PluginCallError, PluginRegistry};
+use super::calls::CallKind;
+use super::{PluginCallError, PluginEntry, PluginRegistry};
+
+impl PluginEntry {
+    fn dedicated_worker(&self) -> bool {
+        matches!(self.config.categories.as_slice(), [category] if category.eq_ignore_ascii_case("playback_transform"))
+    }
+
+    pub(crate) fn probe_timeout_ms(&self) -> u64 {
+        // A conversion can take minutes. Bound its health check to less
+        // than one polling interval even when the process stops responding.
+        let configured = self.config.timeout_ms.max(100);
+        if self.dedicated_worker() {
+            configured.min(4_000)
+        } else {
+            configured
+        }
+    }
+}
 
 impl PluginRegistry {
     /// Probe a plugin's manifest, health and rate limits under its normal
@@ -16,8 +33,7 @@ impl PluginRegistry {
     pub async fn probe_plugin(&self, plugin_id: &str) -> Result<(), PluginCallError> {
         self.recorded_call(
             plugin_id,
-            None,
-            None,
+            CallKind::Probe,
             |cfg| async move {
                 let http = Self::http_client_for(&cfg)?;
                 let client = PluginServiceClient::new(http, cfg);
@@ -53,7 +69,6 @@ impl PluginRegistry {
                 rt.manifest = Some(manifest.clone());
                 rt.health = *state;
                 rt.rate_limits = limits.clone();
-                rt.last_checked_at = Some(OffsetDateTime::now_utc());
                 if *state != HealthState::HEALTH_STATE_HEALTHY {
                     rt.last_error = "plugin reported degraded or unhealthy status".to_owned();
                     false
@@ -76,13 +91,15 @@ impl PluginRegistry {
         }
     }
 
-    pub(crate) async fn recheck_unhealthy(&self, id: &str) {
+    /// Each replica needs fresh worker health even without playback traffic.
+    /// Leave healthy provider endpoints on their coordinated polling schedule.
+    pub(crate) async fn refresh_local_health(&self, id: &str) {
         let Ok(entry) = self.get(id) else {
             return;
         };
         let due = {
             let rt = entry.runtime.read().await;
-            rt.health != HealthState::HEALTH_STATE_HEALTHY
+            (entry.dedicated_worker() || rt.health != HealthState::HEALTH_STATE_HEALTHY)
                 && rt.breaker.allow_request(Instant::now())
         };
         if due {

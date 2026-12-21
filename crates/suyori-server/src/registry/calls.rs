@@ -14,6 +14,13 @@ pub(crate) enum OptionalFeature {
     GenerateTrickplay,
 }
 
+#[derive(Clone, Copy)]
+pub(super) enum CallKind {
+    Request(Option<u64>),
+    Optional(OptionalFeature, Option<u64>),
+    Probe,
+}
+
 impl PluginRegistry {
     pub(crate) async fn optional_guarded<F, T>(
         &self,
@@ -25,8 +32,13 @@ impl PluginRegistry {
     where
         F: Future<Output = Result<T, String>>,
     {
-        self.recorded_call(plugin_id, budget, Some(feature), op, |_, _| true)
-            .await
+        self.recorded_call(
+            plugin_id,
+            CallKind::Optional(feature, budget),
+            op,
+            |_, _| true,
+        )
+        .await
     }
 
     /// Execute an async RPC against a plugin guarded by circuit breaker, bulkhead, and timeout.
@@ -38,7 +50,7 @@ impl PluginRegistry {
     where
         F: Future<Output = Result<T, String>>,
     {
-        self.recorded_call(plugin_id, None, None, op, |_, _| true)
+        self.recorded_call(plugin_id, CallKind::Request(None), op, |_, _| true)
             .await
     }
 
@@ -51,15 +63,14 @@ impl PluginRegistry {
     where
         F: Future<Output = Result<T, String>>,
     {
-        self.recorded_call(plugin_id, budget, None, op, |_, _| true)
+        self.recorded_call(plugin_id, CallKind::Request(budget), op, |_, _| true)
             .await
     }
 
     pub(super) async fn recorded_call<F, T>(
         &self,
         plugin_id: &str,
-        budget: Option<u64>,
-        feature: Option<OptionalFeature>,
+        kind: CallKind,
         op: impl FnOnce(ClientConfig) -> F,
         record: impl FnOnce(&T, &mut PluginRuntimeState) -> bool,
     ) -> Result<T, PluginCallError>
@@ -67,6 +78,11 @@ impl PluginRegistry {
         F: Future<Output = Result<T, String>>,
     {
         let entry = self.get(plugin_id)?;
+        let (budget, feature) = match kind {
+            CallKind::Request(budget) => (budget, None),
+            CallKind::Optional(feature, budget) => (budget, Some(feature)),
+            CallKind::Probe => (Some(entry.probe_timeout_ms()), None),
+        };
         let now_inst = Instant::now();
         {
             let rt = entry.runtime.read().await;
@@ -101,6 +117,11 @@ impl PluginRegistry {
 
         let mut rt = entry.runtime.write().await;
         rt.total_requests = rt.total_requests.saturating_add(1);
+        // Count completed attempts, including timeouts. A rejected permit
+        // or open breaker never reached the endpoint.
+        if matches!(kind, CallKind::Probe) {
+            rt.last_checked_at = Some(time::OffsetDateTime::now_utc());
+        }
         if let Some(key) = feature {
             // An upstream refusing ranges can reject both the probe and the
             // preview. Neither is evidence about the worker's health. Count

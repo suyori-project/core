@@ -95,14 +95,14 @@ impl Notice {
     }
 }
 
-/// One real probe per endpoint per interval across replicas. The persisted
+/// Just the lease holder publishes incidents across replicas. The persisted
 /// transition and all subscriber events commit together. Never recursively
 /// announce a failing notification endpoint through itself.
 pub(super) async fn observe_health(state: &CoreState, plugin: &str) -> Result<(), &'static str> {
     let mut endpoints = targets(state);
     endpoints.retain(|id| id != plugin);
     if endpoints.is_empty() {
-        state.plugins.recheck_unhealthy(plugin).await;
+        state.plugins.refresh_local_health(plugin).await;
         return Ok(());
     }
     let entry = state.plugins.get(plugin).map_err(|_| "unknown plugin")?;
@@ -110,14 +110,14 @@ pub(super) async fn observe_health(state: &CoreState, plugin: &str) -> Result<()
     let holder = Uuid::now_v7().to_string();
     // A slow probe must not race another replica's newer observation.
     let lease =
-        Duration::from_millis(entry.config.timeout_ms).saturating_add(Duration::from_secs(5));
+        Duration::from_millis(entry.probe_timeout_ms()).saturating_add(Duration::from_secs(5));
     if !state
         .leases
         .try_acquire(&key, &holder, lease)
         .await
         .map_err(|_| "cannot coordinate probes")?
     {
-        state.plugins.recheck_unhealthy(plugin).await;
+        state.plugins.refresh_local_health(plugin).await;
         return Ok(());
     }
     let probe = state.plugins.probe_plugin(plugin).await;
