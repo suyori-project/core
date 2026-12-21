@@ -6,6 +6,7 @@ use suyori_config::{
     LayoutDefinition, ShelfBundle, ShelfDefinition, ShelfPolicy, ShelfSource, SmartViewBundle,
     SmartViewDefinition,
 };
+use suyori_domain::DomainError;
 use suyori_domain::smart_view::{SqlParam, compile_smart_view_sql};
 use uuid::Uuid;
 
@@ -44,26 +45,28 @@ impl LoadedPresentation {
         smart_view_files: &[String],
         shelf_files: &[String],
     ) -> Result<Self, ConfigError> {
-        let read = |name: &str| {
-            let path = base_dir.join(name);
-            std::fs::read_to_string(&path).map_err(|source| ConfigError::Io {
-                path: path.display().to_string(),
+        let read = |field: &'static str, index: usize, name: &str| {
+            std::fs::read_to_string(base_dir.join(name)).map_err(|source| ConfigError::Io {
+                field: format!("presentation.{field}[{index}]"),
                 source,
             })
         };
         let mut loaded = Self::default();
-        for file in catalog_files {
-            for cat in CatalogBundle::from_yaml_str(&read(file)?)?.catalogs {
+        for (index, file) in catalog_files.iter().enumerate() {
+            for cat in CatalogBundle::from_yaml_str(&read("catalog_files", index, file)?)?.catalogs
+            {
                 insert(&mut loaded.catalogs, cat.id.clone(), cat, "catalog")?;
             }
         }
-        for file in smart_view_files {
-            for view in SmartViewBundle::from_yaml_str(&read(file)?)?.views {
+        for (index, file) in smart_view_files.iter().enumerate() {
+            for view in
+                SmartViewBundle::from_yaml_str(&read("smart_view_files", index, file)?)?.views
+            {
                 insert(&mut loaded.smart_views, view.id.clone(), view, "view")?;
             }
         }
-        for file in shelf_files {
-            let bundle = ShelfBundle::from_yaml_str(&read(file)?)?;
+        for (index, file) in shelf_files.iter().enumerate() {
+            let bundle = ShelfBundle::from_yaml_str(&read("shelf_files", index, file)?)?;
             loaded.shelf_policy.allow_profile_overrides &= bundle.policy.allow_profile_overrides;
             loaded
                 .shelf_policy
@@ -84,22 +87,27 @@ impl LoadedPresentation {
 
     fn validate(&self) -> Result<(), ConfigError> {
         for view in self.smart_views.values() {
-            let query = compile_smart_view_sql(view, Uuid::nil(), &self.smart_views)
-                .map_err(|e| InvalidPresentation(format!("view {}: {e}", view.id)))?;
+            let query =
+                compile_smart_view_sql(view, Uuid::nil(), &self.smart_views).map_err(|error| {
+                    match error {
+                        DomainError::CyclicSmartView(_) => {
+                            InvalidPresentation("cyclic SmartView reference".into())
+                        }
+                        _ => InvalidPresentation("invalid SmartView query or reference".into()),
+                    }
+                })?;
             for binding in query.params {
                 if let SqlParam::CatalogIds(id) = binding {
-                    let source = self
-                        .catalogs
-                        .get(&id)
-                        .ok_or_else(|| InvalidPresentation(format!("unknown catalog {id}")))?;
+                    let source = self.catalogs.get(&id).ok_or_else(|| {
+                        InvalidPresentation("unknown SmartView catalog reference".into())
+                    })?;
                     if view.domain != "mixed"
                         && view.base_catalog_ref.as_ref() == Some(&id)
                         && view.domain != source.domain
                     {
-                        return Err(InvalidPresentation(format!(
-                            "catalog {id} has the wrong domain for {}",
-                            view.id
-                        )));
+                        return Err(InvalidPresentation(
+                            "base_catalog_ref has the wrong domain".into(),
+                        ));
                     }
                 }
             }
@@ -111,15 +119,14 @@ impl LoadedPresentation {
                 && view.domain != "mixed"
                 && view.domain != base.domain
             {
-                return Err(InvalidPresentation(format!(
-                    "base view has the wrong domain for {}",
-                    view.id
-                )));
+                return Err(InvalidPresentation(
+                    "base_view_ref has the wrong domain".into(),
+                ));
             }
         }
         for layout in self.layouts.values() {
             let mut before = BTreeSet::new();
-            for shelf in &layout.shelves {
+            for (index, shelf) in layout.shelves.iter().enumerate() {
                 let found = match &shelf.source {
                     ShelfSource::SmartView { smart_view_ref } => {
                         self.smart_views.contains_key(smart_view_ref)
@@ -128,8 +135,7 @@ impl LoadedPresentation {
                 };
                 if !found {
                     return Err(InvalidPresentation(format!(
-                        "unknown source for shelf {}",
-                        shelf.id
+                        "unknown source at shelves[{index}].source"
                     )));
                 }
                 if shelf
@@ -138,12 +144,13 @@ impl LoadedPresentation {
                     .any(|id| !before.contains(id))
                 {
                     return Err(InvalidPresentation(format!(
-                        "shelf {} excludes a shelf that was not rendered earlier",
-                        shelf.id
+                        "shelves[{index}] excludes a shelf that was not rendered earlier"
                     )));
                 }
                 if !before.insert(shelf.id.clone()) {
-                    return Err(InvalidPresentation(format!("duplicate shelf {}", shelf.id)));
+                    return Err(InvalidPresentation(format!(
+                        "duplicate id at shelves[{index}].id"
+                    )));
                 }
             }
         }
@@ -191,10 +198,10 @@ fn insert<T>(
     map: &mut BTreeMap<String, T>,
     id: String,
     value: T,
-    kind: &str,
+    kind: &'static str,
 ) -> Result<(), ConfigError> {
-    if map.insert(id.clone(), value).is_some() {
-        return Err(InvalidPresentation(format!("duplicate {kind} {id}")));
+    if map.insert(id, value).is_some() {
+        return Err(InvalidPresentation(format!("duplicate {kind} identifier")));
     }
     Ok(())
 }
@@ -237,6 +244,21 @@ mod tests {
             "id":"trending","title":"trending","domain":"show","source":{"type":"local_canonical"}
         })).unwrap());
         assert!(pres.validate().is_err());
+    }
+
+    #[test]
+    fn presentation_errors_omit_identifiers_and_compiler_details() {
+        let marker = "rejected_input_marker";
+        let mut child = view(marker, "anime");
+        child["base_view_ref"] = json!(marker);
+        let error = presentation(json!([child])).validate().unwrap_err();
+        assert!(error.to_string().contains("cyclic"));
+        assert!(!format!("{error:?}").contains(marker));
+
+        let mut ids = BTreeMap::from([(marker.to_owned(), ())]);
+        let error = insert(&mut ids, marker.into(), (), "view").unwrap_err();
+        assert!(error.to_string().contains("duplicate view"));
+        assert!(!format!("{error:?}").contains(marker));
     }
 
     #[test]

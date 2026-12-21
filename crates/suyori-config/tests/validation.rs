@@ -233,3 +233,62 @@ ranking_profiles:
     }
     Ok(())
 }
+
+#[test]
+fn diagnostics_identify_rules_without_returning_input() {
+    let marker = "private_test_marker";
+    let cases = [
+        (
+            SAMPLE_CONFIG.replace("file:///run/secrets/security/session-key", marker),
+            "session_signing_key_file",
+        ),
+        (
+            format!(
+                "{SAMPLE_CONFIG}\nranking_profiles:\n  {marker}:\n    preferred_groups: [{marker}, {marker}]"
+            ),
+            "uniqueItems",
+        ),
+        (
+            format!(
+                "{}\n{marker}: true",
+                SAMPLE_CONFIG.replace("kind: ServerConfig", "")
+            ),
+            "missing \"kind\"",
+        ),
+        (
+            format!("{SAMPLE_CONFIG}\n{marker}: true"),
+            "additionalProperties",
+        ),
+        (format!("{SAMPLE_CONFIG}\n{marker}: [unfinished"), "line"),
+        (
+            format!(
+                "{SAMPLE_CONFIG}\nranking_profiles:\n  {marker}:\n    indexer_budgets:\n      {marker}: {{timeout_ms: 500}}"
+            ),
+            "indexer_budgets",
+        ),
+        (
+            format!(
+                "{SAMPLE_CONFIG}\nranking_profiles:\n  {marker}:\n    min_bitrate_kbps: 1234\n    max_bitrate_kbps: 1000"
+            ),
+            "ranking_profiles",
+        ),
+    ];
+    for (input, context) in cases {
+        let error = ServerConfig::from_yaml_str(&input).expect_err("must reject invalid config");
+        assert!(error.to_string().contains(context), "missing {context}");
+        for diagnostic in [error.to_string(), format!("{error:?}")] {
+            assert!(!diagnostic.contains(marker), "echoed input for {context}");
+        }
+        assert!(std::error::Error::source(&error).is_none());
+    }
+}
+
+#[test]
+fn typed_conversion_errors_never_retain_untrusted_values() {
+    let marker = "typed_input_marker";
+    let rejected = serde_json::from_value::<u32>(serde_json::json!(marker)).unwrap_err();
+    let error = ConfigError::from(rejected);
+    assert!(!error.to_string().contains(marker));
+    assert!(!format!("{error:?}").contains(marker));
+    assert!(std::error::Error::source(&error).is_none());
+}
