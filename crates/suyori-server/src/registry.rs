@@ -1,10 +1,12 @@
 //! Resilient out-of-process ConnectRPC plugin registry with per-plugin circuit breakers,
 //! concurrency bulkheads, deadline enforcement, and health/rate-limit tracking (ADR-0001).
 
+mod calls;
 mod probe;
 
+pub(crate) use calls::OptionalFeature;
+
 use std::collections::BTreeMap;
-use std::future::Future;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -107,6 +109,7 @@ struct PluginRuntimeState {
     manifest: Option<PluginManifest>,
     health: HealthState,
     breaker: CircuitBreaker,
+    features: BTreeMap<OptionalFeature, CircuitBreaker>,
     rate_limits: Vec<RateLimitBucket>,
     total_requests: u64,
     total_errors: u64,
@@ -136,6 +139,7 @@ impl PluginEntry {
                 manifest: None,
                 health: HealthState::HEALTH_STATE_UNSPECIFIED,
                 breaker,
+                features: BTreeMap::new(),
                 rate_limits: Vec::new(),
                 total_requests: 0,
                 total_errors: 0,
@@ -242,92 +246,6 @@ impl PluginRegistry {
             })
             .cloned()
             .collect()
-    }
-
-    /// Execute an async RPC against a plugin guarded by circuit breaker, bulkhead, and timeout.
-    pub async fn execute_guarded<F, T>(
-        &self,
-        plugin_id: &str,
-        op: impl FnOnce(ClientConfig) -> F,
-    ) -> Result<T, PluginCallError>
-    where
-        F: Future<Output = Result<T, String>>,
-    {
-        self.recorded_call(plugin_id, None, op, |_, _| true).await
-    }
-
-    pub(crate) async fn search_guarded<F, T>(
-        &self,
-        plugin_id: &str,
-        budget: Option<u64>,
-        op: impl FnOnce(ClientConfig) -> F,
-    ) -> Result<T, PluginCallError>
-    where
-        F: Future<Output = Result<T, String>>,
-    {
-        self.recorded_call(plugin_id, budget, op, |_, _| true).await
-    }
-
-    async fn recorded_call<F, T>(
-        &self,
-        plugin_id: &str,
-        budget: Option<u64>,
-        op: impl FnOnce(ClientConfig) -> F,
-        record: impl FnOnce(&T, &mut PluginRuntimeState) -> bool,
-    ) -> Result<T, PluginCallError>
-    where
-        F: Future<Output = Result<T, String>>,
-    {
-        let entry = self.get(plugin_id)?;
-        let now_inst = Instant::now();
-        {
-            let rt = entry.runtime.read().await;
-            if !rt.breaker.allow_request(now_inst) {
-                return Err(PluginCallError::CircuitOpen(plugin_id.to_string()));
-            }
-        }
-
-        let _permit = entry
-            .bulkhead
-            .clone()
-            .try_acquire_owned()
-            .map_err(|_| PluginCallError::BulkheadSaturated(plugin_id.to_string()))?;
-
-        let cfg = entry.client_config()?;
-        let timeout_ms = entry
-            .config
-            .timeout_ms
-            .max(100)
-            .min(budget.unwrap_or(u64::MAX));
-        self.metrics.plugin_requests_total.inc();
-
-        let result = match tokio::time::timeout(Duration::from_millis(timeout_ms), op(cfg)).await {
-            Ok(Ok(val)) => Ok(val),
-            Ok(Err(msg)) => Err(PluginCallError::Rpc(plugin_id.to_string(), msg)),
-            Err(_) => Err(PluginCallError::TimedOut(plugin_id.to_string(), timeout_ms)),
-        };
-
-        let mut rt = entry.runtime.write().await;
-        rt.total_requests = rt.total_requests.saturating_add(1);
-        let accepted = match &result {
-            Ok(value) => record(value, &mut rt),
-            Err(_) => {
-                rt.last_error = "plugin operation failed".to_owned();
-                rt.health = HealthState::HEALTH_STATE_UNHEALTHY;
-                false
-            }
-        };
-        if accepted {
-            rt.breaker.record_success();
-            if rt.health == HealthState::HEALTH_STATE_HEALTHY {
-                rt.last_error.clear();
-            }
-        } else {
-            self.metrics.plugin_errors_total.inc();
-            rt.total_errors = rt.total_errors.saturating_add(1);
-            rt.breaker.record_failure(Instant::now());
-        }
-        result
     }
 
     /// Collect all plugin statuses for `OpsService.ListPluginStatuses`.

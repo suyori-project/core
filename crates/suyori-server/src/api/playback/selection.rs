@@ -85,6 +85,7 @@ impl Target {
                 &refs,
             )
             .await;
+        super::inspection::hydrate(state, profile, &refs, &policy.ranking, &mut candidates).await;
         let client = options::profile(capabilities);
         let (ranked, mut decisions) = rank_candidates(
             &candidates.inputs,

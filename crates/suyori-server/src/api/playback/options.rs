@@ -66,16 +66,23 @@ pub(super) fn profile(client_proto: &ClientCapabilities) -> ClientProfile {
                 .collect()
         },
         max_height: client_proto.max_height,
+        max_bit_depth: client_proto.max_bit_depth,
+        max_h264_bit_depth: if super::capabilities::web_video(client_proto) {
+            8
+        } else {
+            0
+        },
+        max_audio_channels: client_proto.max_audio_channels,
         supports_direct_redirect: client_proto.supports_direct_redirect,
     }
 }
 
-pub(super) fn choices(
-    ranked: &[RankedCandidate],
+pub(super) fn choices<'a>(
+    ranked: impl IntoIterator<Item = &'a RankedCandidate>,
     candidates: &Candidates,
 ) -> Vec<RankedStreamOption> {
     ranked
-        .iter()
+        .into_iter()
         .map(|r| {
             let mut option = RankedStreamOption {
                 option_id: r.candidate.candidate_id.clone(),

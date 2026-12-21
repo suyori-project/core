@@ -8,6 +8,17 @@ use super::{
     delivery::predict_delivery_mode, parse_release_title,
 };
 
+impl RankedCandidate {
+    /// Stable order for initial discoveries and for subsequently measured choices.
+    pub fn preference_order(&self, other: &Self) -> std::cmp::Ordering {
+        other.total_score.cmp(&self.total_score).then_with(|| {
+            self.candidate
+                .candidate_id
+                .cmp(&other.candidate.candidate_id)
+        })
+    }
+}
+
 /// Filter candidates by hard declarative guardrails and rank the survivors deterministically.
 pub fn rank_candidates(
     candidates: &[CandidateInput],
@@ -160,6 +171,8 @@ pub fn rank_candidates(
                 .compatible_hdr(&parsed.hdr_profile, &client.hdr_profiles)
                 .into(),
             height: parsed.height.unwrap_or_default(),
+            bit_depth: parsed.bit_depth,
+            audio_channels: parsed.audio_channels,
             supports_direct_redirect: cand.protocol != "storage_path"
                 && delivery_policy.prefer_direct_redirect,
         };
@@ -188,11 +201,7 @@ pub fn rank_candidates(
         });
     }
 
-    ranked.sort_by(|a, b| {
-        b.total_score
-            .cmp(&a.total_score)
-            .then_with(|| a.candidate.candidate_id.cmp(&b.candidate.candidate_id))
-    });
+    ranked.sort_by(RankedCandidate::preference_order);
 
     (ranked, decisions)
 }

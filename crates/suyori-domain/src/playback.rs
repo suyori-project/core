@@ -98,6 +98,12 @@ pub struct ClientProfile {
     pub hdr_profiles: Vec<String>,
     /// Maximum vertical resolution.
     pub max_height: u32,
+    /// Highest supported video sample depth, or zero if unspecified.
+    pub max_bit_depth: u32,
+    /// An additional ceiling for players whose AVC decoder is more limited.
+    pub max_h264_bit_depth: u32,
+    /// Largest supported audio layout, or zero if unspecified.
+    pub max_audio_channels: u32,
     /// True if client can follow direct CDN URLs.
     pub supports_direct_redirect: bool,
 }
@@ -117,6 +123,10 @@ pub struct StreamSpec {
     pub hdr_profile: String,
     /// Vertical pixel height.
     pub height: u32,
+    /// Video sample depth when known.
+    pub bit_depth: Option<u32>,
+    /// Channels in the primary audio track when known.
+    pub audio_channels: Option<u32>,
     /// True when source can issue a direct redirect URL.
     pub supports_direct_redirect: bool,
 }

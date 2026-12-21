@@ -28,6 +28,13 @@ impl DistributedCache for ActiveCache {
         }
     }
 
+    async fn get_fresh(&self, keys: &[String]) -> Result<Vec<(String, Vec<u8>)>, InfraError> {
+        match self {
+            Self::Postgres(pg) => pg.get_fresh(keys).await,
+            Self::Memory(mem) => mem.get_fresh(keys).await,
+        }
+    }
+
     async fn set(
         &self,
         key: &str,

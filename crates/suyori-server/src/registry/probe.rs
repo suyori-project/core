@@ -17,6 +17,7 @@ impl PluginRegistry {
         self.recorded_call(
             plugin_id,
             None,
+            None,
             |cfg| async move {
                 let http = Self::http_client_for(&cfg)?;
                 let client = PluginServiceClient::new(http, cfg);

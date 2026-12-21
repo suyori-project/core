@@ -8,6 +8,33 @@ use super::{
 };
 use crate::DomainError;
 
+impl ClientProfile {
+    /// The global sample depth can overstate the capability of an AVC decoder.
+    pub fn supports_depth(&self, codec: &str, depth: Option<u32>) -> bool {
+        depth.is_none_or(|n| {
+            (self.max_bit_depth == 0 || n <= self.max_bit_depth)
+                && (!codec.eq_ignore_ascii_case("h264")
+                    || self.max_h264_bit_depth == 0
+                    || n <= self.max_h264_bit_depth)
+        })
+    }
+}
+
+impl StreamSpec {
+    /// Whether copying the original samples would exceed a known client limit.
+    pub fn exceeds_depth(&self, client: &ClientProfile) -> bool {
+        !client.supports_depth(&self.video_codec, self.bit_depth)
+    }
+
+    /// Whether the primary audio track would require downmixing.
+    pub fn exceeds_channels(&self, client: &ClientProfile) -> bool {
+        client.max_audio_channels != 0
+            && self
+                .audio_channels
+                .is_some_and(|v| v > client.max_audio_channels)
+    }
+}
+
 pub(super) fn predict_delivery_mode(
     spec: &StreamSpec,
     client: &ClientProfile,
@@ -15,9 +42,11 @@ pub(super) fn predict_delivery_mode(
 ) -> DeliveryMode {
     let container_ok = matches_capability(&client.direct_containers, &spec.container);
     let video_ok = matches_capability(&client.video_codecs, &spec.video_codec)
+        && !spec.exceeds_depth(client)
         && (client.max_height == 0 || spec.height <= client.max_height)
         && matches_capability(&client.hdr_profiles, &spec.hdr_profile);
-    let audio_ok = matches_capability(&client.audio_codecs, &spec.audio_codec);
+    let audio_ok = matches_capability(&client.audio_codecs, &spec.audio_codec)
+        && !spec.exceeds_channels(client);
 
     if container_ok && video_ok && audio_ok {
         if policy.prefer_direct_redirect
@@ -51,9 +80,12 @@ pub fn negotiate_delivery(
     let container_ok = matches_capability(&client.direct_containers, &stream.container);
     let hdr_ok = matches_capability(&client.hdr_profiles, &stream.hdr_profile);
     let height_ok = client.max_height == 0 || stream.height <= client.max_height;
-    let video_ok =
-        matches_capability(&client.video_codecs, &stream.video_codec) && hdr_ok && height_ok;
-    let audio_ok = matches_capability(&client.audio_codecs, &stream.audio_codec);
+    let video_ok = matches_capability(&client.video_codecs, &stream.video_codec)
+        && hdr_ok
+        && height_ok
+        && !stream.exceeds_depth(client);
+    let audio_ok = matches_capability(&client.audio_codecs, &stream.audio_codec)
+        && !stream.exceeds_channels(client);
 
     // Step 1: Direct play (CDN redirect preferred over proxied direct stream).
     if container_ok && video_ok && audio_ok {
@@ -116,8 +148,10 @@ pub fn negotiate_delivery(
 
     // An absent filename hint is never enough to authorize direct playback.
     // A worker can probe actual tracks and must return compliant output.
-    let copy_video = video_ok || (stream.video_codec.is_empty() && hdr_ok && height_ok);
-    let copy_audio = audio_ok || stream.audio_codec.is_empty();
+    let copy_video = video_ok
+        || (stream.video_codec.is_empty() && hdr_ok && height_ok && !stream.exceeds_depth(client));
+    let copy_audio =
+        audio_ok || (stream.audio_codec.is_empty() && !stream.exceeds_channels(client));
     if copy_video && copy_audio {
         if policy.allow_lossless_remux
             && w.supported_modes.contains(&DeliveryMode::LosslessRemux)

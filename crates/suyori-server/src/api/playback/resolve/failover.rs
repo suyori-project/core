@@ -11,8 +11,8 @@ use suyori_domain::playback::{
 
 use super::super::cleanup::PendingPlayback;
 use super::super::discovery::{Candidates, Refs};
-use super::super::source;
 use super::super::transform::Delivery;
+use super::super::{inspection, source};
 use crate::state::CoreState;
 
 pub(super) struct Attempt<'a> {
@@ -33,6 +33,7 @@ pub(super) struct Opened {
 
 #[derive(Clone, Copy, PartialEq)]
 pub(super) enum Rejection {
+    Guardrail,
     Source,
     Delivery,
     Cleanup,
@@ -41,7 +42,7 @@ pub(super) enum Rejection {
 impl Attempt<'_> {
     pub async fn open(
         &self,
-        chosen: &RankedCandidate,
+        chosen: &mut RankedCandidate,
         pending: &mut PendingPlayback,
         decisions: &mut Vec<FallbackDecisionRecord>,
     ) -> Result<Opened, Rejection> {
@@ -87,15 +88,16 @@ impl Attempt<'_> {
 
     pub async fn deliver(
         &self,
-        chosen: &RankedCandidate,
+        chosen: &mut RankedCandidate,
         source: Result<MediaStreamDescriptor, ()>,
         pending: &mut PendingPlayback,
         decisions: &mut Vec<FallbackDecisionRecord>,
     ) -> Result<Opened, Rejection> {
-        let plugin = &chosen.candidate.source_plugin_id;
+        let plugin = chosen.candidate.source_plugin_id.clone();
+        let option = chosen.candidate.candidate_id.clone();
         let record = |step: &str, outcome: &str, reason: String| FallbackDecisionRecord {
             step: step.into(),
-            candidate_id: chosen.candidate.candidate_id.clone(),
+            candidate_id: option.clone(),
             outcome: outcome.into(),
             reason,
         };
@@ -108,25 +110,70 @@ impl Attempt<'_> {
                 ));
                 Rejection::Source
             }
-            Ok(source) => {
+            Ok(mut source) => {
+                if !inspection::live(&source) {
+                    return Err(Rejection::Source);
+                }
                 decisions.push(record(
                     "resolve_stream",
                     "opened",
                     format!("stream opened by {plugin}"),
                 ));
+                let inspection = inspection::Inspection {
+                    state: self.state,
+                    candidates: self.candidates,
+                    refs: self.refs,
+                    policy: self.policy,
+                    client: self.client,
+                };
+                let predicted = chosen.total_score;
+                let Ok(worker) = inspection.refine(pending.id, chosen, &mut source).await else {
+                    decisions.push(record(
+                        "guardrail",
+                        "rejected",
+                        "inspected stream excluded by the ranking policy".into(),
+                    ));
+                    return Err(Rejection::Guardrail);
+                };
+                if !inspection::live(&source) {
+                    return Err(Rejection::Source);
+                }
+                if predicted != chosen.total_score {
+                    decisions.push(record(
+                        "inspection",
+                        "updated",
+                        format!(
+                            "measured score {} (predicted {:?})",
+                            chosen.total_score, chosen.predicted_mode
+                        ),
+                    ));
+                }
                 let delivery = Delivery {
                     state: self.state,
                     client: self.capabilities,
                     profile: self.client,
                     policy: &self.policy.delivery,
-                    plugin,
+                    plugin: &plugin,
                     release: &chosen.parsed,
                 };
                 match delivery
                     .deliver(&source, &mut pending.resources, decisions)
                     .await
                 {
-                    Ok((stream, trace, response)) => {
+                    Ok((stream, trace, mut response)) => {
+                        if matches!(
+                            trace.selected_mode,
+                            DeliveryMode::DirectStream | DeliveryMode::DirectRedirect
+                        ) && let Some(worker) = worker
+                        {
+                            response.trickplay =
+                                inspection::generate(self.state, worker, &source, pending)
+                                    .await
+                                    .into();
+                        }
+                        if !inspection::live(&stream) {
+                            return Err(Rejection::Source);
+                        }
                         return Ok(Opened {
                             original_size: source.size_bytes,
                             stream,
@@ -197,11 +244,13 @@ pub(super) fn record_negotiation_failure(
         .iter()
         .any(|v| v.eq_ignore_ascii_case(&spec.video_codec))
         && hdr_ok
-        && height_ok;
+        && height_ok
+        && !spec.exceeds_depth(client);
     let audio_ok = client
         .audio_codecs
         .iter()
-        .any(|a| a.eq_ignore_ascii_case(&spec.audio_codec));
+        .any(|a| a.eq_ignore_ascii_case(&spec.audio_codec))
+        && !spec.exceeds_channels(client);
 
     decisions.push(FallbackDecisionRecord {
         step: "direct_play".into(),
