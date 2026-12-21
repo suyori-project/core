@@ -1,6 +1,6 @@
 //! Advertised features are read from the actual worker, including on recovery.
-use super::{CoreState, PluginRegistry, TransformWorkerSnapshot, mode};
-use crate::registry::OptionalFeature;
+use super::{CoreState, TransformWorkerSnapshot, mode};
+use crate::registry::{OptionalFeature, PluginRegistry};
 use suyori_contracts::suyori::common::v1::HardwareAccelKind as Accel;
 use suyori_contracts::suyori::plugin::v1::{
     GetTransformCapabilitiesRequest, PlaybackTransformPluginServiceClient,

@@ -1,13 +1,17 @@
 """Faults after the real worker has inspected a file or granted a preview lease."""
 
 import http.client
+import json
+import re
+import socket
 import threading
 import time
 from contextlib import contextmanager, suppress
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
+from assets import revoked
 from expiry import active
-from stack import wait_for
+from stack import ENGINE, get, run, wait_for
 
 
 class Relay(BaseHTTPRequestHandler):
@@ -53,6 +57,11 @@ class Relay(BaseHTTPRequestHandler):
             self.server.changed.set()
             return data.replace(b"http://", b"file://", 1)
         if method == mode:
+            if method == "StartTransformSession":
+                prefix = f"http://{self.server.worker}/sessions/".encode()
+                match = re.search(re.escape(prefix) + rb"[A-Za-z0-9_/-]+/stream\.(mp4|mkv|webm)", data)
+                if match:
+                    self.server.media = match.group().decode()
             self.server.changed.set()
             self.server.release.wait(12)
         return data
@@ -111,3 +120,50 @@ def faults(stack, server):
     wait_for(lambda: active(stack) == 0)
     assert stack.sql("SELECT count(*) FROM playback_sessions") == "0"
     print("Disabled flags, slow probe, invalid and late sheets and failed playback registration passed")
+
+
+def cancelled_transform(stack, server):
+    """Lose the client after the worker commits but before Core receives the lease."""
+    request = stack.request(episode=1, maxBitDepth=8)
+    assert not active(stack)
+    server.mode = "StartTransformSession"
+    server.media = None
+    server.release.clear()
+    server.changed.clear()
+    started = stack.counts()[2]
+    client = http.client.HTTPConnection(stack.b, timeout=30)
+    try:
+        client.request(
+            "POST",
+            "/suyori.api.v1.PlaybackService/ResolvePlayback",
+            json.dumps(request),
+            {
+                "Content-Type": "application/json",
+                "Connect-Protocol-Version": "1",
+                "Authorization": f"Bearer {stack.actors[0][2]}",
+            },
+        )
+        assert server.changed.wait(30), "worker did not start"
+        assert active(stack) == 1 and stack.counts()[2] == started + 1
+        assert server.media and get(server.media, Range="bytes=0-63")[0] == 206
+        client.sock.shutdown(socket.SHUT_RDWR)
+        client.close()
+        # The reply stays blocked while the server handles the disconnect.
+        assert stack.sql("SELECT count(*) FROM playback_sessions") == "0"
+    finally:
+        client.close()
+        server.mode = ""
+        server.release.set()
+
+    wait_for(lambda: active(stack) == 0, timeout=10)
+    assert stack.sql("SELECT count(*) FROM playback_sessions") == "0"
+    revoked([server.media])
+    server.media = None
+    worker = stack.containers["worker"]
+    scratch = "/tmp/suyori-worker-ffmpeg"
+    wait_for(lambda: not run(ENGINE, "exec", worker, "find", scratch, "-mindepth", "1", "-print", "-quit"))
+    replacement = stack.call(request)
+    assert active(stack) == 1 and stack.counts()[2] == started + 2
+    stack.stop(replacement)
+    wait_for(lambda: active(stack) == 0)
+    print("Client disconnect released the late transform, revoked media and restored capacity")

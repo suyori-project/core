@@ -6,7 +6,7 @@ use suyori_contracts::connectrpc::{ConnectError, RequestContext, Response, Servi
 use suyori_contracts::suyori::api::v1::{StopPlaybackSessionRequest, StopPlaybackSessionResponse};
 use suyori_contracts::suyori::plugin::v1::{
     PlaybackTransformPluginServiceClient, ReleaseSourceSessionRequest, SourcePluginServiceClient,
-    StopTransformSessionRequest,
+    StartTransformSessionRequest, StartTransformSessionResponse, StopTransformSessionRequest,
 };
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -33,6 +33,50 @@ impl PendingPlayback {
             },
             resources: Resources::default(),
         }
+    }
+
+    /// A worker can allocate a session after the client has disconnected.
+    /// Let the bounded RPC finish in a task that owns its own cleanup guard.
+    /// If nobody collects the reply, dropping that guard releases the lease.
+    pub async fn start_transform(
+        &mut self,
+        plugin: &str,
+        request: StartTransformSessionRequest,
+    ) -> Option<StartTransformSessionResponse> {
+        if self.resources.transform.is_some() {
+            return None;
+        }
+        let mut lease = Self::new(&self.state, self.id.user, self.id.profile);
+        let plugin = plugin.to_owned();
+        let (mut lease, response) = tokio::spawn(async move {
+            let response = lease
+                .state
+                .plugins
+                .execute_guarded(&plugin, |cfg| async move {
+                    let client = PlaybackTransformPluginServiceClient::new(
+                        PluginRegistry::http_client_for(&cfg)?,
+                        cfg,
+                    );
+                    let response = client
+                        .start_transform_session(request)
+                        .await
+                        .map_err(|_| "transform start failed".to_string())?;
+                    Ok(response.into_view().to_owned_message())
+                })
+                .await
+                .ok()?;
+            if !response.transform_session_id.trim().is_empty() {
+                lease.resources.transform = Some(Handle {
+                    plugin,
+                    id: response.transform_session_id.clone(),
+                });
+            }
+            Some((lease, response))
+        })
+        .await
+        .ok()??;
+        self.resources.transform = lease.resources.transform.take();
+        Some(response)
     }
 
     pub async fn register(&mut self, expires: OffsetDateTime) -> Result<(), ConnectError> {
