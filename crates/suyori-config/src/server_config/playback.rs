@@ -200,11 +200,11 @@ pub struct ClientConditions {
 
 impl ServerConfig {
     pub(super) fn validate_playback(&self) -> Result<(), ConfigError> {
-        for (name, ranking) in &self.ranking_profiles {
+        for ranking in self.ranking_profiles.values() {
             if !ranking.valid_bounds() {
-                return Err(ConfigError::InvalidPlaybackBinding(format!(
-                    "ranking profile {name} has a minimum larger than its maximum"
-                )));
+                return Err(ConfigError::InvalidPlaybackBinding(
+                    "ranking_profiles contains a minimum larger than its maximum".into(),
+                ));
             }
             for id in ranking.indexer_budgets.keys() {
                 if !self.plugins.iter().any(|plugin| {
@@ -214,44 +214,52 @@ impl ServerConfig {
                             .iter()
                             .any(|category| category == "indexer")
                 }) {
-                    return Err(ConfigError::InvalidPlaybackBinding(format!(
-                        "unknown indexer `{id}`"
-                    )));
+                    return Err(ConfigError::InvalidPlaybackBinding(
+                        "ranking_profiles.indexer_budgets references an unknown indexer".into(),
+                    ));
                 }
             }
         }
-        let validate = |rank: &Option<String>, delivery: &Option<String>| {
+        let validate = |section: &str, rank: &Option<String>, delivery: &Option<String>| {
             if let Some(id) = rank
                 && !self.ranking_profiles.contains_key(id)
             {
                 return Err(ConfigError::InvalidPlaybackBinding(format!(
-                    "unknown ranking_profile `{id}`"
+                    "unknown ranking_profile reference in {section}"
                 )));
             }
             if let Some(id) = delivery
                 && !self.delivery_policies.contains_key(id)
             {
                 return Err(ConfigError::InvalidPlaybackBinding(format!(
-                    "unknown delivery_policy `{id}`"
+                    "unknown delivery_policy reference in {section}"
                 )));
             }
             Ok(())
         };
         for role in self.identity.rbac.roles.values() {
-            validate(&role.ranking_profile, &role.delivery_policy)?;
+            validate(
+                "identity.rbac.roles",
+                &role.ranking_profile,
+                &role.delivery_policy,
+            )?;
         }
         for binding in self.profile_policy_overrides.values() {
-            validate(&binding.ranking_profile, &binding.delivery_policy)?;
+            validate(
+                "profile_policy_overrides",
+                &binding.ranking_profile,
+                &binding.delivery_policy,
+            )?;
         }
         let mut ids = BTreeSet::new();
-        for variant in &self.client_variants {
+        for (index, variant) in self.client_variants.iter().enumerate() {
             if !ids.insert(&variant.id) {
                 return Err(ConfigError::InvalidPlaybackBinding(format!(
-                    "duplicate client variant `{}`",
-                    variant.id
+                    "duplicate id at client_variants[{index}].id"
                 )));
             }
             validate(
+                &format!("client_variants[{index}]"),
                 &variant.policies.ranking_profile,
                 &variant.policies.delivery_policy,
             )?;

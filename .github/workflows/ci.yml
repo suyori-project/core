@@ -44,6 +44,7 @@ jobs:
           SUYORI_CLI="$PWD/target/debug/suyori" "$RUNNER_TEMP/core-tests/bin/python" tests/container/portability.py
       - name: Test PostgreSQL TLS persistence, auth, media delivery and multi-replica sync
         run: |
+          "$RUNNER_TEMP/core-tests/bin/python" tests/container/configuration.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/scim.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/run.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/inventory.py

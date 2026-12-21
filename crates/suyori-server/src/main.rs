@@ -45,7 +45,7 @@ async fn main() -> ExitCode {
 async fn run() -> Result<(), String> {
     let config_path = parse_config_path();
     let effective = ServerConfig::from_file(&config_path)
-        .map_err(|e| format!("failed loading config {}: {e}", config_path.display()))?;
+        .map_err(|e| format!("failed loading configuration: {e}"))?;
 
     let base_dir = config_path.parent().unwrap_or_else(|| Path::new("."));
     let pres_cfg = &effective.config.presentation;
@@ -58,7 +58,10 @@ async fn run() -> Result<(), String> {
     .map_err(|e| format!("failed loading presentation bundles: {e}"))?;
 
     // Always connect to PostgreSQL and apply migrations fail-fast (zero silent in-memory fallback).
-    let dsn = read_file_uri(&effective.config.database.postgres.dsn_file)?;
+    let dsn = read_file_uri(
+        "database.postgres.dsn_file",
+        &effective.config.database.postgres.dsn_file,
+    )?;
     let tls = match effective.config.database.postgres.tls_mode.as_str() {
         "require" => PgSslMode::Require,
         "verify-ca" => PgSslMode::VerifyCa,
@@ -72,20 +75,26 @@ async fn run() -> Result<(), String> {
         .max_connections(effective.config.database.postgres.max_connections.max(2))
         .connect_with(options.ssl_mode(tls))
         .await
-        .map_err(|e| format!("failed connecting to PostgreSQL: {e}"))?;
+        .map_err(|_| "failed connecting to PostgreSQL (check database.postgres settings and the database logs)")?;
     run_migrations(&pg_pool)
         .await
         .map_err(|e| format!("failed running PostgreSQL migrations: {e}"))?;
 
     // Load cryptographic key material and optional inbound SCIM bearer secret strictly from file://.
-    let kek = read_file_uri(&effective.config.security.token_encryption_key_file)?;
-    let _session_key = read_file_uri(&effective.config.security.session_signing_key_file)?;
+    let kek = read_file_uri(
+        "security.token_encryption_key_file",
+        &effective.config.security.token_encryption_key_file,
+    )?;
+    let _session_key = read_file_uri(
+        "security.session_signing_key_file",
+        &effective.config.security.session_signing_key_file,
+    )?;
     let scim_bearer_token = effective
         .config
         .identity
         .scim_bearer_token_file
         .as_deref()
-        .map(read_file_uri)
+        .map(|uri| read_file_uri("identity.scim_bearer_token_file", uri))
         .transpose()?;
 
     let secrets = CoreSecrets {
@@ -177,15 +186,15 @@ fn parse_config_path() -> PathBuf {
         .unwrap_or_else(|_| PathBuf::from("/etc/suyori/config.yaml"))
 }
 
-fn read_file_uri(uri: &str) -> Result<String, String> {
+fn read_file_uri(field: &'static str, uri: &str) -> Result<String, String> {
     let path = uri
         .strip_prefix("file://")
-        .ok_or_else(|| format!("secret reference `{uri}` must start with file://"))?;
+        .ok_or_else(|| format!("{field} must start with file://"))?;
     let content = std::fs::read_to_string(path)
-        .map_err(|e| format!("failed reading secret file `{path}`: {e}"))?;
+        .map_err(|e| format!("failed reading {field}: {}", e.kind()))?;
     let trimmed = content.trim();
     if trimmed.is_empty() {
-        return Err(format!("secret file `{path}` is empty"));
+        return Err(format!("file for {field} is empty"));
     }
     Ok(trimmed.to_string())
 }

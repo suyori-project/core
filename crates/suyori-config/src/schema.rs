@@ -1,5 +1,6 @@
 //! Embedded Draft 2020-12 JSON Schemas synced from `suyori-project/contracts`.
 
+use jsonschema::error::ValidationErrorKind;
 use serde_json::Value;
 
 use crate::ConfigError;
@@ -28,12 +29,23 @@ pub fn validate_against_schema(
     let validator =
         jsonschema::validator_for(&schema_val).map_err(|err| ConfigError::SchemaValidation {
             schema: schema_name.to_owned(),
-            errors: vec![format!("failed to compile schema: {err}")],
+            errors: vec![format!("failed to compile schema at {}", err.schema_path())],
         })?;
 
     let errors: Vec<String> = validator
         .iter_errors(instance)
-        .map(|err| format!("  - {}: {}", err.instance_path(), err))
+        // Only the rule path comes from the embedded schema. Instance paths
+        // may contain arbitrary keys, and the formatted error includes values.
+        .map(|err| {
+            let rule = err.evaluation_path();
+            match err.kind() {
+                // The name of a missing required field is also schema-defined.
+                ValidationErrorKind::Required { property } => {
+                    format!("  - {rule}: missing {property}")
+                }
+                _ => format!("  - {rule}"),
+            }
+        })
         .collect();
 
     if errors.is_empty() {

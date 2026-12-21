@@ -238,7 +238,7 @@ impl ServerConfig {
     pub fn from_file(path: impl AsRef<Path>) -> Result<EffectiveConfig, ConfigError> {
         let path_ref = path.as_ref();
         let raw = std::fs::read_to_string(path_ref).map_err(|source| ConfigError::Io {
-            path: path_ref.display().to_string(),
+            field: "server configuration".into(),
             source,
         })?;
         Self::from_yaml_str(&raw)
@@ -301,11 +301,10 @@ impl ServerConfig {
 
         // Ensure plugin IDs are unique.
         let mut seen = std::collections::BTreeSet::new();
-        for plugin in &self.plugins {
+        for (index, plugin) in self.plugins.iter().enumerate() {
             if !seen.insert(plugin.id.as_str()) {
                 return Err(ConfigError::IncompatibleTopology(format!(
-                    "duplicate plugin id `{}` in server configuration",
-                    plugin.id
+                    "duplicate id at plugins[{index}].id"
                 )));
             }
         }
