@@ -2,7 +2,6 @@
 
 import base64
 import json
-import time
 from urllib.error import HTTPError
 
 from stack import ENGINE, get, rpc, run, wait_for
@@ -104,6 +103,24 @@ def check_decode(stack, url, caption, *, fragmented=False):
         return raw
 
     assert frames() != frames("-vf", f"subtitles={stack.root / 'track.vtt'}")
+
+
+def worker_health(stack, state, *, previous=None):
+    """Read both replicas without routing a playback request to either."""
+    observations = {}
+    for address in (stack.ops_a, stack.ops_b):
+        entries = rpc(address, "OpsService/ListPluginStatuses", {}, namespace="ops")["plugins"]
+        storage = next(p for p in entries if p["endpoint"].endswith("/storage_local"))
+        assert storage["health"] == "HEALTH_STATE_HEALTHY"
+        worker = next(p for p in entries if p["endpoint"] == f"http://{stack.worker}")
+        if worker["health"] != f"HEALTH_STATE_{state}":
+            return None
+        observations[address] = storage["totalRequests"], worker["lastCheckedAt"]
+        if previous:
+            count, checked_at = previous[address]
+            assert count == storage["totalRequests"], "idle worker checks polled storage"
+            assert checked_at != worker["lastCheckedAt"], "failed probe left the old timestamp in Ops"
+    return observations
 
 
 def playback(stack):
@@ -231,11 +248,16 @@ def playback(stack):
         assert active() == 0 and stack.sql("SELECT COUNT(*) FROM playback_sessions") == "0"
         print(f"{expected}: explicit fMP4 playback and release passed", flush=True)
 
+    before = worker_health(stack, "HEALTHY")
+    assert before
     run(ENGINE, "stop", "--time", "2", stack.containers["worker"])
+    wait_for(lambda: worker_health(stack, "UNHEALTHY", previous=before), timeout=20)
+    print("Both idle replicas detected worker loss without extra storage probes", flush=True)
     for _ in range(2):
         resolve(0, "failed_precondition")
     statuses = rpc(stack.ops_a, "OpsService/ListPluginStatuses", {}, namespace="ops")
-    assert "CIRCUIT_BREAKER_STATE_OPEN" in json.dumps(statuses)
+    worker = next(p for p in statuses["plugins"] if p["endpoint"] == f"http://{stack.worker}")
+    assert worker["circuitBreaker"] == "CIRCUIT_BREAKER_STATE_OPEN"
     direct = rpc(
         stack.a,
         "PlaybackService/ResolvePlayback",
@@ -250,7 +272,8 @@ def playback(stack):
     assert stop(stack.b, direct["sessionId"])
     run(ENGINE, "start", stack.containers["worker"])
     wait_for(lambda: get(f"http://{stack.worker}/healthz")[0] == 200)
-    time.sleep(5.1)
+    wait_for(lambda: worker_health(stack, "HEALTHY"), timeout=20)
+    print("Both idle replicas observed worker recovery before playback", flush=True)
     session = resolve(0)["primaryStream"]["sessionId"]
     assert stop(stack.b, session) and active() == 0
     statuses = rpc(stack.ops_a, "OpsService/ListPluginStatuses", {}, namespace="ops")
