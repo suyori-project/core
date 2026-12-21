@@ -24,10 +24,13 @@ def make_files(stack):
         "6",
         "-c:a",
         "aac",
-        "-movflags",
-        "+faststart",
+        "-t",
+        "2",
         backup,
     )
+    # Force both an index seek and a seek back to packet data on a short input.
+    data = backup.read_bytes()
+    assert data.index(b"moov") > data.index(b"mdat")
     assert inspect(backup)[1]["channels"] == 6
     target = media / "test_pattern_101_e01_1080p_AV1_AAC.mkv"
     pattern = [
