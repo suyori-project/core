@@ -43,9 +43,34 @@ def media(stack):
         sub.chmod(0o644)
 
 
-def check_decode(stack, url, caption):
+def check_decode(stack, url, caption, *, fragmented=False):
+    status, prefix = get(url, Range="bytes=0-11999")
+    assert status == 206 and len(prefix) == 12_000
+    assert prefix[4:8] == b"ftyp"
+    if fragmented:
+        assert prefix.index(b"moof") < prefix.index(b"mdat")
+    else:
+        # A player can seek across the whole clip with just the first range.
+        index = run(
+            "ffprobe",
+            "-v",
+            "quiet",
+            "-f",
+            "mov",
+            "-select_streams",
+            "v:0",
+            "-show_entries",
+            "stream=duration,nb_frames",
+            "-of",
+            "json",
+            "pipe:0",
+            stdin=prefix,
+        )
+        video = json.loads(index)["streams"][0]
+        assert int(video["nb_frames"]) == 4 * 12
+        assert abs(float(video["duration"]) - 4) < 0.1
     status, data = get(url)
-    assert status == 200 and b"moof" in data and len(data) > 12_000
+    assert status == 200 and data.startswith(prefix) and len(data) > len(prefix)
     status, chunk = get(url, Range="bytes=500-999")
     assert status == 206 and chunk == data[500:1000]
     target = stack.root / "video.mp4"
@@ -186,8 +211,25 @@ def playback(stack):
         else:
             raise AssertionError("stopped transform still served media")
         print(
-            f"{expected}: fMP4 frames, seek, captions, skip, trace, progress, revocation passed", flush=True
+            f"{expected}: indexed MP4, seek, captions, skip, trace, progress, revocation passed", flush=True
         )
+
+        # Ask for fragments explicitly over the same public RPC and keep the
+        # same codec limits. The resulting layout must still be playable.
+        fragmented = rpc(
+            stack.a,
+            "PlaybackService/ResolvePlayback",
+            {**request(n), "client": {**client, "directContainers": ["fmp4"]}},
+            access,
+        )["primaryStream"]
+        try:
+            assert fragmented["deliveryMode"] == mode
+            assert fragmented["container"] == "mp4"
+            check_decode(stack, fragmented["streamUrl"], caption, fragmented=True)
+        finally:
+            assert stop(stack.b, fragmented["sessionId"])
+        assert active() == 0 and stack.sql("SELECT COUNT(*) FROM playback_sessions") == "0"
+        print(f"{expected}: explicit fMP4 playback and release passed", flush=True)
 
     run(ENGINE, "stop", "--time", "2", stack.containers["worker"])
     for _ in range(2):
