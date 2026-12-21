@@ -7,6 +7,7 @@ pub(crate) use cleanup::{expire, stop};
 mod discovery;
 mod enrichment;
 mod helpers;
+mod inspection;
 mod inventory;
 mod metadata;
 pub(super) use inventory::file_inventory;

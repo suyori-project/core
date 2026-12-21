@@ -143,6 +143,8 @@ fn negotiation_failure_trace_preserves_prior_decisions_and_mismatch_without_urls
         audio_codec: "aac".into(),
         hdr_profile: "sdr".into(),
         height: 1080,
+        bit_depth: None,
+        audio_channels: None,
         supports_direct_redirect: false,
     };
     let client = ClientProfile {
@@ -152,6 +154,9 @@ fn negotiation_failure_trace_preserves_prior_decisions_and_mismatch_without_urls
         subtitle_formats: vec!["vtt".into()],
         hdr_profiles: vec!["sdr".into()],
         max_height: 1080,
+        max_bit_depth: 0,
+        max_h264_bit_depth: 0,
+        max_audio_channels: 0,
         supports_direct_redirect: true,
     };
     let mut decisions = vec![FallbackDecisionRecord {

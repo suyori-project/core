@@ -1,21 +1,23 @@
 //! Choose direct delivery or open a real transform on a compatible worker.
 
 mod assets;
+mod worker;
 use assets::assets;
 use suyori_config::DeliveryPolicyConfig;
 use suyori_contracts::suyori::api::v1::ResolvePlaybackResponse;
 use suyori_contracts::suyori::common::v1::{
-    ClientCapabilities, DeliveryMode as WireMode, HardwareAccelKind as Accel, HdrProfile,
+    ClientCapabilities, DeliveryMode as WireMode, HdrProfile,
 };
 use suyori_contracts::suyori::plugin::v1::{
-    GetTransformCapabilitiesRequest, MediaStreamDescriptor, PlaybackTransformPluginServiceClient,
-    StartTransformSessionRequest, StartTransformSessionResponse, TransformPolicyLimits,
+    MediaStreamDescriptor, PlaybackTransformPluginServiceClient, StartTransformSessionRequest,
+    StartTransformSessionResponse, TransformPolicyLimits,
 };
 use suyori_domain::playback::{
     ClientProfile, DeliveryMode, FallbackDecisionRecord, FallbackTraceRecord, StreamSpec,
     TransformWorkerSnapshot, negotiate_delivery,
 };
 use time::OffsetDateTime;
+pub(super) use worker::{Worker, capabilities};
 
 use crate::ops::to_proto_delivery_mode;
 use crate::registry::PluginRegistry;
@@ -36,6 +38,8 @@ pub(super) struct Delivery<'a> {
 impl Delivery<'_> {
     pub fn spec(&self, stream: &MediaStreamDescriptor) -> StreamSpec {
         let mut spec = stream_spec(self.plugin, stream);
+        spec.bit_depth = self.release.bit_depth;
+        spec.audio_channels = self.release.audio_channels;
         spec.hdr_profile = self
             .release
             .compatible_hdr(&spec.hdr_profile, &self.profile.hdr_profiles)
@@ -89,7 +93,10 @@ impl Delivery<'_> {
                 outcome: "rejected".into(),
                 reason: reason.into(),
             };
-            let Ok(worker) = capabilities(self.state, plugin).await else {
+            let Ok(Worker {
+                snapshot: worker, ..
+            }) = capabilities(self.state, plugin, None).await
+            else {
                 decisions.push(reject("worker capabilities unavailable"));
                 continue;
             };
@@ -107,7 +114,16 @@ impl Delivery<'_> {
                     continue;
                 }
             };
-            let limits = limits(&worker, self.policy);
+            let mut limits = limits(&worker, self.policy);
+            // The wire descriptor has no depth or channel fields. Never let a
+            // worker copy a known incompatible track on its own probe.
+            if spec.exceeds_depth(self.profile) {
+                limits.allow_lossless_remux = false;
+                limits.allow_audio_transcode = false;
+            }
+            if spec.exceeds_channels(self.profile) {
+                limits.allow_lossless_remux = false;
+            }
             let request = StartTransformSessionRequest {
                 source_stream: Some(source.clone()).into(),
                 client: Some(self.client.clone()).into(),
@@ -165,65 +181,6 @@ impl Delivery<'_> {
         }
         Err("no configured worker could deliver this stream under the current policy".into())
     }
-}
-
-async fn capabilities(state: &CoreState, id: &str) -> Result<TransformWorkerSnapshot, ()> {
-    let entry = state.plugins.get(id).map_err(|_| ())?;
-    let was_unhealthy = entry.status_record().await.health
-        == suyori_contracts::suyori::common::v1::HealthState::HEALTH_STATE_UNHEALTHY;
-    let caps = state
-        .plugins
-        .execute_guarded(id, |cfg| async move {
-            let client = PlaybackTransformPluginServiceClient::new(
-                PluginRegistry::http_client_for(&cfg)?,
-                cfg,
-            );
-            client
-                .get_transform_capabilities(GetTransformCapabilitiesRequest::default())
-                .await
-                .map_err(|_| "transform capabilities failed".to_string())?
-                .into_view()
-                .to_owned_message()
-                .capabilities
-                .into_option()
-                .ok_or_else(|| "missing transform capabilities".into())
-        })
-        .await
-        .map_err(|_| ())?;
-    if was_unhealthy {
-        // Refresh real health after a successful half-open capability probe.
-        let _ = state.plugins.probe_plugin(id).await;
-    }
-    Ok(TransformWorkerSnapshot {
-        plugin_id: id.to_owned(),
-        supported_modes: caps
-            .supported_modes
-            .iter()
-            .filter_map(|m| mode(m.as_known()?))
-            .collect(),
-        hardware_accel: caps
-            .hardware_accel
-            .iter()
-            .filter_map(|hw| {
-                Some(
-                    match hw.as_known()? {
-                        Accel::HARDWARE_ACCEL_KIND_QSV => "qsv",
-                        Accel::HARDWARE_ACCEL_KIND_VAAPI => "vaapi",
-                        Accel::HARDWARE_ACCEL_KIND_NVENC => "nvenc",
-                        Accel::HARDWARE_ACCEL_KIND_NONE => "none",
-                        _ => return None,
-                    }
-                    .to_owned(),
-                )
-            })
-            .collect(),
-        preserves_ass_subtitles: caps.preserves_ass_subtitles,
-        preserves_embedded_fonts: caps.preserves_embedded_fonts,
-        preserves_chapters: caps.preserves_chapters,
-        preserves_hdr_metadata: caps.preserves_hdr_metadata,
-        max_concurrent_sessions: caps.max_concurrent_sessions,
-        active_sessions: caps.active_sessions,
-    })
 }
 
 fn limits(
@@ -374,6 +331,8 @@ fn stream_spec(plugin: &str, stream: &MediaStreamDescriptor) -> StreamSpec {
             .unwrap_or("unknown")
             .into(),
         height: stream.height,
+        bit_depth: None,
+        audio_channels: None,
         supports_direct_redirect: stream.delivery_mode == WireMode::DELIVERY_MODE_DIRECT_REDIRECT,
     }
 }

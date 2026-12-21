@@ -86,10 +86,12 @@ fn language(preferred: &[String], observed: &[String]) -> i32 {
     preference(preferred, |name| {
         normalize_language(name).is_some_and(|code| {
             observed.iter().any(|value| {
-                value == &code
-                    || value
-                        .strip_prefix(&code)
-                        .is_some_and(|suffix| suffix.starts_with('-'))
+                normalize_language(value).is_some_and(|observed| {
+                    observed == code
+                        || observed
+                            .strip_prefix(&code)
+                            .is_some_and(|suffix| suffix.starts_with('-'))
+                })
             })
         })
     })

@@ -126,8 +126,9 @@ impl Session {
                 // The stream owns the source reservation from this point on.
                 let source =
                     source::accept(plugin, stream, &self.policy.ranking, &mut pending.resources);
+                let mut selected = chosen.clone();
                 let opened = attempt
-                    .deliver(chosen, source, &mut pending, decisions)
+                    .deliver(&mut selected, source, &mut pending, decisions)
                     .await;
                 let Ok(opened) = opened else {
                     slot.handles = pending.resources.clone();
@@ -148,13 +149,7 @@ impl Session {
                         .await;
                 };
                 let mut prepared = attempt
-                    .prepare(
-                        opened,
-                        &mut pending,
-                        &self.profile,
-                        std::slice::from_ref(chosen),
-                        chosen,
-                    )
+                    .prepare(opened, &mut pending, &self.profile, &[&selected], &selected)
                     .await;
                 if let Some(active) = prepared.response.alternative_options.first_mut() {
                     active.availability =

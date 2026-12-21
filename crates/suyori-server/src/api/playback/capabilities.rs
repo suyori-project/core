@@ -2,6 +2,14 @@
 use suyori_contracts::suyori::common::v1::ClientCapabilities;
 use suyori_domain::playback::{ClientProfile, ParsedRelease};
 
+pub(super) fn web_video(client: &ClientCapabilities) -> bool {
+    client.platform.trim().eq_ignore_ascii_case("web")
+        && client
+            .player_engine
+            .trim()
+            .eq_ignore_ascii_case("html5-video")
+}
+
 pub(super) fn summary(client: &ClientCapabilities) -> ClientCapabilities {
     let labels = |values: &[String]| {
         values
@@ -17,7 +25,14 @@ pub(super) fn summary(client: &ClientCapabilities) -> ClientCapabilities {
             .map(str::to_ascii_lowercase)
             .collect()
     };
+    let web = web_video(client);
     ClientCapabilities {
+        platform: if web { "web".into() } else { String::new() },
+        player_engine: if web {
+            "html5-video".into()
+        } else {
+            String::new()
+        },
         direct_containers: labels(&client.direct_containers),
         video_codecs: labels(&client.video_codecs),
         audio_codecs: labels(&client.audio_codecs),
@@ -52,7 +67,10 @@ pub(super) fn compatible(
         && matches(&release.audio_codec, &client.audio_codecs)
         && (hdr.is_empty() || client.hdr_profiles.iter().any(|v| v == hdr))
         && within(release.height, limits.max_height)
-        && within(release.bit_depth, limits.max_bit_depth)
+        && client.supports_depth(
+            release.video_codec.as_deref().unwrap_or_default(),
+            release.bit_depth,
+        )
         && within(release.audio_channels, limits.max_audio_channels)
 }
 
@@ -60,6 +78,35 @@ pub(super) fn compatible(
 mod tests {
     use super::*;
     use crate::api::playback::options;
+
+    #[test]
+    fn prewarm_obeys_codec_specific_depth_limits_after_persistence() {
+        let mut client = ClientCapabilities {
+            platform: " WEB ".into(),
+            player_engine: "HTML5-video".into(),
+            video_codecs: vec!["h264".into(), "hevc".into()],
+            max_bit_depth: 10,
+            ..Default::default()
+        };
+        let fits = |device: &ClientCapabilities, video: &str| {
+            let saved = summary(device);
+            compatible(
+                &ParsedRelease {
+                    bit_depth: Some(10),
+                    video_codec: Some(video.into()),
+                    ..Default::default()
+                },
+                &options::profile(&saved),
+                &saved,
+            )
+        };
+        assert!(!fits(&client, "h264"));
+        assert!(fits(&client, "hevc"));
+        client.player_engine = "mpv".into();
+        assert!(fits(&client, "h264"));
+        client.max_bit_depth = 8;
+        assert!(!fits(&client, "hevc"));
+    }
 
     #[test]
     fn sealed_summary_omits_identifiers_and_limits_hints() {

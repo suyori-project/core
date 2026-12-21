@@ -129,6 +129,25 @@ pub trait DistributedCache: Send + Sync {
     fn get(&self, key: &str)
     -> impl Future<Output = Result<Option<CacheEntry>, InfraError>> + Send;
 
+    /// Look up only fresh entries in a group of candidate keys. Backends
+    /// with a bulk read can serve a complete page in one round trip.
+    fn get_fresh(
+        &self,
+        keys: &[String],
+    ) -> impl Future<Output = Result<Vec<(String, Vec<u8>)>, InfraError>> + Send {
+        async move {
+            let mut found = Vec::new();
+            for key in keys {
+                if let Some(entry) = self.get(key).await?
+                    && entry.freshness == CacheFreshness::Fresh
+                {
+                    found.push((key.clone(), entry.payload));
+                }
+            }
+            Ok(found)
+        }
+    }
+
     /// Store a value with explicit fresh and stale-while-revalidate durations.
     fn set(
         &self,

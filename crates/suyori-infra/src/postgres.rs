@@ -71,6 +71,12 @@ impl DistributedCache for PostgresCache {
         Ok(Some(CacheEntry { payload, freshness }))
     }
 
+    async fn get_fresh(&self, keys: &[String]) -> Result<Vec<(String, Vec<u8>)>, InfraError> {
+        Ok(sqlx::query_as(
+            "SELECT cache_key, payload FROM infra_cache WHERE cache_key = ANY($1) AND fresh_until > NOW()",
+        ).bind(keys).fetch_all(&self.pool).await?)
+    }
+
     async fn set(
         &self,
         key: &str,

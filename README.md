@@ -81,6 +81,10 @@ An empty inventory means no file qualified. An unavailable or incomplete storage
 
 Core tries direct playback first. For incompatible streams, configure a [worker](https://github.com/suyori-project/worker-ffmpeg) in `plugins` with `categories: [playback_transform]`. Its `timeout_ms` must cover probing and startup. Allow the source origin on the worker and set a worker public base URL the player can reach. A delivery policy can permit remuxing, audio conversion and video conversion independently. A worker must advertise each required preservation capability. Clients must call `StopPlaybackSession` when finished to release the source and worker.
 
+When the worker advertises media inspection, Core can check the selected original over HTTP byte ranges. Measured tracks, video size, bit depth and dynamic range refine delivery and ranking. A failed inspection leaves the original hints in place. For the web player (`platform: web` and `player_engine: html5-video`), Core limits H.264 copies to 8 bits even when the player advertises 10-bit playback for other codecs.
+
+Direct streams can include a signed WebVTT index and JPEG sprites when the worker supports standalone previews. Each playback session owns its own preview. Stopping playback, reporting a failure or letting the session expire releases that preview. A missing or late preview leaves playback available.
+
 The [configuration example](https://github.com/suyori-project/contracts/blob/main/examples/v1/config.example.yaml) shows role defaults, `profile_policy_overrides` keyed by profile UUID, and ordered `client_variants`. An explicit profile binding replaces the corresponding role default. Multiple assigned roles share the strictest limits. Unbound profiles use the policy named `default`, a single configured policy, or the shared limits of all policies if there is no default. The first matching client variant may narrow those limits. A disjoint protocol selection denies playback.
 
 Ranking profiles can reject releases by `exclude_tags` or `blocked_groups`. A TV variant can exclude `dv_only`, `truehd` and `dts-hd` while keeping releases with an explicit HDR10 base layer. A client variant retains the profile’s exclusions and can tighten its size and bitrate limits. Use `preferred_audio_languages`, `preferred_subtitle_languages` and `preferred_groups` to favor eligible releases in preference order.
@@ -92,6 +96,8 @@ A profile's `stream_selection_mode` defaults to `AUTO_BEST`. Use `ALWAYS_CHOOSE`
 Call `ListPlaybackOptions` with the owned profile, title, optional episode and client capabilities to browse ranked releases. This opens no streams, starts no downloads and leaves watch progress and presence unchanged. Releases with the same content identity share a single option per source. `merged_indexer_ids` lists the contributing indexers.
 
 Core searches up to 50 releases per indexer, merges matching identities, then checks availability and release signals in batches of up to 100 unique releases. Direct HTTP URLs go to sources for availability checks. Release analysis receives no payload URIs.
+
+Listing options never starts inspection or preview generation. It can reuse measured track details for the same profile, episode and release. Core caches these observations for the discovery TTL, capped at 15 minutes. Disable reuse by setting that TTL to zero.
 
 Remote discovery results are reused for 180 seconds by default. Set `ranking_profiles.<id>.discovery_cache_ttl_seconds` to zero to disable reuse. Use `bypass_discovery_cache` on a list or resolve request to refresh availability after a failure. Storage listings stay live. To limit a slow search, configure `ranking_profiles.<id>.indexer_budgets.<indexer_id>.timeout_ms`. The shorter of this budget and the plugin deadline applies.
 
@@ -129,7 +135,7 @@ cargo clippy --workspace --all-targets -- -D warnings
 cargo test --workspace --locked
 ```
 
-The Linux integration suite runs two Core containers, PostgreSQL with TLS, a plugin runner and a transform worker. It uses loopback host networking and a separate bridge network for the HTTPS receiver. It needs Docker, Python 3.11+ with `websockets` 15+, OpenSSL, zstd, FFmpeg with libass, x264 and x265, Fontconfig, and DejaVu Sans. Run it from the repository root with the Rust toolchain available.
+The Linux integration suite runs two Core containers, PostgreSQL with TLS, a plugin runner and a transform worker. It uses loopback host networking and a separate bridge network for the HTTPS receiver. It needs Docker, Python 3.11+ with `websockets` 15+, OpenSSL, zstd, FFmpeg with libass, libaom, libopus, x264 and x265, Fontconfig, and DejaVu Sans. Run it from the repository root with the Rust toolchain available.
 
 ```bash
 docker build -t suyori-core:test .
@@ -140,6 +146,7 @@ python3 tests/container/notifications.py
 python3 tests/container/airing.py
 python3 tests/container/metadata.py
 python3 tests/container/subtitles.py
+python3 tests/container/inspection.py
 python3 tests/container/features.py
 python3 tests/container/options.py
 python3 tests/container/runtime.py

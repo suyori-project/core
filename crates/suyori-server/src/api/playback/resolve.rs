@@ -259,11 +259,12 @@ impl Session {
             capabilities,
             client: &client,
         };
+        let mut withheld = BTreeSet::new();
         let mut last = Rejection::Source;
-        let mut last_source = "";
+        let mut last_source = String::new();
         for index in std::iter::once(first).chain((0..ranked.len()).filter(|&i| i != first)) {
-            let chosen = &ranked[index];
-            last_source = &chosen.candidate.source_plugin_id;
+            let chosen = &mut ranked[index];
+            last_source.clone_from(&chosen.candidate.source_plugin_id);
             if first != index {
                 decisions.push(FallbackDecisionRecord {
                     step: "failover".into(),
@@ -277,6 +278,9 @@ impl Session {
                 Ok(opened) => opened,
                 Err(rejection) => {
                     self.excluded.insert(chosen.candidate.candidate_id.clone());
+                    if rejection == Rejection::Guardrail {
+                        withheld.insert(index);
+                    }
                     last = rejection;
                     if last == Rejection::Cleanup {
                         break;
@@ -284,8 +288,17 @@ impl Session {
                     continue;
                 }
             };
+            let chosen = &ranked[index];
+            // Measurements may change scores or reveal a previously unknown
+            // hard exclusion. Never offer that file again as a fallback.
+            let mut eligible: Vec<_> = ranked
+                .iter()
+                .enumerate()
+                .filter_map(|(i, item)| (!withheld.contains(&i)).then_some(item))
+                .collect();
+            eligible.sort_by(|a, b| a.preference_order(b));
             let prepared = attempt
-                .prepare(opened, &mut pending, profile, &ranked, chosen)
+                .prepare(opened, &mut pending, profile, &eligible, chosen)
                 .await;
             trace_store.save(prepared.trace).await?;
             pending.resources.context = Some(self.context(&chosen.candidate.candidate_id));
@@ -294,14 +307,14 @@ impl Session {
         }
         let error = match last {
             Rejection::Source if recovering => recovery::exhausted(),
-            Rejection::Delivery => {
+            Rejection::Guardrail | Rejection::Delivery => {
                 ConnectError::failed_precondition("no compatible delivery path for ranked options")
             }
             Rejection::Source => ConnectError::unavailable("sources failed to deliver a stream"),
             Rejection::Cleanup => ConnectError::unavailable("upstream session release pending"),
         };
         trace_store
-            .failure(decisions, last_source, "no candidate delivered", error)
+            .failure(decisions, &last_source, "no candidate delivered", error)
             .await
     }
 }
@@ -318,7 +331,7 @@ impl Attempt<'_> {
         opened: Opened,
         pending: &mut PendingPlayback,
         profile: &ProfileRecord,
-        ranked: &[RankedCandidate],
+        ranked: &[&RankedCandidate],
         chosen: &RankedCandidate,
     ) -> Prepared {
         let Opened {
@@ -337,7 +350,7 @@ impl Attempt<'_> {
         response
             .selected_option_id
             .clone_from(&chosen.candidate.candidate_id);
-        response.alternative_options = options::choices(ranked, self.candidates);
+        response.alternative_options = options::choices(ranked.iter().copied(), self.candidates);
         response.fallback_options = response
             .alternative_options
             .iter()

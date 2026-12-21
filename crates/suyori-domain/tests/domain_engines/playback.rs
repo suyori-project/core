@@ -39,6 +39,9 @@ fn playback_guardrails_and_delivery_negotiation_cascade_transparently() {
         subtitle_formats: vec!["ass".into(), "webvtt".into()],
         hdr_profiles: vec!["sdr".into()],
         max_height: 1080,
+        max_bit_depth: 0,
+        max_h264_bit_depth: 0,
+        max_audio_channels: 0,
         supports_direct_redirect: true,
     };
 
@@ -99,6 +102,8 @@ fn playback_guardrails_and_delivery_negotiation_cascade_transparently() {
         audio_codec: "flac".into(),
         hdr_profile: "sdr".into(),
         height: 1080,
+        bit_depth: None,
+        audio_channels: None,
         supports_direct_redirect: true,
     };
     let trace = negotiate_delivery(
@@ -112,4 +117,54 @@ fn playback_guardrails_and_delivery_negotiation_cascade_transparently() {
     .expect("audio transcode fallback succeeds");
     assert_eq!(trace.selected_mode, DeliveryMode::AudioTranscode);
     assert_eq!(trace.transform_worker_plugin_id, "worker_ffmpeg");
+}
+
+#[test]
+fn measured_limits_constrain_copy_modes_and_preserve_language_preferences() {
+    let device = ClientProfile {
+        direct_containers: vec!["mp4".into()],
+        video_codecs: vec!["hevc".into(), "h264".into()],
+        audio_codecs: vec!["aac".into()],
+        hdr_profiles: vec!["sdr".into()],
+        max_bit_depth: 10,
+        max_h264_bit_depth: 8,
+        max_audio_channels: 2,
+        ..Default::default()
+    };
+    let policy = RankingProfileConfig {
+        preferred_audio_languages: vec!["ja".into()],
+        preferred_subtitle_languages: vec!["en".into()],
+        ..Default::default()
+    };
+    let delivery = DeliveryPolicyConfig {
+        prefer_direct_redirect: false,
+        ..Default::default()
+    };
+    let score = |codec: &str, channels: u32, preferred: bool| {
+        let mut parsed = parse_release_title("Example.E01.1080p.10bit.AAC.mp4");
+        parsed.video_codec = Some(codec.to_string());
+        parsed.audio_channels = Some(channels);
+        if preferred {
+            parsed.audio_languages = vec!["jpn".into()];
+            parsed.subtitle_languages = vec!["eng".into()];
+        }
+        let candidate = CandidateInput {
+            candidate_id: "pick".into(),
+            title: "Example".into(),
+            parsed: Some(parsed),
+            protocol: "storage_path".into(),
+            availability: CandidateAvailabilityState::InstantCached,
+            source_plugin_id: "storage".into(),
+            size_bytes: 1024,
+        };
+        let (ranked, _) = rank_candidates(&[candidate], &[], &policy, &device, &delivery);
+        assert_eq!(ranked.len(), 1);
+        (ranked[0].predicted_mode, ranked[0].total_score)
+    };
+    let measured = score("hevc", 2, true);
+    assert_eq!(measured.0, DeliveryMode::DirectStream);
+    assert_eq!(measured.1 - score("hevc", 2, false).1, 80);
+    assert_eq!(score("hevc", 6, true).0, DeliveryMode::AudioTranscode);
+    assert_eq!(score("h264", 2, true).0, DeliveryMode::VideoTranscode);
+    assert_eq!(score("h264", 6, true).0, DeliveryMode::VideoTranscode);
 }
