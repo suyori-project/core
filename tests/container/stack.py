@@ -17,7 +17,7 @@ ENGINE = os.environ.get("CONTAINER_ENGINE", "docker")
 CORE = os.environ.get("CORE_IMAGE", "suyori-core:test")
 RUNNER = os.environ.get(
     "RUNNER_IMAGE",
-    "ghcr.io/suyori-project/plugin-runner@sha256:5227c7a3f7ac9daa4941e4ec7429ec023430c81eb9a5a06828b331b673cf556b",
+    "ghcr.io/suyori-project/plugin-runner@sha256:2ffc5f9fda3c6455a8327068c2c193c8065c1e42292b76836794f2149ef0f91f",
 )
 WORKER = os.environ.get(
     "WORKER_IMAGE",
