@@ -102,6 +102,12 @@ identity:
         watch_together_host: true
     group_mappings:
       owners: [owner]
+media_relay:
+  public_base_url: "https://watch.example.test/media"
+  internal_base_url: "http://127.0.0.1:8082/media"
+  control_endpoint: "http://127.0.0.1:9091"
+  ticket_signing_key_file: "file:///run/secrets/relay-signing-key"
+  ticket_ttl_seconds: 900
 library_sync:
   trackers:
 {trackers_yaml}
@@ -197,3 +203,6 @@ mod ingest_cases;
 
 #[path = "sync_and_playback/playback_cases.rs"]
 mod playback_cases;
+
+#[path = "sync_and_playback/relay_cases.rs"]
+mod relay_cases;

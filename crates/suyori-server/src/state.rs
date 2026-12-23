@@ -35,6 +35,7 @@ use uuid::Uuid;
 
 use crate::metrics::MetricsRegistry;
 use crate::registry::PluginRegistry;
+use crate::relay::TicketSigner;
 use crate::store::{DataStore, SecretCipher};
 
 /// Runtime secrets loaded strictly from `file://` URIs at startup.
@@ -44,6 +45,10 @@ pub struct CoreSecrets {
     pub cipher: SecretCipher,
     /// Optional inbound SCIM 2.0 bearer token loaded from `identity.scim_bearer_token_file`.
     pub scim_bearer_token: Option<String>,
+    /// Optional HMAC-SHA256 signing key loaded from `media_relay.ticket_signing_key_file`.
+    pub relay_ticket_signing_key: Option<Vec<u8>>,
+    /// Optional internal bearer token loaded from `media_relay.control_auth_token_file`.
+    pub relay_control_auth_token: Option<String>,
 }
 
 #[cfg(test)]
@@ -52,6 +57,8 @@ impl Default for CoreSecrets {
         Self {
             cipher: SecretCipher::from_key_material(b"suyori-unit-test-ephemeral-kek"),
             scim_bearer_token: None,
+            relay_ticket_signing_key: Some(b"suyori-unit-test-relay-signing-key-32b!".to_vec()),
+            relay_control_auth_token: None,
         }
     }
 }
@@ -79,8 +86,10 @@ pub struct CoreState {
     pub(crate) leases: ActiveLeases,
     /// Authoritative persistence store (`Postgres` in production, `Memory` in unit tests).
     pub store: DataStore,
-    /// Cryptographic keys and inbound SCIM bearer secret.
+    /// Cryptographic keys and inbound SCIM / relay control secrets.
     pub secrets: CoreSecrets,
+    /// Optional HMAC-SHA256 signer for opaque `/media/` relay tickets.
+    pub relay_signer: Option<TicketSigner>,
     /// HTTP client used for fetching sidecar subtitles cleanly.
     pub http_client: reqwest::Client,
     pub(crate) prewarm_slots: Arc<tokio::sync::Semaphore>,
@@ -210,6 +219,17 @@ impl CoreState {
             .build()
             .map_err(|err| format!("failed constructing HTTP client: {err}"))?;
 
+        let relay_signer = if effective_config.config.media_relay.is_some() {
+            let key = secrets.relay_ticket_signing_key.clone().ok_or_else(|| {
+                "media_relay is configured but ticket_signing_key_file was not loaded".to_owned()
+            })?;
+            Some(TicketSigner::new(key).map_err(|_| {
+                "media_relay.ticket_signing_key_file must contain at least 16 bytes".to_owned()
+            })?)
+        } else {
+            None
+        };
+
         Ok(Arc::new(Self {
             effective_config,
             started_at: OffsetDateTime::now_utc(),
@@ -224,6 +244,7 @@ impl CoreState {
             leases,
             store,
             secrets,
+            relay_signer,
             http_client,
             prewarm_slots: Arc::new(tokio::sync::Semaphore::new(16)),
         }))

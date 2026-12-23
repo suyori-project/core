@@ -12,6 +12,7 @@ pub mod auth_ctx;
 pub mod metrics;
 pub mod ops;
 pub mod registry;
+pub mod relay;
 mod runtime;
 pub mod state;
 pub mod store;
@@ -19,6 +20,7 @@ pub mod store;
 pub use api::{build_ops_axum_router, build_public_axum_router, build_public_router};
 pub use ops::build_ops_router;
 pub use registry::PluginRegistry;
+pub use relay::{build_relay_control_axum_router, build_relay_control_router};
 pub use state::{CoreSecrets, CoreState};
 
 #[cfg(test)]

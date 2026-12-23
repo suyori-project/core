@@ -1,8 +1,8 @@
-//! Choose direct delivery or open a real transform on a compatible worker.
+//! Choose direct `/media/` relay delivery or open a real transform on a compatible worker.
 
 mod assets;
 mod worker;
-use assets::assets;
+use assets::{assets, relay_assets};
 use suyori_config::DeliveryPolicyConfig;
 use suyori_contracts::suyori::api::v1::ResolvePlaybackResponse;
 use suyori_contracts::suyori::common::v1::{
@@ -14,16 +14,85 @@ use suyori_contracts::suyori::plugin::v1::{
 };
 use suyori_domain::playback::{
     ClientProfile, DeliveryMode, FallbackDecisionRecord, FallbackTraceRecord, StreamSpec,
-    TransformWorkerSnapshot, negotiate_delivery,
+    TransformWorkerSnapshot, negotiate_delivery_with_options,
 };
 use time::OffsetDateTime;
 pub(super) use worker::{Worker, capabilities};
 
-use crate::ops::to_proto_delivery_mode;
+use crate::api::conversions::proto_ts_to_offset;
+use crate::registry::chrono_to_proto_ts;
+use crate::relay::{GrantAudience, GrantRequest, TicketKind, issue_grant};
 use crate::state::CoreState;
 
 use super::cleanup::PendingPlayback;
 use super::helpers::{normalize_container, valid_url};
+use super::source::OpenedSource;
+
+/// Reason a candidate could not be delivered during the current pass.
+pub(super) enum DeliverError {
+    /// Only Tier 6 (last-resort video transcode) is viable, deferred until Tier 5 alternatives run.
+    DeferredVideoTranscode,
+    /// No permitted direct or transform path succeeded.
+    Failed(String),
+}
+
+/// Mint a signed `/media/streams/` grant for an upstream descriptor and return a scrubbed copy
+/// containing ZERO upstream URLs or upstream headers.
+pub(super) async fn mint_stream_grant(
+    state: &CoreState,
+    pending: &mut PendingPlayback,
+    source: &OpenedSource,
+    audience: GrantAudience,
+) -> Result<MediaStreamDescriptor, String> {
+    let minted = issue_grant(
+        state,
+        GrantRequest {
+            session_id: pending.id.id,
+            kind: TicketKind::Stream,
+            audience,
+            upstream_url: source.descriptor.stream_url.clone(),
+            upstream_headers: source
+                .descriptor
+                .required_headers
+                .iter()
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect(),
+            content_type: container_content_type(&source.descriptor.container),
+            content_length: (source.descriptor.size_bytes > 0)
+                .then_some(source.descriptor.size_bytes),
+            supports_byte_range: source.descriptor.supports_byte_range,
+            upstream_expires_at: source
+                .descriptor
+                .expires_at
+                .as_option()
+                .and_then(proto_ts_to_offset),
+            allow_private_upstream: source.allow_private_upstream,
+            renewal: source.renewal.clone(),
+        },
+    )
+    .await?;
+    pending.has_relay_grants = true;
+    let mut relayed = source.descriptor.clone();
+    relayed.stream_url = minted.url;
+    relayed.required_headers.clear();
+    relayed.delivery_mode = WireMode::DELIVERY_MODE_DIRECT_STREAM.into();
+    relayed.expires_at = Some(chrono_to_proto_ts(minted.expires_at)).into();
+    if audience == GrantAudience::Internal {
+        relayed.session_id.clear();
+    }
+    Ok(relayed)
+}
+
+fn container_content_type(container: &str) -> Option<String> {
+    let mime = match normalize_container(container).as_str() {
+        "mp4" | "fmp4" => "video/mp4",
+        "mkv" => "video/x-matroska",
+        "webm" => "video/webm",
+        "ts" | "mpegts" => "video/mp2t",
+        _ => return None,
+    };
+    Some(mime.to_owned())
+}
 
 pub(super) struct Delivery<'a> {
     pub state: &'a CoreState,
@@ -43,47 +112,61 @@ impl Delivery<'_> {
             .release
             .compatible_hdr(&spec.hdr_profile, &self.profile.hdr_profiles)
             .to_owned();
-        if !self.client.supports_custom_headers && !stream.required_headers.is_empty() {
-            // A player unable to send source headers needs a separate worker URL.
-            spec.container.clear();
-        }
         spec
     }
 
     pub async fn deliver(
         &self,
-        source: &MediaStreamDescriptor,
+        source: &OpenedSource,
+        worker_input: Option<&MediaStreamDescriptor>,
         pending: &mut PendingPlayback,
         decisions: &mut Vec<FallbackDecisionRecord>,
+        allow_video_transcode_this_pass: bool,
     ) -> Result<
         (
             MediaStreamDescriptor,
             FallbackTraceRecord,
             ResolvePlaybackResponse,
         ),
-        String,
+        DeliverError,
     > {
-        let spec = self.spec(source);
-        let err = match negotiate_delivery(
+        let spec = self.spec(&source.descriptor);
+        let err = match negotiate_delivery_with_options(
             &spec,
             self.profile,
             self.policy,
             None,
             decisions.clone(),
             OffsetDateTime::now_utc(),
+            false,
         ) {
             Ok(trace) => {
-                let mut direct = source.clone();
-                direct.delivery_mode = to_proto_delivery_mode(trace.selected_mode).into();
+                let direct = mint_stream_grant(self.state, pending, source, GrantAudience::Public)
+                    .await
+                    .map_err(DeliverError::Failed)?;
                 return Ok((direct, trace, ResolvePlaybackResponse::default()));
             }
             Err(e) => e,
         };
         let workers = self.state.plugins.by_category("playback_transform");
         if workers.is_empty() {
-            return Err(err.to_string());
+            return Err(DeliverError::Failed(err.to_string()));
         }
 
+        // Workers fetch exclusively through an authorized internal `/media/` ticket.
+        let owned_worker_input;
+        let internal_source = match worker_input {
+            Some(existing) => existing,
+            None => {
+                owned_worker_input =
+                    mint_stream_grant(self.state, pending, source, GrantAudience::Internal)
+                        .await
+                        .map_err(DeliverError::Failed)?;
+                &owned_worker_input
+            }
+        };
+
+        let mut saw_deferred_video_transcode = false;
         for entry in workers {
             let plugin = &entry.config.id;
             let reject = |reason: &str| FallbackDecisionRecord {
@@ -99,21 +182,39 @@ impl Delivery<'_> {
                 decisions.push(reject("worker capabilities unavailable"));
                 continue;
             };
-            let mut trace = match negotiate_delivery(
+            let mut trace = match negotiate_delivery_with_options(
                 &spec,
                 self.profile,
                 self.policy,
                 Some(&worker),
                 decisions.clone(),
                 OffsetDateTime::now_utc(),
+                allow_video_transcode_this_pass,
             ) {
                 Ok(trace) => trace,
                 Err(e) => {
-                    decisions.push(reject(&e.to_string()));
+                    if !allow_video_transcode_this_pass
+                        && self.policy.allow_video_transcode
+                        && worker
+                            .supported_modes
+                            .contains(&DeliveryMode::VideoTranscode)
+                    {
+                        saw_deferred_video_transcode = true;
+                        decisions.push(FallbackDecisionRecord {
+                            step: "video_transcode".into(),
+                            candidate_id: plugin.clone(),
+                            outcome: "deferred".into(),
+                            reason: "deferring video transcode until compatible alternatives are checked"
+                                .into(),
+                        });
+                    } else {
+                        decisions.push(reject(&e.to_string()));
+                    }
                     continue;
                 }
             };
             let mut limits = limits(&worker, self.policy);
+            limits.allow_video_transcode &= allow_video_transcode_this_pass;
             // The wire descriptor has no depth or channel fields. Never let a
             // worker copy a known incompatible track on its own probe.
             if spec.exceeds_depth(self.profile) {
@@ -124,7 +225,7 @@ impl Delivery<'_> {
                 limits.allow_lossless_remux = false;
             }
             let request = StartTransformSessionRequest {
-                source_stream: Some(source.clone()).into(),
+                source_stream: Some(internal_source.clone()).into(),
                 client: Some(self.client.clone()).into(),
                 limits: Some(limits.clone()).into(),
                 ..Default::default()
@@ -133,9 +234,13 @@ impl Delivery<'_> {
                 decisions.push(reject("transform startup failed"));
                 continue;
             };
-            let Some((stream, mode)) = validated(&response, &limits, source, self.client) else {
+            let Some((raw_stream, mode)) =
+                validated(&response, &limits, internal_source, self.client)
+            else {
                 decisions.push(reject("invalid transform output"));
-                return Err("worker did not return a policy-compliant output".into());
+                return Err(DeliverError::Failed(
+                    "worker did not return a policy-compliant output".into(),
+                ));
             };
             // The worker probes the actual tracks. File-name hints can be incomplete.
             if mode != trace.selected_mode {
@@ -150,14 +255,73 @@ impl Delivery<'_> {
                 outcome: "selected".into(),
                 reason: format!("worker opened {mode:?} output"),
             });
-            let Some(assets) = assets(response, plugin, &stream.stream_url, &source.stream_url)
-            else {
+            let raw_stream_url = raw_stream.stream_url.clone();
+            let worker_expires = raw_stream
+                .expires_at
+                .as_option()
+                .and_then(proto_ts_to_offset);
+            let Some(validated_assets) = assets(
+                response,
+                plugin,
+                &raw_stream_url,
+                &internal_source.stream_url,
+            ) else {
                 decisions.push(reject("invalid worker assets"));
-                return Err("worker returned invalid media assets".into());
+                return Err(DeliverError::Failed(
+                    "worker returned invalid media assets".into(),
+                ));
             };
-            return Ok((stream, trace, assets));
+            let minted = issue_grant(
+                self.state,
+                GrantRequest {
+                    session_id: pending.id.id,
+                    kind: TicketKind::Stream,
+                    audience: GrantAudience::Public,
+                    upstream_url: raw_stream_url,
+                    upstream_headers: raw_stream
+                        .required_headers
+                        .iter()
+                        .map(|(k, v)| (k.clone(), v.clone()))
+                        .collect(),
+                    content_type: container_content_type(&raw_stream.container),
+                    content_length: (raw_stream.size_bytes > 0).then_some(raw_stream.size_bytes),
+                    // Progressive transform outputs accept bounded Range requests while writing
+                    // and full byte-range seeks once finalized; forward Range through media-relay.
+                    supports_byte_range: raw_stream.supports_byte_range
+                        || !normalize_container(&raw_stream.container).eq_ignore_ascii_case("hls"),
+                    upstream_expires_at: worker_expires,
+                    allow_private_upstream: true,
+                    renewal: None,
+                },
+            )
+            .await
+            .map_err(DeliverError::Failed)?;
+            pending.has_relay_grants = true;
+            let mut relayed_stream = raw_stream;
+            relayed_stream.stream_url = minted.url;
+            relayed_stream.required_headers.clear();
+            relayed_stream.expires_at = Some(chrono_to_proto_ts(minted.expires_at)).into();
+            let Some(relayed_assets) = relay_assets(
+                self.state,
+                pending,
+                validated_assets,
+                Some(minted.expires_at),
+            )
+            .await
+            else {
+                decisions.push(reject("failed relaying worker assets"));
+                return Err(DeliverError::Failed(
+                    "failed issuing relay grants for worker assets".into(),
+                ));
+            };
+            return Ok((relayed_stream, trace, relayed_assets));
         }
-        Err("no configured worker could deliver this stream under the current policy".into())
+        if saw_deferred_video_transcode {
+            return Err(DeliverError::DeferredVideoTranscode);
+        }
+        Err(DeliverError::Failed(
+            "no configured worker could deliver this stream under the current policy".into(),
+        ))
     }
 }
 

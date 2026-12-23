@@ -79,6 +79,13 @@ pub(crate) struct MemorySession {
     prewarm_started: bool,
 }
 
+#[cfg(test)]
+impl MemorySession {
+    pub(crate) fn is_live(&self) -> bool {
+        !self.stopping && self.expires_at > OffsetDateTime::now_utc()
+    }
+}
+
 pub(super) fn seal(
     id: PlaybackId,
     cipher: &SecretCipher,

@@ -42,9 +42,13 @@ pub(super) fn summary(client: &ClientCapabilities) -> ClientCapabilities {
         max_audio_channels: client.max_audio_channels,
         supports_embedded_fonts: client.supports_embedded_fonts,
         supports_chapters: client.supports_chapters,
-        supports_direct_redirect: client.supports_direct_redirect,
         supports_custom_headers: client.supports_custom_headers,
         max_bit_depth: client.max_bit_depth,
+        supports_webgpu: client.supports_webgpu,
+        supplemental_video_codecs: labels(&client.supplemental_video_codecs),
+        supplemental_audio_codecs: labels(&client.supplemental_audio_codecs),
+        supported_subtitle_renderers: labels(&client.supported_subtitle_renderers),
+        supports_tone_mapping: client.supports_tone_mapping,
         ..Default::default()
     }
 }
@@ -60,18 +64,48 @@ pub(super) fn compatible(
         hint.as_ref()
             .is_none_or(|v| supported.iter().any(|s| s.eq_ignore_ascii_case(v)))
     };
+    let matches_any = |hint: &Option<String>, native: &[String], supplemental: &[String]| {
+        hint.as_ref().is_none_or(|v| {
+            native.iter().any(|s| s.eq_ignore_ascii_case(v))
+                || supplemental.iter().any(|s| s.eq_ignore_ascii_case(v))
+        })
+    };
     let within = |value: Option<u32>, limit: u32| limit == 0 || value.is_none_or(|v| v <= limit);
     let hdr = release.compatible_hdr(&release.hdr_profile, &client.hdr_profiles);
+    let hdr_ok = hdr.is_empty()
+        || client.hdr_profiles.iter().any(|v| v == hdr)
+        || (client.supports_tone_mapping && hdr != "unknown");
+    let supp_video = release.video_codec.as_deref().is_some_and(|v| {
+        client
+            .supplemental_video_codecs
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(v))
+    });
+    let supp_audio = release.audio_codec.as_deref().is_some_and(|v| {
+        client
+            .supplemental_audio_codecs
+            .iter()
+            .any(|s| s.eq_ignore_ascii_case(v))
+    });
     matches(&release.container, &client.direct_containers)
-        && matches(&release.video_codec, &client.video_codecs)
-        && matches(&release.audio_codec, &client.audio_codecs)
-        && (hdr.is_empty() || client.hdr_profiles.iter().any(|v| v == hdr))
-        && within(release.height, limits.max_height)
-        && client.supports_depth(
-            release.video_codec.as_deref().unwrap_or_default(),
-            release.bit_depth,
+        && matches_any(
+            &release.video_codec,
+            &client.video_codecs,
+            &client.supplemental_video_codecs,
         )
-        && within(release.audio_channels, limits.max_audio_channels)
+        && matches_any(
+            &release.audio_codec,
+            &client.audio_codecs,
+            &client.supplemental_audio_codecs,
+        )
+        && hdr_ok
+        && within(release.height, limits.max_height)
+        && (supp_video
+            || client.supports_depth(
+                release.video_codec.as_deref().unwrap_or_default(),
+                release.bit_depth,
+            ))
+        && (supp_audio || within(release.audio_channels, limits.max_audio_channels))
 }
 
 #[cfg(test)]

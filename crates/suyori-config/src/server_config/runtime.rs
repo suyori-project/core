@@ -51,6 +51,66 @@ pub struct PostgresConfig {
     pub tls_mode: String,
 }
 
+/// Active cross-replica revocation stream heartbeat, replay, and fail-closed settings.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RelayRevocationConfig {
+    /// Interval in seconds between `WatchRevocations` liveness heartbeats emitted by Core.
+    #[serde(default = "default_relay_heartbeat_seconds")]
+    pub heartbeat_seconds: u64,
+    /// Maximum duration in seconds without a revocation stream heartbeat before `media-relay`
+    /// treats cached grants as stale.
+    #[serde(default = "default_relay_staleness_window_seconds")]
+    pub staleness_window_seconds: u64,
+    /// Number of recent revocation events retained by Core for reconnecting replicas before
+    /// emitting `FULL_CLEAR`.
+    #[serde(default = "default_relay_replay_buffer_size")]
+    pub replay_buffer_size: usize,
+    /// When true, `media-relay` rejects cached grants once `staleness_window_seconds` elapses
+    /// without a live `WatchRevocations` stream.
+    #[serde(default = "default_true")]
+    pub fail_closed: bool,
+}
+
+impl Default for RelayRevocationConfig {
+    fn default() -> Self {
+        Self {
+            heartbeat_seconds: default_relay_heartbeat_seconds(),
+            staleness_window_seconds: default_relay_staleness_window_seconds(),
+            replay_buffer_size: default_relay_replay_buffer_size(),
+            fail_closed: true,
+        }
+    }
+}
+
+/// Declarative server-mediated `/media/` relay endpoints, ticket signing, and revocation bounds.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MediaRelayConfig {
+    /// Public HTTP(S) base URL or root-relative path prefix (e.g. `/media` or
+    /// `https://media.example.org/media`) emitted to clients for `/media/` streams and assets.
+    pub public_base_url: String,
+    /// Optional internal HTTP(S) base URL used when issuing `/media/` tickets to server-side
+    /// consumers such as transform workers. Defaults to `public_base_url` when omitted.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub internal_base_url: Option<String>,
+    /// Optional isolated internal address:port where Core serves `RelayControlService`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_listen: Option<String>,
+    /// Internal ConnectRPC endpoint used by `media-relay` instances to call `RelayControlService`.
+    pub control_endpoint: String,
+    /// Optional `file://` bearer token authenticating `media-relay` requests to `RelayControlService`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub control_auth_token_file: Option<String>,
+    /// Lifetime in seconds for opaque signed `/media/` tickets before renewal is required.
+    #[serde(default = "default_ticket_ttl_seconds")]
+    pub ticket_ttl_seconds: u64,
+    /// Mounted `file://` key used by Core to sign `/media/` tickets and by `media-relay` to
+    /// validate them locally.
+    pub ticket_signing_key_file: String,
+    /// Active cross-replica revocation stream configuration.
+    #[serde(default)]
+    pub revocation: RelayRevocationConfig,
+}
+
 /// Cryptographic key file paths.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct SecurityConfig {
@@ -205,4 +265,16 @@ const fn default_timeout_ms() -> u64 {
 }
 const fn default_max_concurrency() -> usize {
     8
+}
+const fn default_ticket_ttl_seconds() -> u64 {
+    900
+}
+const fn default_relay_heartbeat_seconds() -> u64 {
+    15
+}
+const fn default_relay_staleness_window_seconds() -> u64 {
+    60
+}
+const fn default_relay_replay_buffer_size() -> usize {
+    4096
 }

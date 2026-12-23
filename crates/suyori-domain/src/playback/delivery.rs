@@ -38,47 +38,82 @@ impl StreamSpec {
 pub(super) fn predict_delivery_mode(
     spec: &StreamSpec,
     client: &ClientProfile,
-    policy: &DeliveryPolicyConfig,
+    _policy: &DeliveryPolicyConfig,
 ) -> DeliveryMode {
     let container_ok = matches_capability(&client.direct_containers, &spec.container);
-    let video_ok = matches_capability(&client.video_codecs, &spec.video_codec)
+    let hdr_ok = hdr_compatible(client, &spec.hdr_profile);
+    let height_ok = client.max_height == 0 || spec.height <= client.max_height;
+    let native_video_ok = matches_capability(&client.video_codecs, &spec.video_codec)
         && !spec.exceeds_depth(client)
-        && (client.max_height == 0 || spec.height <= client.max_height)
-        && matches_capability(&client.hdr_profiles, &spec.hdr_profile);
-    let audio_ok = matches_capability(&client.audio_codecs, &spec.audio_codec)
+        && height_ok
+        && hdr_ok;
+    let supp_video_ok = matches_capability(&client.supplemental_video_codecs, &spec.video_codec)
+        && height_ok
+        && hdr_ok;
+    let native_audio_ok = matches_capability(&client.audio_codecs, &spec.audio_codec)
         && !spec.exceeds_channels(client);
+    let supp_audio_ok = matches_capability(&client.supplemental_audio_codecs, &spec.audio_codec);
 
-    if container_ok && video_ok && audio_ok {
-        if policy.prefer_direct_redirect
-            && client.supports_direct_redirect
-            && spec.supports_direct_redirect
-        {
-            DeliveryMode::DirectRedirect
-        } else {
-            DeliveryMode::DirectStream
-        }
-    } else if video_ok && audio_ok {
+    let video_client_ok = native_video_ok || supp_video_ok;
+    let audio_client_ok = native_audio_ok || supp_audio_ok;
+
+    // Core always mediates direct play through `/media/` using `DirectStream` (ADR-0011).
+    if container_ok && video_client_ok && audio_client_ok {
+        DeliveryMode::DirectStream
+    } else if native_video_ok && native_audio_ok {
         DeliveryMode::LosslessRemux
-    } else if video_ok {
+    } else if native_video_ok {
         DeliveryMode::AudioTranscode
     } else {
         DeliveryMode::VideoTranscode
     }
 }
 
+fn hdr_compatible(client: &ClientProfile, hdr_profile: &str) -> bool {
+    matches_capability(&client.hdr_profiles, hdr_profile)
+        || (client.supports_tone_mapping && !hdr_profile.is_empty() && hdr_profile != "unknown")
+}
+
 /// Negotiate the highest-fidelity permitted delivery path for a resolved stream,
-/// cascading strictly from Direct Redirect/Stream -> Lossless Remux -> Audio Transcode ->
-/// Last-Resort HW Video Transcode (only if policy + optional transform worker allow).
+/// cascading strictly from:
+/// 1. Client-side original-quality playback via `/media/` relay (WebGPU/WebCodecs/native)
+/// 2. Client-side demuxing & supplemental decoding (WASM/WGSL) via `/media/` relay
+/// 3. Progressive server-side lossless remux via optional `worker-ffmpeg`
+/// 4. Progressive server-side audio-only transcode via optional `worker-ffmpeg`
+/// 5. (Caller evaluates alternative compatible release candidates before Tier 6)
+/// 6. Last-resort progressive server-side video transcode (only when policy & caller allow)
 pub fn negotiate_delivery(
+    stream: &StreamSpec,
+    client: &ClientProfile,
+    policy: &DeliveryPolicyConfig,
+    worker: Option<&TransformWorkerSnapshot>,
+    prior_decisions: Vec<FallbackDecisionRecord>,
+    now: OffsetDateTime,
+) -> Result<FallbackTraceRecord, DomainError> {
+    negotiate_delivery_with_options(
+        stream,
+        client,
+        policy,
+        worker,
+        prior_decisions,
+        now,
+        policy.allow_video_transcode,
+    )
+}
+
+/// Same as [`negotiate_delivery`], allowing callers to defer last-resort video transcoding
+/// (Tier 6) until alternative compatible release candidates (Tier 5) have been evaluated.
+pub fn negotiate_delivery_with_options(
     stream: &StreamSpec,
     client: &ClientProfile,
     policy: &DeliveryPolicyConfig,
     worker: Option<&TransformWorkerSnapshot>,
     mut prior_decisions: Vec<FallbackDecisionRecord>,
     now: OffsetDateTime,
+    allow_video_transcode_this_pass: bool,
 ) -> Result<FallbackTraceRecord, DomainError> {
     let container_ok = matches_capability(&client.direct_containers, &stream.container);
-    let hdr_ok = matches_capability(&client.hdr_profiles, &stream.hdr_profile);
+    let hdr_ok = hdr_compatible(client, &stream.hdr_profile);
     let height_ok = client.max_height == 0 || stream.height <= client.max_height;
     let video_ok = matches_capability(&client.video_codecs, &stream.video_codec)
         && hdr_ok
@@ -87,25 +122,22 @@ pub fn negotiate_delivery(
     let audio_ok = matches_capability(&client.audio_codecs, &stream.audio_codec)
         && !stream.exceeds_channels(client);
 
-    // Step 1: Direct play (CDN redirect preferred over proxied direct stream).
+    // Tier 1: Client-side original-quality playback via `/media/` relay (WebGPU/WebCodecs/native).
     if container_ok && video_ok && audio_ok {
-        let mode = if policy.prefer_direct_redirect
-            && client.supports_direct_redirect
-            && stream.supports_direct_redirect
-        {
-            DeliveryMode::DirectRedirect
+        let engine_note = if client.supports_webgpu {
+            "client supports container, codecs, resolution, and HDR via WebGPU/relay"
         } else {
-            DeliveryMode::DirectStream
+            "client supports container, codecs, resolution, and HDR via relay"
         };
         prior_decisions.push(FallbackDecisionRecord {
             step: "direct_play".into(),
             candidate_id: stream.source_plugin_id.clone(),
             outcome: "selected".into(),
-            reason: "client supports container, codecs, resolution and HDR profile".into(),
+            reason: engine_note.into(),
         });
         return Ok(FallbackTraceRecord {
             trace_id: Uuid::now_v7(),
-            selected_mode: mode,
+            selected_mode: DeliveryMode::DirectStream,
             selected_source_plugin_id: stream.source_plugin_id.clone(),
             transform_worker_plugin_id: String::new(),
             selected_hw_accel: "none".into(),
@@ -119,11 +151,54 @@ pub fn negotiate_delivery(
         candidate_id: stream.source_plugin_id.clone(),
         outcome: "skipped".into(),
         reason: format!(
-            "direct play incompatible (container_ok={container_ok}, video_ok={video_ok}, audio_ok={audio_ok}, hdr_ok={hdr_ok}, height_ok={height_ok})"
+            "native direct play incompatible (container_ok={container_ok}, video_ok={video_ok}, audio_ok={audio_ok}, hdr_ok={hdr_ok}, height_ok={height_ok})"
         ),
     });
 
-    // Transform steps require an active optional worker under concurrency caps.
+    // Tier 2: Client-side demuxing & supplemental decoding (WASM/WGSL) via `/media/` relay.
+    let supp_video_ok = video_ok
+        || (matches_capability(&client.supplemental_video_codecs, &stream.video_codec)
+            && hdr_ok
+            && height_ok);
+    let supp_audio_ok =
+        audio_ok || matches_capability(&client.supplemental_audio_codecs, &stream.audio_codec);
+    if container_ok && supp_video_ok && supp_audio_ok {
+        prior_decisions.push(FallbackDecisionRecord {
+            step: "client_supplemental_decode".into(),
+            candidate_id: stream.source_plugin_id.clone(),
+            outcome: "selected".into(),
+            reason: format!(
+                "client supplemental decoder handles original stream via relay (video_codec={}, audio_codec={}, webgpu={}, tone_map={})",
+                stream.video_codec,
+                stream.audio_codec,
+                client.supports_webgpu,
+                client.supports_tone_mapping
+            ),
+        });
+        return Ok(FallbackTraceRecord {
+            trace_id: Uuid::now_v7(),
+            selected_mode: DeliveryMode::DirectStream,
+            selected_source_plugin_id: stream.source_plugin_id.clone(),
+            transform_worker_plugin_id: String::new(),
+            selected_hw_accel: "none".into(),
+            decisions: prior_decisions,
+            evaluated_at: now,
+        });
+    }
+
+    if !client.supplemental_video_codecs.is_empty() || !client.supplemental_audio_codecs.is_empty()
+    {
+        prior_decisions.push(FallbackDecisionRecord {
+            step: "client_supplemental_decode".into(),
+            candidate_id: stream.source_plugin_id.clone(),
+            outcome: "skipped".into(),
+            reason: format!(
+                "client supplemental decoders incompatible (container_ok={container_ok}, video_ok={supp_video_ok}, audio_ok={supp_audio_ok})"
+            ),
+        });
+    }
+
+    // Transform steps (Tiers 3, 4, 6) require an active optional worker under concurrency caps.
     let Some(w) = worker else {
         prior_decisions.push(FallbackDecisionRecord {
             step: "transform_worker".into(),
@@ -146,6 +221,7 @@ pub fn negotiate_delivery(
         )));
     }
 
+    // Tier 3: Progressive server-side lossless remux.
     // An absent filename hint is never enough to authorize direct playback.
     // A worker can probe actual tracks and must return compliant output.
     let copy_video = video_ok
@@ -161,7 +237,7 @@ pub fn negotiate_delivery(
                 step: "remux".into(),
                 candidate_id: w.plugin_id.clone(),
                 outcome: "selected".into(),
-                reason: "lossless container remux".into(),
+                reason: "progressive lossless container remux".into(),
             });
             return Ok(FallbackTraceRecord {
                 trace_id: Uuid::now_v7(),
@@ -181,7 +257,7 @@ pub fn negotiate_delivery(
         });
     }
 
-    // Step 3: Audio-only transcode (video + HDR copied untouched).
+    // Tier 4: Progressive server-side audio-only transcode (video + HDR copied untouched).
     if copy_video {
         if policy.allow_audio_transcode
             && w.supported_modes.contains(&DeliveryMode::AudioTranscode)
@@ -192,7 +268,7 @@ pub fn negotiate_delivery(
                 candidate_id: w.plugin_id.clone(),
                 outcome: "selected".into(),
                 reason: format!(
-                    "video stream `{}` copied untouched; audio `{}` transcoded",
+                    "video stream `{}` copied untouched; audio `{}` transcoded progressively",
                     stream.video_codec, stream.audio_codec
                 ),
             });
@@ -214,17 +290,31 @@ pub fn negotiate_delivery(
         });
     }
 
-    // Step 4: Last-resort HW-accelerated video transcode.
-    if policy.allow_video_transcode
+    // Tier 6 (after caller checks Tier 5 alternative release candidates):
+    // Last-resort progressive server-side video transcode.
+    let video_transcode_possible = policy.allow_video_transcode
         && w.supported_modes.contains(&DeliveryMode::VideoTranscode)
-        && worker_preserves_fidelity(w, policy, true)
-    {
+        && worker_preserves_fidelity(w, policy, true);
+    if video_transcode_possible && !allow_video_transcode_this_pass {
+        prior_decisions.push(FallbackDecisionRecord {
+            step: "video_transcode".into(),
+            candidate_id: w.plugin_id.clone(),
+            outcome: "deferred".into(),
+            reason:
+                "deferring last-resort video transcode until compatible alternatives are evaluated"
+                    .into(),
+        });
+        return Err(DomainError::PlaybackUnavailable(
+            "video transcode deferred pending compatible alternative candidates".into(),
+        ));
+    }
+    if allow_video_transcode_this_pass && video_transcode_possible {
         let hw = select_hw_accel(&policy.preferred_hw_accel, &w.hardware_accel);
         prior_decisions.push(FallbackDecisionRecord {
             step: "video_transcode".into(),
             candidate_id: w.plugin_id.clone(),
             outcome: "selected".into(),
-            reason: format!("last-resort video transcode using hw_accel `{hw}`"),
+            reason: format!("last-resort progressive video transcode using hw_accel `{hw}`"),
         });
         return Ok(FallbackTraceRecord {
             trace_id: Uuid::now_v7(),

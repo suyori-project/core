@@ -29,6 +29,9 @@ pub struct ServerConfig {
     pub database: DatabaseConfig,
     /// File paths for cryptographic keys.
     pub security: SecurityConfig,
+    /// Optional server-mediated `/media/` relay configuration.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub media_relay: Option<MediaRelayConfig>,
     /// Modular infrastructure backend selections.
     pub infrastructure: InfrastructureConfig,
     /// Registered out-of-process ConnectRPC plugins.
@@ -309,6 +312,15 @@ impl ServerConfig {
             }
         }
 
+        if let Some(relay) = &self.media_relay
+            && relay.control_listen.is_none()
+            && self.server.ops_listen.is_none()
+        {
+            return Err(ConfigError::IncompatibleTopology(
+                "media_relay requires media_relay.control_listen or server.ops_listen so RelayControlService stays on an internal listener".into(),
+            ));
+        }
+
         Ok(())
     }
 
@@ -334,6 +346,12 @@ impl ServerConfig {
         }
         if cloned.identity.scim_bearer_token_file.is_some() {
             cloned.identity.scim_bearer_token_file = Some("[REDACTED]".into());
+        }
+        if let Some(relay) = &mut cloned.media_relay {
+            relay.ticket_signing_key_file = "[REDACTED]".into();
+            if relay.control_auth_token_file.is_some() {
+                relay.control_auth_token_file = Some("[REDACTED]".into());
+            }
         }
         for plugin in &mut cloned.plugins {
             for val in plugin.secret_files.values_mut() {

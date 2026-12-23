@@ -68,6 +68,39 @@ pub(super) async fn enrich(
                 plugin: track.source_plugin_id.clone(),
                 id: sub.item_id.clone(),
             };
+            if let Ok(signed) = storage_url(state, item.clone()).await {
+                let content_type = match format {
+                    "vtt" | "webvtt" => "text/vtt; charset=utf-8",
+                    _ => "text/plain; charset=utf-8",
+                };
+                if let Ok(minted) = crate::relay::issue_grant(
+                    state,
+                    crate::relay::GrantRequest {
+                        session_id: pending.id.id,
+                        kind: crate::relay::TicketKind::Asset,
+                        audience: crate::relay::GrantAudience::Public,
+                        upstream_url: signed.url,
+                        upstream_headers: signed.headers.into_iter().collect(),
+                        content_type: Some(content_type.to_owned()),
+                        content_length: None,
+                        supports_byte_range: true,
+                        upstream_expires_at: signed
+                            .expires_at
+                            .as_option()
+                            .and_then(crate::api::conversions::proto_ts_to_offset),
+                        allow_private_upstream: true,
+                        renewal: Some(crate::relay::RenewalRecipe::Storage {
+                            plugin: item.plugin.clone(),
+                            item_id: item.id.clone(),
+                        }),
+                    },
+                )
+                .await
+                {
+                    pending.has_relay_grants = true;
+                    track.url = Some(minted.url);
+                }
+            }
             register_track(
                 pending,
                 &mut track,

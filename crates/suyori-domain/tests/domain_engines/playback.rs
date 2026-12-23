@@ -44,6 +44,7 @@ fn playback_guardrails_and_delivery_negotiation_cascade_transparently() {
         max_h264_bit_depth: 0,
         max_audio_channels: 0,
         supports_direct_redirect: true,
+        ..Default::default()
     };
 
     let candidates = vec![
@@ -168,4 +169,134 @@ fn measured_limits_constrain_copy_modes_and_preserve_language_preferences() {
     assert_eq!(score("hevc", 6, true).0, DeliveryMode::AudioTranscode);
     assert_eq!(score("h264", 2, true).0, DeliveryMode::VideoTranscode);
     assert_eq!(score("h264", 6, true).0, DeliveryMode::VideoTranscode);
+}
+
+#[test]
+fn six_tier_webgpu_supplemental_and_video_transcode_deferral() {
+    let policy = DeliveryPolicyConfig {
+        allow_lossless_remux: true,
+        allow_audio_transcode: true,
+        allow_video_transcode: true,
+        preferred_hw_accel: vec!["none".into()],
+        ..Default::default()
+    };
+    let webgpu_client = ClientProfile {
+        direct_containers: vec!["mkv".into(), "mp4".into()],
+        video_codecs: vec!["h264".into()],
+        audio_codecs: vec!["aac".into()],
+        hdr_profiles: vec!["sdr".into()],
+        max_height: 2160,
+        supports_webgpu: true,
+        supplemental_video_codecs: vec!["hevc".into()],
+        supplemental_audio_codecs: vec!["flac".into()],
+        supports_tone_mapping: true,
+        ..Default::default()
+    };
+    // Tier 1: Native codec + WebGPU -> DirectStream (never DirectRedirect).
+    let native_stream = StreamSpec {
+        source_plugin_id: "source_a".into(),
+        container: "mp4".into(),
+        video_codec: "h264".into(),
+        audio_codec: "aac".into(),
+        hdr_profile: "hdr10".into(),
+        height: 1080,
+        bit_depth: Some(8),
+        audio_channels: Some(2),
+        supports_direct_redirect: true,
+    };
+    let tier1 = negotiate_delivery(
+        &native_stream,
+        &webgpu_client,
+        &policy,
+        None,
+        vec![],
+        OffsetDateTime::now_utc(),
+    )
+    .expect("WebGPU + tone-mapping should direct stream via relay");
+    assert_eq!(tier1.selected_mode, DeliveryMode::DirectStream);
+    assert!(
+        tier1
+            .decisions
+            .iter()
+            .any(|d| d.step == "direct_play" && d.outcome == "selected")
+    );
+
+    // Tier 2: Supplemental WASM/WGSL decoders handle HEVC + FLAC MKV via relay without worker.
+    let supplemental_stream = StreamSpec {
+        source_plugin_id: "source_a".into(),
+        container: "mkv".into(),
+        video_codec: "hevc".into(),
+        audio_codec: "flac".into(),
+        hdr_profile: "hdr10".into(),
+        height: 1080,
+        bit_depth: Some(10),
+        audio_channels: Some(6),
+        supports_direct_redirect: false,
+    };
+    let tier2 = negotiate_delivery(
+        &supplemental_stream,
+        &webgpu_client,
+        &policy,
+        None,
+        vec![],
+        OffsetDateTime::now_utc(),
+    )
+    .expect("supplemental decoders should direct stream via relay");
+    assert_eq!(tier2.selected_mode, DeliveryMode::DirectStream);
+    assert!(
+        tier2
+            .decisions
+            .iter()
+            .any(|d| d.step == "client_supplemental_decode" && d.outcome == "selected")
+    );
+
+    // Tier 5 before Tier 6: defer video transcode when caller passes allow_video_transcode_this_pass=false.
+    let worker = TransformWorkerSnapshot {
+        plugin_id: "worker_ffmpeg".into(),
+        supported_modes: vec![
+            DeliveryMode::LosslessRemux,
+            DeliveryMode::AudioTranscode,
+            DeliveryMode::VideoTranscode,
+        ],
+        hardware_accel: vec!["none".into()],
+        preserves_ass_subtitles: true,
+        preserves_embedded_fonts: true,
+        preserves_chapters: true,
+        preserves_hdr_metadata: true,
+        max_concurrent_sessions: 2,
+        active_sessions: 0,
+    };
+    let incompatible_stream = StreamSpec {
+        source_plugin_id: "source_a".into(),
+        container: "mkv".into(),
+        video_codec: "vp9".into(),
+        audio_codec: "opus".into(),
+        hdr_profile: "sdr".into(),
+        height: 1080,
+        bit_depth: Some(8),
+        audio_channels: Some(2),
+        supports_direct_redirect: false,
+    };
+    let deferred = suyori_domain::playback::negotiate_delivery_with_options(
+        &incompatible_stream,
+        &webgpu_client,
+        &policy,
+        Some(&worker),
+        vec![],
+        OffsetDateTime::now_utc(),
+        false,
+    );
+    assert!(deferred.is_err());
+
+    let tier6 = suyori_domain::playback::negotiate_delivery_with_options(
+        &incompatible_stream,
+        &webgpu_client,
+        &policy,
+        Some(&worker),
+        vec![],
+        OffsetDateTime::now_utc(),
+        true,
+    )
+    .expect("last-resort video transcode succeeds when alternatives exhausted");
+    assert_eq!(tier6.selected_mode, DeliveryMode::VideoTranscode);
 }

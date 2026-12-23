@@ -312,6 +312,9 @@ pub struct RuntimeStore {
     /// Active Watch Together rooms keyed by `room_id`.
     pub watch_together_rooms: HashMap<Uuid, WatchTogetherRoomState>,
     pub(crate) playback_sessions: HashMap<Uuid, playback_pg::MemorySession>,
+    pub(crate) relay_grants: HashMap<String, crate::relay::store::MemoryRelayGrant>,
+    pub(crate) relay_revocations: VecDeque<crate::relay::store::RevocationRecord>,
+    pub(crate) relay_revocation_seq: u64,
     /// Recent playback negotiation fallback traces.
     pub playback_traces: VecDeque<FallbackTraceRecord>,
     /// Processed mutation idempotency keys.

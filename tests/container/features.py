@@ -191,7 +191,8 @@ def check_policy(stack, font):
     assert primary["hdrProfile"] == "HDR_PROFILE_SDR" and "Catalog choice" in primary["badges"]
     assert result["fallbackOptions"] == [primary] and result["selectedOptionId"] == backup["optionId"]
     stream = result["primaryStream"]
-    assert stream["streamUrl"].endswith("/backup.mp4")
+    assert stream["streamUrl"].startswith(f"http://{stack.media_relay}/media/streams/v1.")
+    assert "backup.mp4" not in stream["streamUrl"] and not stream.get("requiredHeaders")
     assert get(stream["streamUrl"])[1] == (stack.root / "backup.mp4").read_bytes()
     assert "resolve false" in stack.events() and "released playback" in stack.events()
     steps = result["trace"]["decisions"]
@@ -230,7 +231,8 @@ def check_policy(stack, font):
     inspect_hdr(stack, hdr["primaryStream"]["streamUrl"])
     stack.stop(1, hdr["primaryStream"]["sessionId"])
     sdr = stack.resolve(1)
-    assert sdr["primaryStream"]["streamUrl"].endswith("/backup.mp4")
+    assert sdr["primaryStream"]["streamUrl"].startswith(f"http://{stack.media_relay}/media/streams/v1.")
+    assert get(sdr["primaryStream"]["streamUrl"])[1] == (stack.root / "backup.mp4").read_bytes()
     stack.stop(1, sdr["primaryStream"]["sessionId"])
     print("Real HEVC HDR10 matched on capable client and fell back to SDR on incompatible client", flush=True)
 

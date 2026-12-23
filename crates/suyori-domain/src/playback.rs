@@ -6,7 +6,7 @@ mod parse;
 mod policy;
 mod rank;
 
-pub use delivery::negotiate_delivery;
+pub use delivery::{negotiate_delivery, negotiate_delivery_with_options};
 pub use parse::{
     DolbyVision, EpisodeContext, ParsedRelease, normalize_language, parse_release_title,
 };
@@ -104,8 +104,18 @@ pub struct ClientProfile {
     pub max_h264_bit_depth: u32,
     /// Largest supported audio layout, or zero if unspecified.
     pub max_audio_channels: u32,
-    /// True if client can follow direct CDN URLs.
+    /// Deprecated: Core always mediates delivery via `/media/` using `DirectStream`.
     pub supports_direct_redirect: bool,
+    /// True if client supports WebGPU rendering and WGSL shader pipelines.
+    pub supports_webgpu: bool,
+    /// Video codecs decodable client-side via supplemental decoders (e.g. WASM/WGSL).
+    pub supplemental_video_codecs: Vec<String>,
+    /// Audio codecs decodable client-side via supplemental decoders (e.g. WASM).
+    pub supplemental_audio_codecs: Vec<String>,
+    /// Client-side subtitle rendering engines available (e.g. `jassub`, `libass`, `pgs`, `webvtt`).
+    pub supported_subtitle_renderers: Vec<String>,
+    /// True if client can tone-map HDR/Dolby Vision streams to SDR in real time.
+    pub supports_tone_mapping: bool,
 }
 
 /// Technical stream properties of a resolved media stream.

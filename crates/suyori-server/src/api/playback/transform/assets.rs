@@ -1,9 +1,17 @@
-//! Extracted assets must stay within the worker's published origin and session lifetime.
+//! Extracted assets must stay within the worker's published origin and session lifetime,
+//! and are always exposed to clients exclusively through signed `/media/assets/` tickets.
+
+use std::collections::{BTreeMap, HashMap};
 
 use reqwest::Url;
 use suyori_contracts::suyori::api::v1::ResolvePlaybackResponse;
 use suyori_contracts::suyori::plugin::v1::StartTransformSessionResponse;
+use time::OffsetDateTime;
 
+use crate::relay::{GrantAudience, GrantRequest, TicketKind, issue_grant};
+use crate::state::CoreState;
+
+use super::super::cleanup::PendingPlayback;
 use super::super::helpers::{option_id, valid_url};
 
 pub(super) fn assets(
@@ -62,4 +70,104 @@ pub(super) fn assets(
     }
     result.trickplay = opened.trickplay;
     Some(result)
+}
+
+/// Replace every validated worker asset URL (subtitles, embedded fonts, trickplay VTT/sprites)
+/// with a signed public `/media/assets/` relay ticket bound to `pending.id.id`.
+pub(super) async fn relay_assets(
+    state: &CoreState,
+    pending: &mut PendingPlayback,
+    mut response: ResolvePlaybackResponse,
+    expires_at: Option<OffsetDateTime>,
+) -> Option<ResolvePlaybackResponse> {
+    let mut font_map: HashMap<String, String> = HashMap::new();
+    let mut relayed_fonts = Vec::with_capacity(response.font_urls.len());
+    for raw_font in &response.font_urls {
+        let relayed = mint_worker_asset(state, pending, raw_font, None, expires_at).await?;
+        font_map.insert(raw_font.clone(), relayed.clone());
+        relayed_fonts.push(relayed);
+    }
+    response.font_urls = relayed_fonts;
+
+    for track in &mut response.subtitles {
+        if let Some(raw_url) = track.url.take() {
+            let content_type = match track.format.trim().to_ascii_lowercase().as_str() {
+                "vtt" | "webvtt" => Some("text/vtt; charset=utf-8".to_owned()),
+                _ => Some("text/plain; charset=utf-8".to_owned()),
+            };
+            let relayed =
+                mint_worker_asset(state, pending, &raw_url, content_type, expires_at).await?;
+            track.url = Some(relayed);
+        }
+        let mut mapped_fonts = Vec::with_capacity(track.font_urls.len());
+        for raw_font in &track.font_urls {
+            if let Some(existing) = font_map.get(raw_font) {
+                mapped_fonts.push(existing.clone());
+            } else {
+                let relayed = mint_worker_asset(state, pending, raw_font, None, expires_at).await?;
+                font_map.insert(raw_font.clone(), relayed.clone());
+                mapped_fonts.push(relayed);
+            }
+        }
+        track.font_urls = mapped_fonts;
+    }
+
+    if let Some(mut sheet) = response.trickplay.take() {
+        if let Some(raw_vtt) = sheet.vtt_url.take() {
+            let relayed = mint_worker_asset(
+                state,
+                pending,
+                &raw_vtt,
+                Some("text/vtt; charset=utf-8".to_owned()),
+                expires_at,
+            )
+            .await?;
+            sheet.vtt_url = Some(relayed);
+        }
+        let mut relayed_sprites = Vec::with_capacity(sheet.sprite_urls.len());
+        for raw_sprite in &sheet.sprite_urls {
+            let relayed = mint_worker_asset(
+                state,
+                pending,
+                raw_sprite,
+                Some("image/jpeg".to_owned()),
+                expires_at,
+            )
+            .await?;
+            relayed_sprites.push(relayed);
+        }
+        sheet.sprite_urls = relayed_sprites;
+        response.trickplay = Some(sheet).into();
+    }
+
+    Some(response)
+}
+
+async fn mint_worker_asset(
+    state: &CoreState,
+    pending: &mut PendingPlayback,
+    upstream_url: &str,
+    content_type: Option<String>,
+    upstream_expires_at: Option<OffsetDateTime>,
+) -> Option<String> {
+    let minted = issue_grant(
+        state,
+        GrantRequest {
+            session_id: pending.id.id,
+            kind: TicketKind::Asset,
+            audience: GrantAudience::Public,
+            upstream_url: upstream_url.to_owned(),
+            upstream_headers: BTreeMap::new(),
+            content_type,
+            content_length: None,
+            supports_byte_range: true,
+            upstream_expires_at,
+            allow_private_upstream: true,
+            renewal: None,
+        },
+    )
+    .await
+    .ok()?;
+    pending.has_relay_grants = true;
+    Some(minted.url)
 }

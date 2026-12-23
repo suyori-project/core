@@ -329,6 +329,12 @@ delivery_policies:
     allow_lossless_remux: false
     allow_audio_transcode: false
     allow_video_transcode: false
+media_relay:
+  public_base_url: "https://watch.example.test/media"
+  internal_base_url: "http://127.0.0.1:8082/media"
+  control_endpoint: "http://127.0.0.1:9091"
+  ticket_signing_key_file: "file:///run/secrets/relay-signing-key"
+  ticket_ttl_seconds: 900
 "#
     );
 
@@ -629,6 +635,18 @@ delivery_policies:
         .await?
         .into_view()
         .to_owned_message();
+    let primary = resolved
+        .primary_stream
+        .as_option()
+        .expect("primary_stream present");
+    assert!(
+        primary
+            .stream_url
+            .starts_with("https://watch.example.test/media/streams/v1."),
+        "expected relayed /media/streams/ URL, got {}",
+        primary.stream_url
+    );
+    assert!(primary.required_headers.is_empty());
     assert!(
         resolved
             .subtitles
@@ -660,6 +678,12 @@ delivery_policies:
     if let Some(rec_id) = rec_show_id {
         media_to_delete.push(rec_id);
     }
+    let _ = sqlx::query(
+        "DELETE FROM relay_grants WHERE session_id IN (SELECT session_id FROM playback_sessions WHERE profile_id=$1)",
+    )
+    .bind(profile_id)
+    .execute(&pool)
+    .await;
     let _ = sqlx::query("DELETE FROM playback_sessions WHERE profile_id=$1")
         .bind(profile_id)
         .execute(&pool)

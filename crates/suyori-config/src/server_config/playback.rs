@@ -140,6 +140,12 @@ pub struct DeliveryPolicyConfig {
     /// Optional upper bound in kilobits per second for video transcoding.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub max_video_bitrate_kbps: Option<u32>,
+    /// Maximum candidate resolution and failover attempts permitted within a single `ResolvePlayback`.
+    #[serde(default = "default_max_failover_attempts")]
+    pub max_failover_attempts: u32,
+    /// Total wall-clock budget in milliseconds for a single `ResolvePlayback` sequence.
+    #[serde(default = "default_resolution_deadline_ms")]
+    pub resolution_deadline_ms: u64,
 }
 
 impl Default for DeliveryPolicyConfig {
@@ -156,12 +162,20 @@ impl Default for DeliveryPolicyConfig {
             preferred_hw_accel: vec!["none".into()],
             max_concurrent_transforms: default_max_transforms(),
             max_video_bitrate_kbps: None,
+            max_failover_attempts: default_max_failover_attempts(),
+            resolution_deadline_ms: default_resolution_deadline_ms(),
         }
     }
 }
 
 const fn default_max_transforms() -> u32 {
     2
+}
+const fn default_max_failover_attempts() -> u32 {
+    3
+}
+const fn default_resolution_deadline_ms() -> u64 {
+    15_000
 }
 
 /// Replacement policies explicitly chosen by the operator.

@@ -74,7 +74,7 @@ pub(in crate::api::playback) async fn report_failure(
         .map_err(|_| ConnectError::internal("failed to claim playback session"))?
         .ok_or_else(|| ConnectError::not_found("active playback session not found"))?;
     let context = handles.context.take();
-    let released = cleanup::finish_claimed(state, id, handles).await;
+    let released = cleanup::finish_claimed(state, id, handles, "failover").await;
     let context = context.ok_or_else(exhausted)?;
     let trace = Trace {
         state,

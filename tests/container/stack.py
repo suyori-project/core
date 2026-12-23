@@ -21,7 +21,11 @@ RUNNER = os.environ.get(
 )
 WORKER = os.environ.get(
     "WORKER_IMAGE",
-    "ghcr.io/suyori-project/worker-ffmpeg@sha256:e587e4c30d33cc246e76cfe12c446e3c46223be4e7c93bac874d5ddfca63bc9d",
+    "ghcr.io/suyori-project/worker-ffmpeg@sha256:4e5f4a183e41bf02b98b45b1b5a668df98a149792de98af38dbe6c93c3fba8e1",
+)
+RELAY = os.environ.get(
+    "RELAY_IMAGE",
+    "ghcr.io/suyori-project/media-relay@sha256:3846aef90d56b88549737f457e8447338db6b83dffe7ac8ff59bfe1a94f24219",
 )
 ORIGIN = "https://player.example.org"
 
@@ -86,8 +90,8 @@ class Stack:
         self.files = tempfile.TemporaryDirectory()
         self.root = Path(self.files.name)
         self.containers = {}
-        self.a, self.b, self.ops_a, self.ops_b, self.runner, self.worker = [
-            f"127.0.0.1:{port()}" for _ in range(6)
+        self.a, self.b, self.ops_a, self.ops_b, self.control_a, self.control_b, self.media_relay, self.runner, self.worker = [
+            f"127.0.0.1:{port()}" for _ in range(9)
         ]
         self.db = port()
         self.media = str(uuid.uuid4())
@@ -141,6 +145,8 @@ class Stack:
         write(pg / "password", password)
         write(core / "key", secrets.token_hex(48))
         write(core / "session", secrets.token_hex(48))
+        write(core / "relay-key", secrets.token_hex(32))
+        write(core / "relay-auth", secrets.token_hex(32))
         run(
             "openssl",
             "req",
@@ -263,7 +269,7 @@ plugins:
             "-e",
             f"SUYORI_WORKER_PUBLIC_BASE_URL=http://{self.worker}",
             "-e",
-            f"SUYORI_WORKER_ALLOWED_ORIGINS=http://{self.runner}",
+            f"SUYORI_MEDIA_RELAY_ORIGIN=http://{self.media_relay}",
             "-e",
             "SUYORI_WORKER_STARTUP_TIMEOUT_SECS=90",
             self.worker_image,
@@ -274,6 +280,25 @@ plugins:
             write(self.root / "core" / name, self.config(public, ops))
             self.start(name, "-v", self.mount("core"), CORE, "--config", f"/fixture/{name}")
             wait_for(lambda public=public: get(f"http://{public}/readyz")[0] == 200)
+        self.start(
+            "media_relay",
+            "-v",
+            self.mount("core"),
+            "-e",
+            f"SUYORI_MEDIA_RELAY_LISTEN={self.media_relay}",
+            "-e",
+            f"SUYORI_MEDIA_RELAY_CONTROL_ENDPOINT=http://{self.control_a}",
+            "-e",
+            "SUYORI_MEDIA_RELAY_TICKET_SIGNING_KEY_FILE=file:///fixture/relay-key",
+            "-e",
+            "SUYORI_MEDIA_RELAY_CONTROL_AUTH_TOKEN_FILE=file:///fixture/relay-auth",
+            "-e",
+            "SUYORI_MEDIA_RELAY_INSTANCE_ID=relay-test-1",
+            "-e",
+            f"SUYORI_MEDIA_RELAY_CORS_ALLOW_ORIGINS={ORIGIN}",
+            RELAY,
+        )
+        wait_for(lambda: get(f"http://{self.media_relay}/readyz")[0] == 200)
         assert (
             self.sql(
                 "SELECT count(*)>=4 AND bool_and(ssl) FROM pg_stat_ssl JOIN pg_stat_activity USING(pid) WHERE client_addr IS NOT NULL"
@@ -283,6 +308,7 @@ plugins:
         print("Two Core replicas connected to PostgreSQL over verified TLS", flush=True)
 
     def config(self, public, ops):
+        control = self.control_a if public == self.a else self.control_b
         return f"""
 apiVersion: suyori.io/v1
 kind: ServerConfig
@@ -296,6 +322,14 @@ database:
 security:
   token_encryption_key_file: file:///fixture/key
   session_signing_key_file: file:///fixture/session
+media_relay:
+  public_base_url: "http://{self.media_relay}/media"
+  internal_base_url: "http://{self.media_relay}/media"
+  control_listen: "{control}"
+  control_endpoint: "http://{control}"
+  ticket_signing_key_file: "file:///fixture/relay-key"
+  control_auth_token_file: "file:///fixture/relay-auth"
+  ticket_ttl_seconds: 900
 infrastructure:
   event_bus: {{backend: postgres}}
   client_transport: {{backend: websocket, heartbeat_seconds: 5}}
@@ -334,6 +368,7 @@ delivery_policies:
     preserve_hdr_metadata: true
     preferred_hw_accel: [none]
     max_concurrent_transforms: 1
+    resolution_deadline_ms: 90000
 """
 
     def seed(self):

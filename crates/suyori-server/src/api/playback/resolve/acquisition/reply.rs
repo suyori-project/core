@@ -21,7 +21,7 @@ impl Session {
             .terminate(&self.state.secrets.cipher)
             .await
             .map_err(storage_error)?;
-        cleanup::finish_claimed(&self.state, id, handles).await?;
+        cleanup::finish_claimed(&self.state, id, handles, "session_stopped").await?;
         Ok(())
     }
 
@@ -43,8 +43,9 @@ impl Session {
             .await
             .map_err(storage_error)?;
         pending.resources = Resources::default();
+        pending.has_relay_grants = false;
         if let Some(handles) = revoked {
-            cleanup::finish_claimed(&self.state, id, handles).await?;
+            cleanup::finish_claimed(&self.state, id, handles, "session_stopped").await?;
             return Err(ConnectError::permission_denied(
                 "acquisition no longer permitted",
             ));
@@ -124,11 +125,25 @@ impl Session {
             }
             Some(CACHE_STATE_READY) if terminal && let Some(stream) = stream.take() => {
                 // The stream owns the source reservation from this point on.
+                let renewal = attempt.candidates.releases.get(option).and_then(|route| {
+                    crate::relay::source_renewal_recipe(
+                        plugin,
+                        &route.candidate,
+                        &[],
+                        attempt.refs.episode.as_ref(),
+                        true,
+                    )
+                });
                 let source =
-                    source::accept(plugin, stream, &self.policy.ranking, &mut pending.resources);
+                    source::accept(plugin, stream, &self.policy.ranking, &mut pending.resources)
+                        .map(|descriptor| source::OpenedSource {
+                            descriptor,
+                            renewal,
+                            allow_private_upstream: false,
+                        });
                 let mut selected = chosen.clone();
                 let opened = attempt
-                    .deliver(&mut selected, source, &mut pending, decisions)
+                    .deliver(&mut selected, source, &mut pending, decisions, true)
                     .await;
                 let Ok(opened) = opened else {
                     slot.handles = pending.resources.clone();
@@ -137,7 +152,9 @@ impl Session {
                         .await
                         .map_err(storage_error)?;
                     pending.resources = Resources::default();
-                    cleanup::finish_claimed(&self.state, pending.id, handles).await?;
+                    pending.has_relay_grants = false;
+                    cleanup::finish_claimed(&self.state, pending.id, handles, "session_stopped")
+                        .await?;
                     return self
                         .trace()
                         .failure(

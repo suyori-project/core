@@ -1,0 +1,939 @@
+//! Unit & in-process ConnectRPC tests for `core#50`:
+//! - `RelayControlService` auth, `ResolveRelayGrant`, `RenewRelayGrant`, `WatchRevocations`
+//! - Mandatory `/media/` delivery (zero upstream URLs/headers to clients; fail-closed without relay)
+//! - Tier 5 alternative compatible release before Tier 6 last-resort video transcode
+//! - Bounded failover (`max_failover_attempts`, `resolution_deadline_ms`) & exact `FallbackTrace`.
+
+use std::time::Duration;
+
+use suyori_contracts::suyori::api::v1::{
+    PlaybackFailureReason, ReportPlaybackFailureRequest, StopPlaybackSessionRequest,
+};
+use suyori_contracts::suyori::plugin::v1::{
+    GenerateTrickplayRequest, GenerateTrickplayResponse, GetTransformCapabilitiesRequest,
+    GetTransformCapabilitiesResponse, PlanTransformRequest, PlanTransformResponse,
+    PlaybackTransformPluginService, PlaybackTransformPluginServiceExt, ProbeMediaRequest,
+    ProbeMediaResponse, StartTransformSessionRequest, StartTransformSessionResponse,
+    StopTransformSessionRequest, StopTransformSessionResponse, TransformCapabilities,
+};
+use suyori_contracts::suyori::relay::v1::{
+    RelayControlServiceClient, RelayGrantKind, RelayRenewalReason, RenewRelayGrantRequest,
+    ResolveRelayGrantRequest, RevocationEventKind, WatchRevocationsRequest,
+};
+use suyori_server::build_relay_control_router;
+
+use super::*;
+
+fn seed_media(media_id: Uuid) -> CanonicalMedia {
+    CanonicalMedia {
+        canonical_id: media_id,
+        domain: MediaDomain::Anime,
+        anime_format: Some(AnimeFormat::Tv),
+        release_status: ReleaseStatus::Finished,
+        primary_title: "Relay Verification Title".into(),
+        titles: Vec::new(),
+        synopses: Vec::new(),
+        release_year: Some(2025),
+        started_at: None,
+        ended_at: None,
+        backdrop_url: None,
+        next_airing_episode: None,
+        next_airing_at: None,
+        total_episodes: Some(12),
+        runtime_seconds: Some(1440),
+        genres: Vec::new(),
+        tags: Vec::new(),
+        studios: Vec::new(),
+        community_score: None,
+        artwork: Vec::new(),
+        is_adult: false,
+        franchise_root_id: None,
+        external_ids: Vec::new(),
+        relations: Vec::new(),
+        updated_at: OffsetDateTime::now_utc(),
+    }
+}
+
+struct ConfigurableSource {
+    calls: AtomicUsize,
+    fail_all: bool,
+    delay_ms: u64,
+    emit_headers: bool,
+    resolved: Mutex<Vec<String>>,
+    released: Mutex<Vec<String>>,
+}
+
+impl SourcePluginService for ConfigurableSource {
+    async fn get_source_capabilities<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _req: ServiceRequest<'_, GetSourceCapabilitiesRequest>,
+    ) -> ServiceResult<impl Encodable<GetSourceCapabilitiesResponse> + Send + use<'a>> {
+        Ok(Response::new(GetSourceCapabilitiesResponse::default()))
+    }
+
+    async fn check_availability<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        req: ServiceRequest<'_, CheckAvailabilityRequest>,
+    ) -> ServiceResult<impl Encodable<CheckAvailabilityResponse> + Send + use<'a>> {
+        let items = req
+            .to_owned_message()
+            .candidates
+            .into_iter()
+            .map(|c| CandidateAvailability {
+                candidate_id: c.candidate_id,
+                state: EnumValue::from(AvailabilityState::AVAILABILITY_STATE_INSTANT_CACHED),
+                ..Default::default()
+            })
+            .collect();
+        Ok(Response::new(CheckAvailabilityResponse {
+            items,
+            ..Default::default()
+        }))
+    }
+
+    async fn prewarm_candidate<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _req: ServiceRequest<'_, PrewarmCandidateRequest>,
+    ) -> ServiceResult<impl Encodable<PrewarmCandidateResponse> + Send + use<'a>> {
+        Err::<Response<PrewarmCandidateResponse>, _>(ConnectError::unimplemented("unused"))
+    }
+
+    async fn resolve_stream<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        req: ServiceRequest<'_, ResolveStreamRequest>,
+    ) -> ServiceResult<impl Encodable<ResolveStreamResponse> + Send + use<'a>> {
+        let cand = req
+            .to_owned_message()
+            .candidate
+            .into_option()
+            .ok_or_else(|| ConnectError::invalid_argument("missing candidate"))?;
+        let attempt = self.calls.fetch_add(1, Ordering::SeqCst) + 1;
+        self.resolved.lock().await.push(cand.candidate_id.clone());
+        if self.delay_ms > 0 {
+            tokio::time::sleep(Duration::from_millis(self.delay_ms)).await;
+        }
+        if self.fail_all {
+            return Err(ConnectError::unavailable("upstream source failed"));
+        }
+        let required_headers = if self.emit_headers {
+            [
+                (
+                    "Authorization".into(),
+                    format!("Bearer secret-upstream-{attempt}"),
+                ),
+                ("X-Upstream-Secret".into(), "never-expose".into()),
+            ]
+            .into_iter()
+            .collect()
+        } else {
+            Default::default()
+        };
+        let is_hevc = cand.title.to_ascii_lowercase().contains("hevc");
+        let container = if cand.title.to_ascii_lowercase().contains(".mkv") {
+            "mkv"
+        } else {
+            "mp4"
+        };
+        Ok(Response::new(ResolveStreamResponse {
+            stream: MessageField::some(MediaStreamDescriptor {
+                session_id: format!("src-{}-{attempt}", cand.candidate_id),
+                delivery_mode: EnumValue::from(ProtoDeliveryMode::DELIVERY_MODE_DIRECT_REDIRECT),
+                stream_url: format!(
+                    "https://upstream-cdn.example.invalid/private-token-{attempt}/{}.{container}",
+                    cand.candidate_id
+                ),
+                required_headers,
+                container: container.into(),
+                video_codec: if is_hevc { "hevc" } else { "h264" }.into(),
+                audio_codec: "aac".into(),
+                hdr_profile: EnumValue::from(HdrProfile::HDR_PROFILE_SDR),
+                width: 1920,
+                height: 1080,
+                size_bytes: cand.size_bytes,
+                supports_byte_range: true,
+                expires_at: MessageField::some(Timestamp {
+                    seconds: OffsetDateTime::now_utc().unix_timestamp() + 300,
+                    nanos: 0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    }
+
+    async fn release_source_session<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        req: ServiceRequest<'_, ReleaseSourceSessionRequest>,
+    ) -> ServiceResult<impl Encodable<ReleaseSourceSessionResponse> + Send + use<'a>> {
+        self.released
+            .lock()
+            .await
+            .push(req.to_owned_message().session_id);
+        Ok(Response::new(ReleaseSourceSessionResponse::default()))
+    }
+}
+
+struct MockTransformWorker {
+    starts: AtomicUsize,
+}
+
+impl PlaybackTransformPluginService for MockTransformWorker {
+    async fn get_transform_capabilities<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _req: ServiceRequest<'_, GetTransformCapabilitiesRequest>,
+    ) -> ServiceResult<impl Encodable<GetTransformCapabilitiesResponse> + Send + use<'a>> {
+        Ok(Response::new(GetTransformCapabilitiesResponse {
+            capabilities: MessageField::some(TransformCapabilities {
+                supported_modes: vec![
+                    EnumValue::from(ProtoDeliveryMode::DELIVERY_MODE_LOSSLESS_REMUX),
+                    EnumValue::from(ProtoDeliveryMode::DELIVERY_MODE_AUDIO_TRANSCODE),
+                    EnumValue::from(ProtoDeliveryMode::DELIVERY_MODE_VIDEO_TRANSCODE),
+                ],
+                hardware_accel: vec![EnumValue::from(
+                    suyori_contracts::suyori::common::v1::HardwareAccelKind::HARDWARE_ACCEL_KIND_NONE,
+                )],
+                max_concurrent_sessions: 4,
+                active_sessions: 0,
+                ..Default::default()
+            }),
+            ..Default::default()
+        }))
+    }
+
+    async fn start_transform_session<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _req: ServiceRequest<'_, StartTransformSessionRequest>,
+    ) -> ServiceResult<impl Encodable<StartTransformSessionResponse> + Send + use<'a>> {
+        self.starts.fetch_add(1, Ordering::SeqCst);
+        Err::<Response<StartTransformSessionResponse>, _>(ConnectError::failed_precondition(
+            "video transcode should not have been started",
+        ))
+    }
+
+    async fn stop_transform_session<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _req: ServiceRequest<'_, StopTransformSessionRequest>,
+    ) -> ServiceResult<impl Encodable<StopTransformSessionResponse> + Send + use<'a>> {
+        Ok(Response::new(StopTransformSessionResponse::default()))
+    }
+
+    async fn probe_media<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _req: ServiceRequest<'_, ProbeMediaRequest>,
+    ) -> ServiceResult<impl Encodable<ProbeMediaResponse> + Send + use<'a>> {
+        Err::<Response<ProbeMediaResponse>, _>(ConnectError::unimplemented("unused"))
+    }
+
+    async fn generate_trickplay<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _req: ServiceRequest<'_, GenerateTrickplayRequest>,
+    ) -> ServiceResult<impl Encodable<GenerateTrickplayResponse> + Send + use<'a>> {
+        Err::<Response<GenerateTrickplayResponse>, _>(ConnectError::unimplemented("unused"))
+    }
+
+    async fn plan_transform<'a>(
+        &'a self,
+        _ctx: RequestContext,
+        _req: ServiceRequest<'_, PlanTransformRequest>,
+    ) -> ServiceResult<impl Encodable<PlanTransformResponse> + Send + use<'a>> {
+        Err::<Response<PlanTransformResponse>, _>(ConnectError::unimplemented("unused"))
+    }
+}
+
+fn build_relay_test_config(
+    plugins_yaml: &str,
+    extra_yaml: &str,
+    include_relay: bool,
+) -> EffectiveConfig {
+    let relay_yaml = if include_relay {
+        r#"media_relay:
+  public_base_url: "https://watch.example.test/media"
+  internal_base_url: "http://127.0.0.1:8082/media"
+  control_endpoint: "http://127.0.0.1:9091"
+  ticket_signing_key_file: "file:///run/secrets/relay-key"
+  control_auth_token_file: "file:///run/secrets/relay-auth"
+  ticket_ttl_seconds: 900
+  revocation:
+    heartbeat_seconds: 15
+    replay_buffer_size: 64
+"#
+    } else {
+        ""
+    };
+    let yaml = format!(
+        r#"
+apiVersion: suyori.io/v1
+kind: ServerConfig
+server:
+  public_listen: "127.0.0.1:0"
+  ops_listen: "127.0.0.1:0"
+  ha_mode: false
+  cookie_secure: false
+database:
+  postgres:
+    dsn_file: "file:///run/secrets/pg-dsn"
+security:
+  token_encryption_key_file: "file:///run/secrets/token-kek"
+  session_signing_key_file: "file:///run/secrets/session-key"
+infrastructure:
+  event_bus: {{ backend: in_memory }}
+  client_transport: {{ backend: websocket }}
+  distributed_cache: {{ backend: in_memory }}
+  presence_store: {{ backend: in_memory }}
+  outbox_queue: {{ backend: postgres }}
+  lease_coordinator: {{ backend: in_memory }}
+identity:
+  default_provider_plugin_id: mock_identity
+  rbac:
+    roles:
+      owner:
+        ops_read: true
+        multi_profile: true
+        max_profiles: 4
+    group_mappings:
+      owners: [owner]
+{relay_yaml}
+{extra_yaml}
+plugins:
+{plugins_yaml}
+"#
+    );
+    ServerConfig::from_yaml_str(&yaml).expect("valid relay test ServerConfig")
+}
+
+#[tokio::test]
+async fn relay_control_service_auth_resolve_renew_and_active_revocation_end_to_end() {
+    let indexer = Arc::new(MockIndexerPlugin {
+        candidates: vec![
+            ReleaseCandidate {
+                candidate_id: "cand-primary".into(),
+                title: "[Group] Show - 01 [1080p][H264][AAC].mp4".into(),
+                protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
+                indexer_name: "mock_indexer".into(),
+                size_bytes: 900_000_000,
+                ..Default::default()
+            },
+            ReleaseCandidate {
+                candidate_id: "cand-backup".into(),
+                title: "[Group] Show - 01 [720p][H264][AAC].mp4".into(),
+                protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
+                indexer_name: "mock_indexer".into(),
+                size_bytes: 500_000_000,
+                ..Default::default()
+            },
+        ],
+    });
+    let source = Arc::new(ConfigurableSource {
+        calls: AtomicUsize::new(0),
+        fail_all: false,
+        delay_ms: 0,
+        emit_headers: true,
+        resolved: Mutex::new(Vec::new()),
+        released: Mutex::new(Vec::new()),
+    });
+    let router = PluginServiceExt::register(Arc::new(MockAuthPlugin), Router::new());
+    let router = IdentityPluginServiceExt::register(Arc::new(MockAuthPlugin), router);
+    let router = IndexerPluginServiceExt::register(indexer, router);
+    let router = SourcePluginServiceExt::register(source.clone(), router);
+    let (addr, tx, task) = spawn_router(router).await;
+
+    let plugins_yaml = format!(
+        r#"  - id: mock_identity
+    endpoint: "http://{addr}"
+    categories: ["identity"]
+  - id: indexer_mock
+    endpoint: "http://{addr}"
+    categories: ["indexer"]
+  - id: source_mock
+    endpoint: "http://{addr}"
+    categories: ["source"]"#
+    );
+
+    // 1. Fail closed when media_relay is absent.
+    let no_relay_cfg = build_relay_test_config(&plugins_yaml, "", false);
+    let no_relay_state = CoreState::new_in_memory(
+        no_relay_cfg,
+        LoadedPresentation::default(),
+        CoreSecrets::default(),
+    )
+    .unwrap();
+    let media_id = Uuid::now_v7();
+    no_relay_state
+        .upsert_canonical_media(seed_media(media_id), Vec::new())
+        .await
+        .unwrap();
+    let pub_t = ServiceTransport::new(ConnectRpcService::new(build_public_router(
+        no_relay_state.clone(),
+    )));
+    let base_uri: Uri = "http://localhost".parse().unwrap();
+    let (owner_cfg, profile_id) = login_owner(&pub_t, &base_uri).await;
+    let err = PlaybackServiceClient::new(pub_t, owner_cfg)
+        .resolve_playback(ResolvePlaybackRequest {
+            profile_id: profile_id.to_string(),
+            canonical_media_id: media_id.to_string(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("must fail closed without media_relay");
+    assert_eq!(err.code, ErrorCode::FailedPrecondition);
+
+    // 2. Full flow with media_relay + bearer control auth token.
+    let cfg = build_relay_test_config(&plugins_yaml, "", true);
+    let secrets = CoreSecrets {
+        relay_control_auth_token: Some("relay-control-secret-token".into()),
+        ..Default::default()
+    };
+    let state = CoreState::new_in_memory(cfg, LoadedPresentation::default(), secrets).unwrap();
+    state
+        .upsert_canonical_media(seed_media(media_id), Vec::new())
+        .await
+        .unwrap();
+
+    let pub_t = ServiceTransport::new(ConnectRpcService::new(build_public_router(state.clone())));
+    let relay_t = ServiceTransport::new(ConnectRpcService::new(build_relay_control_router(
+        state.clone(),
+    )));
+    let (owner_cfg, profile_id) = login_owner(&pub_t, &base_uri).await;
+
+    let playback = PlaybackServiceClient::new(pub_t.clone(), owner_cfg.clone());
+    let resolved = playback
+        .resolve_playback(ResolvePlaybackRequest {
+            profile_id: profile_id.to_string(),
+            canonical_media_id: media_id.to_string(),
+            client: MessageField::some(ClientCapabilities {
+                direct_containers: vec!["mp4".into()],
+                video_codecs: vec!["h264".into()],
+                audio_codecs: vec!["aac".into()],
+                max_height: 1080,
+                supports_webgpu: true,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("ResolvePlayback succeeds")
+        .into_view()
+        .to_owned_message();
+
+    let stream = resolved.primary_stream.into_option().unwrap();
+    assert_eq!(
+        stream.delivery_mode,
+        EnumValue::from(ProtoDeliveryMode::DELIVERY_MODE_DIRECT_STREAM)
+    );
+    let ticket = stream
+        .stream_url
+        .strip_prefix("https://watch.example.test/media/streams/")
+        .expect("stream_url must use /media/streams/ ticket prefix")
+        .to_owned();
+    assert!(ticket.starts_with("v1."));
+    assert!(stream.required_headers.is_empty());
+    assert!(!stream.stream_url.contains("upstream-cdn.example.invalid"));
+
+    // Unauthenticated & wrong bearer token rejected on RelayControlService.
+    let unauthed_relay = RelayControlServiceClient::new(
+        relay_t.clone(),
+        ClientConfig::new(base_uri.clone()).with_protocol(Protocol::Connect),
+    );
+    let unauth_err = unauthed_relay
+        .resolve_relay_grant(ResolveRelayGrantRequest {
+            ticket: ticket.clone(),
+            expected_kind: EnumValue::from(RelayGrantKind::RELAY_GRANT_KIND_STREAM),
+            relay_instance_id: "relay-1".into(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("missing bearer token must fail");
+    assert_eq!(unauth_err.code, ErrorCode::Unauthenticated);
+
+    let authed_relay_cfg = ClientConfig::new(base_uri.clone())
+        .with_protocol(Protocol::Connect)
+        .with_default_header(
+            http::header::AUTHORIZATION,
+            HeaderValue::from_static("Bearer relay-control-secret-token"),
+        );
+    let relay = RelayControlServiceClient::new(relay_t.clone(), authed_relay_cfg.clone());
+
+    // ResolveRelayGrant returns sealed upstream URL & headers to media-relay only.
+    let grant = relay
+        .resolve_relay_grant(ResolveRelayGrantRequest {
+            ticket: ticket.clone(),
+            expected_kind: EnumValue::from(RelayGrantKind::RELAY_GRANT_KIND_STREAM),
+            relay_instance_id: "relay-1".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("ResolveRelayGrant succeeds")
+        .into_view()
+        .to_owned_message()
+        .grant
+        .into_option()
+        .unwrap();
+    assert_eq!(grant.revision, 1);
+    assert!(grant.renewable);
+    assert!(grant.upstream_url.contains("private-token-1"));
+    assert_eq!(
+        grant
+            .upstream_headers
+            .get("X-Upstream-Secret")
+            .map(String::as_str),
+        Some("never-expose")
+    );
+
+    // WatchRevocations emits an immediate initial HEARTBEAT for readiness.
+    let mut watch = relay
+        .watch_revocations(WatchRevocationsRequest {
+            relay_instance_id: "relay-1".into(),
+            after_sequence: 0,
+            ..Default::default()
+        })
+        .await
+        .expect("WatchRevocations opens");
+    let first_msg = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("initial heartbeat arrives immediately")
+        .expect("stream ok")
+        .expect("message present")
+        .to_owned_message();
+    assert_eq!(
+        first_msg.event.as_option().unwrap().kind,
+        EnumValue::from(RevocationEventKind::REVOCATION_EVENT_KIND_HEARTBEAT)
+    );
+
+    // RenewRelayGrant refreshes upstream URL and increments revision.
+    let renewed = relay
+        .renew_relay_grant(RenewRelayGrantRequest {
+            ticket: ticket.clone(),
+            grant_id: grant.grant_id.clone(),
+            current_revision: 1,
+            reason: EnumValue::from(RelayRenewalReason::RELAY_RENEWAL_REASON_UPSTREAM_REJECTED),
+            upstream_status_code: Some(403),
+            relay_instance_id: "relay-1".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("RenewRelayGrant succeeds")
+        .into_view()
+        .to_owned_message()
+        .grant
+        .into_option()
+        .unwrap();
+    assert_eq!(renewed.revision, 2);
+    assert!(renewed.upstream_url.contains("private-token-2"));
+
+    // ReportPlaybackFailure immediately broadcasts SESSION_REVOKED for the failed session!
+    let failed = playback
+        .report_playback_failure(ReportPlaybackFailureRequest {
+            profile_id: profile_id.to_string(),
+            playback_session_id: stream.session_id.clone(),
+            reason: EnumValue::from(PlaybackFailureReason::PLAYBACK_FAILURE_REASON_DECODE),
+            ..Default::default()
+        })
+        .await
+        .expect("failover succeeds")
+        .into_view()
+        .to_owned_message();
+    let rev_msg = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("failover revocation arrives immediately")
+        .expect("stream ok")
+        .expect("message present")
+        .to_owned_message();
+    let rev_ev = rev_msg.event.as_option().unwrap();
+    assert_eq!(
+        rev_ev.kind,
+        EnumValue::from(RevocationEventKind::REVOCATION_EVENT_KIND_SESSION_REVOKED)
+    );
+    assert_eq!(rev_ev.session_id, stream.session_id);
+    assert_eq!(rev_ev.reason, "failover");
+
+    // Renewal on revoked session MUST fail closed!
+    let renew_revoked = relay
+        .renew_relay_grant(RenewRelayGrantRequest {
+            ticket: ticket.clone(),
+            grant_id: grant.grant_id.clone(),
+            current_revision: 2,
+            reason: EnumValue::from(RelayRenewalReason::RELAY_RENEWAL_REASON_GRANT_EXPIRED),
+            relay_instance_id: "relay-1".into(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("revoked grant cannot renew");
+    assert_eq!(renew_revoked.code, ErrorCode::FailedPrecondition);
+
+    // Stop replacement session -> broadcasts SESSION_REVOKED with reason "session_stopped".
+    let replacement = failed
+        .playback
+        .into_option()
+        .unwrap()
+        .primary_stream
+        .into_option()
+        .unwrap();
+    playback
+        .stop_playback_session(StopPlaybackSessionRequest {
+            profile_id: profile_id.to_string(),
+            playback_session_id: replacement.session_id.clone(),
+            ..Default::default()
+        })
+        .await
+        .expect("StopPlaybackSession succeeds");
+    let stop_msg = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("stop revocation arrives immediately")
+        .expect("stream ok")
+        .expect("message present")
+        .to_owned_message();
+    let stop_ev = stop_msg.event.as_option().unwrap();
+    assert_eq!(
+        stop_ev.kind,
+        EnumValue::from(RevocationEventKind::REVOCATION_EVENT_KIND_SESSION_REVOKED)
+    );
+    assert_eq!(stop_ev.session_id, replacement.session_id);
+    assert_eq!(stop_ev.reason, "session_stopped");
+
+    // Fresh replica connecting with after_sequence=0 jumps straight to head with immediate HEARTBEAT.
+    let mut fresh = relay
+        .watch_revocations(WatchRevocationsRequest {
+            relay_instance_id: "relay-fresh".into(),
+            after_sequence: 0,
+            ..Default::default()
+        })
+        .await
+        .expect("fresh watch opens");
+    let f1 = fresh.message().await.unwrap().unwrap().to_owned_message();
+    assert_eq!(
+        f1.event.as_option().unwrap().kind,
+        EnumValue::from(RevocationEventKind::REVOCATION_EVENT_KIND_HEARTBEAT)
+    );
+    assert_eq!(f1.event.as_option().unwrap().sequence, 2);
+
+    // Reconnecting replica passing after_sequence=1 replays missed revocation #2 + immediate HEARTBEAT.
+    let mut replay = relay
+        .watch_revocations(WatchRevocationsRequest {
+            relay_instance_id: "relay-2".into(),
+            after_sequence: 1,
+            ..Default::default()
+        })
+        .await
+        .expect("replay opens");
+    let r1 = replay.message().await.unwrap().unwrap().to_owned_message();
+    let r2 = replay.message().await.unwrap().unwrap().to_owned_message();
+    assert_eq!(r1.event.as_option().unwrap().sequence, 2);
+    assert_eq!(
+        r1.event.as_option().unwrap().kind,
+        EnumValue::from(RevocationEventKind::REVOCATION_EVENT_KIND_SESSION_REVOKED)
+    );
+    assert_eq!(
+        r2.event.as_option().unwrap().kind,
+        EnumValue::from(RevocationEventKind::REVOCATION_EVENT_KIND_HEARTBEAT)
+    );
+    assert_eq!(r2.event.as_option().unwrap().sequence, 2);
+
+    let _ = tx.send(());
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn tier5_alternative_release_beats_tier6_video_transcode() {
+    // Candidate 1: 2160p BluRay Remux HEVC MKV (higher score, requires VideoTranscode on H264 client)
+    // Candidate 2: 720p H264 AAC MP4 (compatible alternative -> DirectStream via relay!)
+    let indexer = Arc::new(MockIndexerPlugin {
+        candidates: vec![
+            ReleaseCandidate {
+                candidate_id: "cand-hevc-uhd".into(),
+                title: "[Group] Show - 01 [2160p][BluRay][Remux][HEVC][AAC].mkv".into(),
+                protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
+                indexer_name: "mock_indexer".into(),
+                size_bytes: 8_000_000_000,
+                ..Default::default()
+            },
+            ReleaseCandidate {
+                candidate_id: "cand-h264-mp4".into(),
+                title: "[Group] Show - 01 [720p][H264][AAC].mp4".into(),
+                protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
+                indexer_name: "mock_indexer".into(),
+                size_bytes: 700_000_000,
+                ..Default::default()
+            },
+        ],
+    });
+    let source = Arc::new(ConfigurableSource {
+        calls: AtomicUsize::new(0),
+        fail_all: false,
+        delay_ms: 0,
+        emit_headers: false,
+        resolved: Mutex::new(Vec::new()),
+        released: Mutex::new(Vec::new()),
+    });
+    let worker = Arc::new(MockTransformWorker {
+        starts: AtomicUsize::new(0),
+    });
+
+    let router = PluginServiceExt::register(Arc::new(MockAuthPlugin), Router::new());
+    let router = IdentityPluginServiceExt::register(Arc::new(MockAuthPlugin), router);
+    let router = IndexerPluginServiceExt::register(indexer, router);
+    let router = SourcePluginServiceExt::register(source.clone(), router);
+    let router = PlaybackTransformPluginServiceExt::register(worker.clone(), router);
+    let (addr, tx, task) = spawn_router(router).await;
+
+    let plugins_yaml = format!(
+        r#"  - id: mock_identity
+    endpoint: "http://{addr}"
+    categories: ["identity"]
+  - id: indexer_mock
+    endpoint: "http://{addr}"
+    categories: ["indexer"]
+  - id: source_mock
+    endpoint: "http://{addr}"
+    categories: ["source"]
+  - id: worker_mock
+    endpoint: "http://{addr}"
+    categories: ["playback_transform"]"#
+    );
+    let extra_yaml = r#"delivery_policies:
+  default:
+    allow_lossless_remux: true
+    allow_audio_transcode: true
+    allow_video_transcode: true
+    preserve_ass_subtitles: false
+    preserve_embedded_fonts: false
+    preserve_chapters: false
+    preserve_hdr_metadata: false
+    preferred_hw_accel: [none]
+"#;
+    let cfg = build_relay_test_config(&plugins_yaml, extra_yaml, true);
+    let state =
+        CoreState::new_in_memory(cfg, LoadedPresentation::default(), CoreSecrets::default())
+            .unwrap();
+    let media_id = Uuid::now_v7();
+    state
+        .upsert_canonical_media(seed_media(media_id), Vec::new())
+        .await
+        .unwrap();
+
+    let pub_t = ServiceTransport::new(ConnectRpcService::new(build_public_router(state.clone())));
+    let base_uri: Uri = "http://localhost".parse().unwrap();
+    let (owner_cfg, profile_id) = login_owner(&pub_t, &base_uri).await;
+
+    let resolved = PlaybackServiceClient::new(pub_t, owner_cfg)
+        .resolve_playback(ResolvePlaybackRequest {
+            profile_id: profile_id.to_string(),
+            canonical_media_id: media_id.to_string(),
+            client: MessageField::some(ClientCapabilities {
+                direct_containers: vec!["mp4".into()],
+                video_codecs: vec!["h264".into()],
+                audio_codecs: vec!["aac".into()],
+                max_height: 2160,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("should choose compatible H264 MP4 before HEVC video transcode")
+        .into_view()
+        .to_owned_message();
+
+    assert_eq!(worker.starts.load(Ordering::SeqCst), 0);
+    assert_eq!(source.resolved.lock().await.as_slice(), &["cand-h264-mp4"]);
+    assert_eq!(
+        resolved.primary_stream.as_option().unwrap().delivery_mode,
+        EnumValue::from(ProtoDeliveryMode::DELIVERY_MODE_DIRECT_STREAM)
+    );
+
+    let _ = tx.send(());
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn bounded_failover_enforces_max_attempts_and_resolution_deadline() {
+    let candidates: Vec<ReleaseCandidate> = (1..=5)
+        .map(|i| ReleaseCandidate {
+            candidate_id: format!("cand-{i}"),
+            title: format!("[Group] Show - 01 [1080p][H264][AAC] v{i}.mp4"),
+            protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
+            indexer_name: "mock_indexer".into(),
+            size_bytes: 500_000_000,
+            ..Default::default()
+        })
+        .collect();
+
+    // Case A: max_failover_attempts = 2 stops after 2 calls out of 5 candidates.
+    let source = Arc::new(ConfigurableSource {
+        calls: AtomicUsize::new(0),
+        fail_all: true,
+        delay_ms: 0,
+        emit_headers: false,
+        resolved: Mutex::new(Vec::new()),
+        released: Mutex::new(Vec::new()),
+    });
+    let router = PluginServiceExt::register(Arc::new(MockAuthPlugin), Router::new());
+    let router = IdentityPluginServiceExt::register(Arc::new(MockAuthPlugin), router);
+    let router = IndexerPluginServiceExt::register(
+        Arc::new(MockIndexerPlugin {
+            candidates: candidates.clone(),
+        }),
+        router,
+    );
+    let router = SourcePluginServiceExt::register(source.clone(), router);
+    let (addr, tx, task) = spawn_router(router).await;
+
+    let plugins_yaml = format!(
+        r#"  - id: mock_identity
+    endpoint: "http://{addr}"
+    categories: ["identity"]
+  - id: indexer_mock
+    endpoint: "http://{addr}"
+    categories: ["indexer"]
+  - id: source_mock
+    endpoint: "http://{addr}"
+    categories: ["source"]"#
+    );
+    let budget_yaml = r#"delivery_policies:
+  default:
+    max_failover_attempts: 2
+    resolution_deadline_ms: 5000
+"#;
+    let cfg = build_relay_test_config(&plugins_yaml, budget_yaml, true);
+    let state =
+        CoreState::new_in_memory(cfg, LoadedPresentation::default(), CoreSecrets::default())
+            .unwrap();
+    let media_id = Uuid::now_v7();
+    state
+        .upsert_canonical_media(seed_media(media_id), Vec::new())
+        .await
+        .unwrap();
+
+    let pub_t = ServiceTransport::new(ConnectRpcService::new(build_public_router(state.clone())));
+    let ops_t = ServiceTransport::new(ConnectRpcService::new(build_ops_router(state.clone())));
+    let base_uri: Uri = "http://localhost".parse().unwrap();
+    let (owner_cfg, profile_id) = login_owner(&pub_t, &base_uri).await;
+
+    let err = PlaybackServiceClient::new(pub_t, owner_cfg)
+        .resolve_playback(ResolvePlaybackRequest {
+            profile_id: profile_id.to_string(),
+            canonical_media_id: media_id.to_string(),
+            client: MessageField::some(ClientCapabilities {
+                direct_containers: vec!["mp4".into()],
+                video_codecs: vec!["h264".into()],
+                audio_codecs: vec!["aac".into()],
+                max_height: 1080,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect_err("all candidates failed");
+    assert_eq!(err.code, ErrorCode::Unavailable);
+    assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+
+    let traces = OpsServiceClient::new(
+        ops_t,
+        ClientConfig::new(base_uri.clone()).with_protocol(Protocol::Connect),
+    )
+    .list_playback_traces(ListPlaybackTracesRequest::default())
+    .await
+    .unwrap()
+    .into_view()
+    .to_owned_message()
+    .traces;
+    assert!(
+        traces[0]
+            .decisions
+            .iter()
+            .any(|d| d.step == "failover_budget" && d.outcome == "rejected")
+    );
+    let _ = tx.send(());
+    let _ = task.await;
+
+    // Case B: resolution_deadline_ms = 120 aborts slow upstream cleanly with DeadlineExceeded.
+    let slow_source = Arc::new(ConfigurableSource {
+        calls: AtomicUsize::new(0),
+        fail_all: false,
+        delay_ms: 400,
+        emit_headers: false,
+        resolved: Mutex::new(Vec::new()),
+        released: Mutex::new(Vec::new()),
+    });
+    let router = PluginServiceExt::register(Arc::new(MockAuthPlugin), Router::new());
+    let router = IdentityPluginServiceExt::register(Arc::new(MockAuthPlugin), router);
+    let router =
+        IndexerPluginServiceExt::register(Arc::new(MockIndexerPlugin { candidates }), router);
+    let router = SourcePluginServiceExt::register(slow_source.clone(), router);
+    let (addr, tx, task) = spawn_router(router).await;
+    let plugins_yaml = format!(
+        r#"  - id: mock_identity
+    endpoint: "http://{addr}"
+    categories: ["identity"]
+  - id: indexer_mock
+    endpoint: "http://{addr}"
+    categories: ["indexer"]
+  - id: source_mock
+    endpoint: "http://{addr}"
+    categories: ["source"]"#
+    );
+    let deadline_yaml = r#"delivery_policies:
+  default:
+    max_failover_attempts: 5
+    resolution_deadline_ms: 120
+"#;
+    let cfg = build_relay_test_config(&plugins_yaml, deadline_yaml, true);
+    let state =
+        CoreState::new_in_memory(cfg, LoadedPresentation::default(), CoreSecrets::default())
+            .unwrap();
+    state
+        .upsert_canonical_media(seed_media(media_id), Vec::new())
+        .await
+        .unwrap();
+
+    let pub_t = ServiceTransport::new(ConnectRpcService::new(build_public_router(state.clone())));
+    let ops_t = ServiceTransport::new(ConnectRpcService::new(build_ops_router(state.clone())));
+    let (owner_cfg, profile_id) = login_owner(&pub_t, &base_uri).await;
+
+    let err = PlaybackServiceClient::new(pub_t, owner_cfg)
+        .resolve_playback(ResolvePlaybackRequest {
+            profile_id: profile_id.to_string(),
+            canonical_media_id: media_id.to_string(),
+            client: MessageField::some(ClientCapabilities {
+                direct_containers: vec!["mp4".into()],
+                video_codecs: vec!["h264".into()],
+                audio_codecs: vec!["aac".into()],
+                max_height: 1080,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect_err("slow upstream must hit resolution_deadline_ms");
+    assert_eq!(err.code, ErrorCode::DeadlineExceeded);
+    assert_eq!(slow_source.calls.load(Ordering::SeqCst), 1);
+
+    let traces = OpsServiceClient::new(
+        ops_t,
+        ClientConfig::new(base_uri).with_protocol(Protocol::Connect),
+    )
+    .list_playback_traces(ListPlaybackTracesRequest::default())
+    .await
+    .unwrap()
+    .into_view()
+    .to_owned_message()
+    .traces;
+    assert!(
+        traces[0]
+            .decisions
+            .iter()
+            .any(|d| d.step == "resolution_deadline" && d.outcome == "rejected")
+    );
+
+    let _ = tx.send(());
+    let _ = task.await;
+}

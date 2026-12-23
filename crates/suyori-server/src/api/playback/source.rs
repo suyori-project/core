@@ -10,11 +10,19 @@ use suyori_contracts::suyori::plugin::v1::{
 use suyori_domain::playback::RankedCandidate;
 
 use crate::registry::PluginRegistry;
+use crate::relay::{RenewalRecipe, source_renewal_recipe};
 use crate::state::CoreState;
 use crate::store::playback_pg::{Handle, Resources};
 
 use super::discovery::{Candidates, Refs, StorageMatch};
 use super::helpers::{file_extension, normalize_container, valid_url};
+
+/// Opened upstream media stream paired with its optional server-side renewal recipe.
+pub(super) struct OpenedSource {
+    pub descriptor: MediaStreamDescriptor,
+    pub renewal: Option<RenewalRecipe>,
+    pub allow_private_upstream: bool,
+}
 
 pub(super) async fn storage_url(
     state: &CoreState,
@@ -77,40 +85,60 @@ pub(super) async fn open(
     refs: &Refs,
     chosen: &RankedCandidate,
     ranking: &RankingProfileConfig,
-    delivery: &DeliveryPolicyConfig,
+    _delivery: &DeliveryPolicyConfig,
     resources: &mut Resources,
-) -> Result<MediaStreamDescriptor, ()> {
+) -> Result<OpenedSource, ()> {
     let key = &chosen.candidate.candidate_id;
     if let Some(sm) = candidates.storage.get(key) {
+        let plugin = chosen.candidate.source_plugin_id.clone();
+        let item_id = sm.video.item_id.clone();
         let direct = storage_url(
             state,
             Handle {
-                plugin: chosen.candidate.source_plugin_id.clone(),
-                id: sm.video.item_id.clone(),
+                plugin: plugin.clone(),
+                id: item_id.clone(),
             },
         )
         .await?;
-        return Ok(MediaStreamDescriptor {
+        let descriptor = MediaStreamDescriptor {
             stream_url: direct.url,
             required_headers: direct.headers,
             expires_at: direct.expires_at,
             ..storage_descriptor(sm, chosen)?
+        };
+        return Ok(OpenedSource {
+            descriptor,
+            renewal: Some(RenewalRecipe::Storage { plugin, item_id }),
+            allow_private_upstream: true,
         });
     }
     let route = candidates.releases.get(key).ok_or(())?;
     let plugin = &route.source;
     let (candidate, raw_payload) = super::payload::materialize(state, route).await?;
+    let renewal = source_renewal_recipe(
+        plugin,
+        &candidate,
+        &raw_payload,
+        refs.episode.as_ref(),
+        !ranking.cached_only,
+    );
+    #[allow(deprecated)]
     let request = ResolveStreamRequest {
         candidate: Some(candidate).into(),
         raw_payload,
         episode: refs.episode.clone().into(),
         allow_uncached: !ranking.cached_only,
-        prefer_direct_redirect: delivery.prefer_direct_redirect,
+        prefer_direct_redirect: false,
         ..Default::default()
     };
     let response = resolve(state, plugin, request).await?.ok_or(())?;
     let stream = response.stream.into_option().ok_or(())?;
-    accept(plugin, stream, ranking, resources)
+    let descriptor = accept(plugin, stream, ranking, resources)?;
+    Ok(OpenedSource {
+        descriptor,
+        renewal,
+        allow_private_upstream: false,
+    })
 }
 
 pub(super) fn can_acquire(caps: &SourceCapabilities, candidate: &ReleaseCandidate) -> bool {

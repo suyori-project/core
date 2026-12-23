@@ -100,7 +100,7 @@ pub(super) fn protocol_name(proto: EnumValue<ReleaseProtocol>) -> &'static str {
     }
 }
 
-pub(super) fn valid_url(url: &str) -> bool {
+pub(crate) fn valid_url(url: &str) -> bool {
     reqwest::Url::parse(url).is_ok_and(|u| {
         matches!(u.scheme(), "http" | "https")
             && u.has_host()
