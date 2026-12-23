@@ -60,7 +60,11 @@ pub(super) async fn mint_stream_grant(
             content_type: container_content_type(&source.descriptor.container),
             content_length: (source.descriptor.size_bytes > 0)
                 .then_some(source.descriptor.size_bytes),
-            supports_byte_range: source.descriptor.supports_byte_range,
+            // Forward client Range requests for non-HLS streams even when a source plugin
+            // leaves proto3 `supports_byte_range` unset; RFC 9110 upstreams that do not
+            // support Range safely ignore it and return 200 OK.
+            supports_byte_range: source.descriptor.supports_byte_range
+                || !normalize_container(&source.descriptor.container).eq_ignore_ascii_case("hls"),
             upstream_expires_at: source
                 .descriptor
                 .expires_at
