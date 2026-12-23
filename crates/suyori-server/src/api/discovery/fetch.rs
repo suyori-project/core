@@ -1,6 +1,8 @@
 //! Read a bounded catalog window through the declared category. Only
 //! normalized, same-domain identifiers are admitted to hydration.
+use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::time::Duration;
 use suyori_config::CatalogSource;
 use suyori_contracts::suyori::common::v1::{ExternalId, PageRequest};
 use suyori_contracts::suyori::plugin::v1::{
@@ -9,12 +11,19 @@ use suyori_contracts::suyori::plugin::v1::{
     RecommendationPluginServiceClient, RecommendationSeed,
 };
 use suyori_domain::media::MediaDomain;
+use suyori_infra::DistributedCache;
 
 use super::Feed;
 use crate::api::conversions::{proto_domain_to_domain, watch_status_to_proto};
 use crate::ops::to_proto_domain;
 use crate::registry::PluginRegistry;
 use crate::state::CoreState;
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub(super) struct RecCapabilities {
+    pub(super) supports_profile_history: bool,
+    pub(super) seed_id_providers: Vec<String>,
+}
 
 struct Page {
     entries: Vec<CatalogEntry>,
@@ -44,7 +53,7 @@ pub(super) async fn fetch(state: &CoreState, feed: &Feed) -> Result<Vec<External
         if feed.seeds.is_empty() {
             return Ok(vec![]);
         }
-        seeds = selected_seeds(state, plugin, feed).await?;
+        seeds = selected_seeds(feed);
     }
     let mut ids = Vec::new();
     let mut seen = HashSet::new();
@@ -144,13 +153,26 @@ fn valid(id: &ExternalId, domain: MediaDomain) -> bool {
         && id.confidence.is_finite()
 }
 
-async fn selected_seeds(
+pub(super) async fn recommendation_capabilities(
     state: &CoreState,
     plugin: &str,
-    feed: &Feed,
-) -> Result<Vec<RecommendationSeed>, String> {
-    let domain = to_proto_domain(feed.domain);
-    let history = state
+    media_domain: MediaDomain,
+) -> Result<RecCapabilities, String> {
+    let entry = state
+        .plugins
+        .get(plugin)
+        .map_err(|_| "recommendation plugin unavailable")?;
+    if !entry
+        .config
+        .categories
+        .iter()
+        .any(|c| c.eq_ignore_ascii_case("recommendation"))
+    {
+        return Err("undeclared recommendation category".into());
+    }
+    let domain = to_proto_domain(media_domain);
+    let cache_key = format!("rec-caps:v1:{plugin}:{}", media_domain.as_str());
+    let live = state
         .plugins
         .execute_guarded(plugin, |cfg| async move {
             let client =
@@ -167,14 +189,50 @@ async fn selected_seeds(
             if !caps.supports_seed_media || !caps.supported_domains.contains(&domain.into()) {
                 return Err("unsupported recommendation target".into());
             }
-            Ok(caps.supports_profile_history)
+            let mut seed_id_providers = Vec::new();
+            for provider in &caps.supported_seed_id_providers {
+                let normalized = provider.trim().to_ascii_lowercase();
+                if !normalized.is_empty() && !seed_id_providers.contains(&normalized) {
+                    seed_id_providers.push(normalized);
+                }
+            }
+            Ok(RecCapabilities {
+                supports_profile_history: caps.supports_profile_history,
+                seed_id_providers,
+            })
         })
-        .await
-        .map_err(|_| "recommendation inputs unavailable")?;
-    Ok(feed
-        .seeds
+        .await;
+    match live {
+        Ok(caps) => {
+            if let Ok(bytes) = serde_json::to_vec(&caps) {
+                let _ = state
+                    .cache
+                    .set(
+                        &cache_key,
+                        bytes,
+                        Duration::from_secs(3600),
+                        Duration::from_secs(86400),
+                    )
+                    .await;
+            }
+            Ok(caps)
+        }
+        Err(_) => {
+            if let Ok(Some(cached)) = state.cache.get(&cache_key).await
+                && let Ok(caps) = serde_json::from_slice::<RecCapabilities>(&cached.payload)
+            {
+                return Ok(caps);
+            }
+            Err("recommendation inputs unavailable".into())
+        }
+    }
+}
+
+fn selected_seeds(feed: &Feed) -> Vec<RecommendationSeed> {
+    let domain = to_proto_domain(feed.domain);
+    feed.seeds
         .iter()
-        .take(if history { 20 } else { 1 })
+        .take(if feed.supports_profile_history { 20 } else { 1 })
         .map(|seed| RecommendationSeed {
             external_id: Some(ExternalId {
                 provider: seed.provider.clone(),
@@ -188,5 +246,5 @@ async fn selected_seeds(
             score_normalized: seed.score,
             ..Default::default()
         })
-        .collect())
+        .collect()
 }

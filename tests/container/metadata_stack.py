@@ -82,6 +82,7 @@ class MetadataStack(Accounts):
 metadata:
   domain_precedence:
     anime:
+      numbering: [metadata_anilist]
       titles: [metadata_anilist]
       synopses: [metadata_anidb]
       episodes: [metadata_anidb, metadata_anilist]

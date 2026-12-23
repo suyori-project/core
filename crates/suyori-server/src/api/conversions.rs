@@ -60,46 +60,45 @@ pub(crate) fn user_to_proto(
     }
 }
 
-pub(crate) fn profile_to_proto(state: &CoreState, rec: &ProfileRecord) -> ProtoProfile {
-    let tracker_links = rec
-        .tracker_links
-        .iter()
-        .map(|link| {
-            let cfg_tracker = state
-                .effective_config
-                .config
-                .library_sync
-                .trackers
-                .iter()
-                .find(|t| t.plugin_id == link.plugin_id);
-            let sync_role = cfg_tracker
-                .map(|t| parse_proto_sync_role(&t.sync_role))
-                .unwrap_or(ProtoSyncRole::SYNC_ROLE_BIDIRECTIONAL);
-            let domains = cfg_tracker
-                .map(|t| {
-                    t.domains
-                        .iter()
-                        .filter_map(|d| MediaDomain::parse(d).ok())
-                        .map(|d| EnumValue::from(to_proto_domain(d)))
-                        .collect()
-                })
-                .unwrap_or_default();
+pub(crate) async fn profile_to_proto(state: &CoreState, rec: &ProfileRecord) -> ProtoProfile {
+    let mut tracker_links = Vec::with_capacity(rec.tracker_links.len());
+    for link in &rec.tracker_links {
+        let cfg_tracker = state
+            .effective_config
+            .config
+            .library_sync
+            .trackers
+            .iter()
+            .find(|t| t.plugin_id == link.plugin_id);
+        let sync_role = cfg_tracker
+            .map(|t| parse_proto_sync_role(&t.sync_role))
+            .unwrap_or(ProtoSyncRole::SYNC_ROLE_BIDIRECTIONAL);
+        let domains = cfg_tracker
+            .map(|t| {
+                t.domains
+                    .iter()
+                    .filter_map(|d| MediaDomain::parse(d).ok())
+                    .map(|d| EnumValue::from(to_proto_domain(d)))
+                    .collect()
+            })
+            .unwrap_or_default();
+        let plugin_display_name = state.plugins.display_name(&link.plugin_id).await;
 
-            TrackerLinkSummary {
-                plugin_id: link.plugin_id.clone(),
-                account_handle: link.account_handle.clone(),
-                sync_role: EnumValue::from(sync_role),
-                domains,
-                declaratively_managed: link.declaratively_managed,
-                last_synced_at: link
-                    .last_synced_at
-                    .map(chrono_to_proto_ts)
-                    .map(MessageField::some)
-                    .unwrap_or_default(),
-                ..Default::default()
-            }
-        })
-        .collect();
+        tracker_links.push(TrackerLinkSummary {
+            plugin_id: link.plugin_id.clone(),
+            account_handle: link.account_handle.clone(),
+            sync_role: EnumValue::from(sync_role),
+            domains,
+            declaratively_managed: link.declaratively_managed,
+            last_synced_at: link
+                .last_synced_at
+                .map(chrono_to_proto_ts)
+                .map(MessageField::some)
+                .unwrap_or_default(),
+            plugin_display_name,
+            ..Default::default()
+        });
+    }
 
     ProtoProfile {
         profile_id: rec.profile_id.to_string(),
@@ -199,7 +198,11 @@ pub(crate) fn attach_entry_progress(
         .unwrap_or_default();
 }
 
-pub(crate) fn conflict_to_proto(c: &OpenSyncConflict, domain: MediaDomain) -> ProtoSyncConflict {
+pub(crate) fn conflict_to_proto(
+    c: &OpenSyncConflict,
+    domain: MediaDomain,
+    plugin_display_name: String,
+) -> ProtoSyncConflict {
     ProtoSyncConflict {
         conflict_id: c.conflict_id.to_string(),
         profile_id: c.profile_id.to_string(),
@@ -213,6 +216,7 @@ pub(crate) fn conflict_to_proto(c: &OpenSyncConflict, domain: MediaDomain) -> Pr
         local_value: c.local_value.clone(),
         remote_value: c.remote_value.clone(),
         detected_at: MessageField::some(chrono_to_proto_ts(c.detected_at)),
+        plugin_display_name,
         ..Default::default()
     }
 }

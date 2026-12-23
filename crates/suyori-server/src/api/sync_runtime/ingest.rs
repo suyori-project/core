@@ -48,7 +48,7 @@ pub(super) struct PendingIngest {
     pub(super) rules: Vec<EpisodeOffset>,
     pub(super) blocked: HashSet<ProviderId>,
     pub(super) sources: BTreeMap<String, Source>,
-    pub(super) episode_providers: BTreeMap<String, String>,
+    pub(super) plugin_native_providers: BTreeMap<String, String>,
     pub(super) incomplete: bool,
     current: Option<CanonicalMedia>,
     previous: Option<MetadataRecord>,
@@ -73,7 +73,7 @@ impl PendingIngest {
             rules: Vec::new(),
             blocked: HashSet::new(),
             sources: BTreeMap::new(),
-            episode_providers: BTreeMap::new(),
+            plugin_native_providers: BTreeMap::new(),
             incomplete: false,
         }
     }

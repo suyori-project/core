@@ -105,27 +105,39 @@ impl DataStore {
         &self,
         viewer: Viewer,
         domain: MediaDomain,
-        provider: &str,
+        providers: &[String],
         statuses: &[String],
         minimum: Option<u32>,
     ) -> Result<Vec<Seed>, String> {
+        if providers.is_empty() {
+            return Ok(Vec::new());
+        }
         let pool = self.pg_pool().ok_or("recommendations require PostgreSQL")?;
         let rows = sqlx::query(
-            "SELECT x.provider,x.external_value,l.status,l.score_normalized
-             FROM library_entries l JOIN profiles p USING(profile_id) JOIN users u USING(user_id)
-             JOIN canonical_media m ON m.canonical_id=l.canonical_media_id
-             JOIN media_external_ids x ON x.canonical_id=m.canonical_id AND x.domain=m.domain
-             WHERE l.profile_id=$1 AND p.user_id=$2 AND u.active AND m.domain=$3
-               AND x.provider=$4 AND (cardinality($5::text[])=0 OR l.status=ANY($5))
-               AND ($6::integer IS NULL OR l.score_normalized >= $6)
-             ORDER BY l.score_normalized DESC NULLS LAST,l.updated_at DESC,
-                      l.canonical_media_id,x.external_value
+            "SELECT provider, external_value, status, score_normalized
+             FROM (
+                 SELECT DISTINCT ON (l.canonical_media_id)
+                        x.provider, x.external_value, l.status, l.score_normalized,
+                        l.updated_at, l.canonical_media_id
+                 FROM library_entries l
+                 JOIN profiles p USING(profile_id)
+                 JOIN users u USING(user_id)
+                 JOIN canonical_media m ON m.canonical_id=l.canonical_media_id
+                 JOIN media_external_ids x ON x.canonical_id=m.canonical_id AND x.domain=m.domain
+                 WHERE l.profile_id=$1 AND p.user_id=$2 AND u.active AND m.domain=$3
+                   AND x.provider=ANY($4::text[])
+                   AND (cardinality($5::text[])=0 OR l.status=ANY($5))
+                   AND ($6::integer IS NULL OR l.score_normalized >= $6)
+                 ORDER BY l.canonical_media_id, array_position($4::text[], x.provider), x.external_value
+             ) ranked
+             ORDER BY score_normalized DESC NULLS LAST, updated_at DESC,
+                      canonical_media_id, external_value
              LIMIT 20",
         )
         .bind(viewer.profile)
         .bind(viewer.user)
         .bind(domain.as_str())
-        .bind(provider)
+        .bind(providers)
         .bind(statuses)
         .bind(minimum.map(|n| n as i32))
         .fetch_all(pool)

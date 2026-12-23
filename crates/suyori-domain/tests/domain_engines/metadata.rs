@@ -34,6 +34,7 @@ fn metadata_merger_respects_per_field_precedence_and_blocks_cross_domain() {
             value: "17617".into(),
             confidence: 1.0,
             source_plugin_id: "metadata_anidb".into(),
+            globally_unique_episode_id: false,
         }],
         relations: vec![],
     };
@@ -70,6 +71,7 @@ fn metadata_merger_respects_per_field_precedence_and_blocks_cross_domain() {
             value: "154587".into(),
             confidence: 1.0,
             source_plugin_id: "metadata_anilist".into(),
+            globally_unique_episode_id: false,
         }],
         relations: vec![],
     };

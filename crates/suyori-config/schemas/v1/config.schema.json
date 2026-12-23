@@ -111,6 +111,86 @@
         }
       }
     },
+    "media_relay": {
+      "type": "object",
+      "additionalProperties": false,
+      "required": [
+        "public_base_url",
+        "control_endpoint",
+        "ticket_signing_key_file"
+      ],
+      "description": "Declarative server-mediated /media/ relay endpoints, ticket signing, and active revocation bounds.",
+      "properties": {
+        "public_base_url": {
+          "type": "string",
+          "pattern": "^(https?://[^\\s/][^\\s]*|/([^/\\s][^\\s]*)?)$",
+          "description": "Public HTTP(S) base URL or same-origin root-relative path prefix (e.g. /media or https://media.example.org/media) emitted to clients for /media/ streams and assets."
+        },
+        "internal_base_url": {
+          "type": "string",
+          "pattern": "^https?://[^\\s/][^\\s]*$",
+          "description": "Optional internal HTTP(S) base URL used when issuing /media/ tickets to server-side consumers such as transform workers. Defaults to public_base_url when omitted."
+        },
+        "control_listen": {
+          "type": "string",
+          "minLength": 3,
+          "description": "Optional isolated internal address:port where Core serves RelayControlService (e.g. 0.0.0.0:9091)."
+        },
+        "control_endpoint": {
+          "type": "string",
+          "pattern": "^(https?://[^\\s/][^\\s]*|unix:///[^\\s]+)$",
+          "description": "Internal ConnectRPC endpoint used by media-relay instances to call Core's RelayControlService."
+        },
+        "control_auth_token_file": {
+          "$ref": "#/$defs/secretFileUri",
+          "description": "Optional file:// bearer token authenticating media-relay requests to RelayControlService."
+        },
+        "ticket_ttl_seconds": {
+          "type": "integer",
+          "minimum": 5,
+          "maximum": 86400,
+          "default": 900,
+          "description": "Lifetime in seconds for opaque signed /media/ tickets before renewal via RenewRelayGrant is required."
+        },
+        "ticket_signing_key_file": {
+          "$ref": "#/$defs/secretFileUri",
+          "description": "Mounted file:// key used by Core to sign /media/ tickets and by media-relay to validate them locally."
+        },
+        "revocation": {
+          "type": "object",
+          "additionalProperties": false,
+          "description": "Active cross-replica revocation stream heartbeat, replay, and fail-closed settings.",
+          "properties": {
+            "heartbeat_seconds": {
+              "type": "integer",
+              "minimum": 1,
+              "maximum": 300,
+              "default": 15,
+              "description": "Interval in seconds between WatchRevocations liveness heartbeats emitted by Core."
+            },
+            "staleness_window_seconds": {
+              "type": "integer",
+              "minimum": 5,
+              "maximum": 3600,
+              "default": 60,
+              "description": "Maximum duration in seconds without a revocation stream heartbeat before media-relay treats cached grants as stale."
+            },
+            "replay_buffer_size": {
+              "type": "integer",
+              "minimum": 64,
+              "maximum": 100000,
+              "default": 4096,
+              "description": "Number of recent revocation events retained by Core for reconnecting replicas before emitting FULL_CLEAR."
+            },
+            "fail_closed": {
+              "type": "boolean",
+              "default": true,
+              "description": "When true, media-relay rejects cached grants once staleness_window_seconds elapses without a live WatchRevocations stream."
+            }
+          }
+        }
+      }
+    },
     "infrastructure": {
       "type": "object",
       "additionalProperties": false,
@@ -532,7 +612,9 @@
         "properties": {
           "prefer_direct_redirect": {
             "type": "boolean",
-            "default": true
+            "default": true,
+            "deprecated": true,
+            "description": "Deprecated in v1.1: Core mediates all client delivery through /media/ using DELIVERY_MODE_DIRECT_STREAM. Retained for v1.0 schema compatibility."
           },
           "allow_lossless_remux": {
             "type": "boolean",
@@ -578,6 +660,20 @@
           "max_video_bitrate_kbps": {
             "$ref": "#/$defs/bitrate",
             "description": "Optional upper bound in kilobits per second passed to playback transform workers when video transcoding is allowed."
+          },
+          "max_failover_attempts": {
+            "type": "integer",
+            "minimum": 1,
+            "maximum": 20,
+            "default": 3,
+            "description": "Maximum candidate resolution and failover attempts permitted within a single ResolvePlayback request (1 attempts only the primary candidate)."
+          },
+          "resolution_deadline_ms": {
+            "type": "integer",
+            "minimum": 100,
+            "maximum": 120000,
+            "default": 15000,
+            "description": "Total wall-clock budget in milliseconds for a single ResolvePlayback negotiation and failover sequence."
           }
         }
       }
@@ -778,6 +874,14 @@
           "items": {
             "$ref": "#/$defs/identifier"
           }
+        },
+        "numbering": {
+          "type": "array",
+          "uniqueItems": true,
+          "items": {
+            "$ref": "#/$defs/identifier"
+          },
+          "description": "Ordered metadata plugin IDs establishing canonical episode numbering anchors for this domain. Falls back to episodes, then titles, then enabled metadata plugin order when omitted."
         },
         "relations": {
           "type": "array",

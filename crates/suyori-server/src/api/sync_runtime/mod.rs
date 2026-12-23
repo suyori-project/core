@@ -10,6 +10,7 @@ mod tracker_io;
 
 pub(crate) use ingest::{hydrate_catalog, hydrate_search, valid_metadata};
 pub use ingest::{resolve_or_ingest_media, resolve_or_ingest_media_batch};
+pub(crate) use ingest_rpc::{metadata_native_provider, ordered_metadata_id_providers};
 
 mod delta;
 use std::collections::{BTreeSet, HashMap};
@@ -219,7 +220,7 @@ async fn plan_sync(
             let unknown = !delta.full && observed.is_none() && !deleted;
             let can_push = push
                 && (remote.is_some()
-                    || find_provider_external_id(local.get(&media).map(|(m, _)| m), plugin_id)
+                    || find_provider_external_id(local.get(&media).map(|(m, _)| m), &caps_proto)
                         .is_some());
             let mut change = if expected.is_none() && observed.is_none() && !unknown {
                 Reconciliation {

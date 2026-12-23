@@ -88,6 +88,7 @@ pub(super) fn build_placeholder_media(
                     1.0
                 },
                 source_plugin_id: origin(e),
+                globally_unique_episode_id: e.globally_unique_episode_id,
             })
             .collect(),
         relations: Vec::new(),
@@ -124,6 +125,7 @@ pub(super) fn merge_proto_external_ids(
                     1.0
                 },
                 source_plugin_id: origin(ext),
+                globally_unique_episode_id: ext.globally_unique_episode_id,
             });
         }
     }

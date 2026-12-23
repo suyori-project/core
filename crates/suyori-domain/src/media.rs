@@ -17,7 +17,7 @@ use crate::DomainError;
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, PartialOrd, Ord, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MediaDomain {
-    /// Entry-based anime model (AniDB / AniList), including anime movies (`format = Movie`).
+    /// Entry-based anime model, including anime movies (`format = Movie`).
     Anime,
     /// Non-anime hierarchical television series.
     Show,
@@ -172,7 +172,7 @@ impl RelationType {
     }
 }
 
-/// Episode classification supporting AniDB special/credit/regular semantics.
+/// Episode classification supporting regular, special, credit, trailer, parody, and other entries.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum EpisodeKind {
@@ -207,7 +207,7 @@ impl EpisodeKind {
 /// External identifier with full provenance.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct ExternalId {
-    /// Provider namespace (e.g., `anidb`, `anilist`, `tmdb`, `tvdb`, `imdb`).
+    /// Provider namespace (normalized lowercase external ID provider key).
     pub provider: String,
     /// Domain scope of the external identifier.
     pub domain: MediaDomain,
@@ -217,6 +217,10 @@ pub struct ExternalId {
     pub confidence: f32,
     /// Plugin ID that asserted this mapping.
     pub source_plugin_id: String,
+    /// True when this episode external ID uniquely identifies the episode across the
+    /// entire provider namespace rather than only within its parent media entry.
+    #[serde(default)]
+    pub globally_unique_episode_id: bool,
 }
 
 /// Language-tagged text entry.

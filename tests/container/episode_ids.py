@@ -11,13 +11,14 @@ from stack import Stack
 MIGRATIONS = Path(__file__).resolve().parents[2] / "crates/suyori-infra/migrations"
 
 
-def identity(provider, value, domain="show"):
+def identity(provider, value, domain="show", *, globally_unique=False):
     return {
         "domain": domain,
         "provider": provider,
         "value": value,
         "confidence": 1.0,
         "source_plugin_id": "metadata",
+        "globally_unique_episode_id": globally_unique,
     }
 
 
@@ -40,12 +41,19 @@ def check_ownership():
         db.postgres()
         previous = sorted(p for p in MIGRATIONS.glob("*.sql") if p.name[:4] <= "0016")
         db.sql("\n".join(path.read_text() for path in previous))
-        local = identity("local_episode", "1")
-        duplicate = identity("tmdb", "63056")
-        first = insert(db, "Northern", "show", [duplicate, local, identity("imdb", "tt1234567")])
-        second = insert(db, "Southern", "show", [local, identity("TMDB", "063056")])
-        anime = insert(db, "Eastern", "anime", [identity("tmdb", "63056", "anime"), duplicate])
+        local = identity("local_episode", "1", globally_unique=False)
+        duplicate = identity("beta_ep", "63056", globally_unique=True)
+        unique_other = identity("gamma_ep", "ep-1234567", globally_unique=True)
+        first = insert(db, "Northern", "show", [duplicate, local, unique_other])
+        second = insert(db, "Southern", "show", [local, identity("BETA_EP", "63056", globally_unique=True)])
+        anime = insert(
+            db,
+            "Eastern",
+            "anime",
+            [identity("beta_ep", "63056", "anime", globally_unique=True), duplicate],
+        )
         db.sql((MIGRATIONS / "0017_episode_id_owners.sql").read_text())
+        db.sql((MIGRATIONS / "0018_generic_episode_id_owners.sql").read_text())
 
         def identifiers(episode, table="mapped_episodes"):
             return json.loads(
@@ -54,22 +62,25 @@ def check_ownership():
             """)
             )
 
-        assert identifiers(first, "canonical_episodes") == [duplicate, local, identity("imdb", "tt1234567")]
-        assert identifiers(second, "canonical_episodes") == [local, identity("TMDB", "063056")]
-        assert identifiers(first) == [local, identity("imdb", "tt1234567")]
+        assert identifiers(first, "canonical_episodes") == [duplicate, local, unique_other]
+        assert identifiers(second, "canonical_episodes") == [
+            local,
+            identity("BETA_EP", "63056", globally_unique=True),
+        ]
+        assert identifiers(first) == [local, unique_other]
         assert identifiers(second) == [local]
-        assert identifiers(anime) == [identity("tmdb", "63056", "anime")]
+        assert identifiers(anime) == [identity("beta_ep", "63056", "anime", globally_unique=True)]
         assert (
             db.sql("""
-            SELECT count(*) FROM episode_id_owners WHERE domain='show' AND provider='tmdb'
-            AND external_value='63056' AND canonical_episode_id IS NULL
+            SELECT count(*) FROM episode_id_owners WHERE domain='show' AND provider='beta_ep'
+            AND external_value='63056' AND scope='provider' AND canonical_episode_id IS NULL
         """)
             == "1"
         )
         print("Migration preserved raw claims, separated parent-local numbers and withheld disputed IDs")
 
         barrier = threading.Barrier(2)
-        claim = identity("tvdb", "3254641")
+        claim = identity("delta_ep", "3254641", globally_unique=True)
 
         def compete(episode):
             barrier.wait(timeout=10)
@@ -93,7 +104,7 @@ def check_ownership():
         assert duplicate not in identifiers(first) and len(identifiers(loser, "canonical_episodes")) >= 3
         assert db.sql("""
             SELECT canonical_episode_id FROM episode_id_owners WHERE domain='show'
-            AND scope='provider' AND provider='tvdb' AND external_value='3254641'
+            AND scope='provider' AND provider='delta_ep' AND external_value='3254641'
         """) == str(winner)
         print("Concurrent refreshes assigned one stable owner, including after the losing writer retried")
 

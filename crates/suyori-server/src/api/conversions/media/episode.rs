@@ -19,6 +19,7 @@ pub(crate) fn episode_to_proto(ep: &CanonicalEpisode) -> ProtoEpisodeMetadata {
                     domain: to_proto_domain(e.domain).into(),
                     confidence: e.confidence,
                     source_plugin_id: e.source_plugin_id.clone(),
+                    globally_unique_episode_id: e.globally_unique_episode_id,
                     ..Default::default()
                 })
                 .collect(),
@@ -103,6 +104,7 @@ pub(crate) fn proto_episode_to_canonical(
                     1.0
                 },
                 source_plugin_id: source.to_owned(),
+                globally_unique_episode_id: e.globally_unique_episode_id,
             })
             .collect(),
         aired_at: ep.aired_at.as_option().and_then(proto_ts_to_offset),

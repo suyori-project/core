@@ -28,6 +28,7 @@ pub(super) async fn load_external_ids(
             value: r.try_get("external_value").map_err(|e| e.to_string())?,
             confidence: r.try_get("confidence").unwrap_or(1.0),
             source_plugin_id: r.try_get("source_plugin_id").map_err(|e| e.to_string())?,
+            globally_unique_episode_id: false,
         });
     }
     Ok(out)

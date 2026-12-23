@@ -316,7 +316,7 @@ impl ProfileServiceImpl {
             .await
             .map_err(|e| ConnectError::internal(format!("failed reloading profile: {e}")))?
             .ok_or_else(|| ConnectError::not_found("profile not found"))?;
-        let proto = profile_to_proto(&self.state, &updated_profile);
+        let proto = profile_to_proto(&self.state, &updated_profile).await;
         let link = proto
             .tracker_links
             .into_iter()

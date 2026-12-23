@@ -222,6 +222,7 @@ impl OpsService for OpsServiceImpl {
                 .flatten()
                 .map(|m| to_proto_domain(m.domain))
                 .unwrap_or(ProtoMediaDomain::MEDIA_DOMAIN_UNSPECIFIED);
+            let plugin_display_name = self.state.plugins.display_name(&c.plugin_id).await;
             conflicts.push(SyncConflict {
                 conflict_id: c.conflict_id.to_string(),
                 profile_id: c.profile_id.to_string(),
@@ -236,6 +237,7 @@ impl OpsService for OpsServiceImpl {
                 local_value: String::new(),
                 remote_value: String::new(),
                 detected_at: MessageField::some(chrono_to_proto_ts(c.detected_at)),
+                plugin_display_name,
                 ..Default::default()
             });
         }

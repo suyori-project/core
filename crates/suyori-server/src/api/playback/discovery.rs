@@ -79,7 +79,7 @@ pub(super) struct StorageMatch {
     pub episode_id: Option<uuid::Uuid>,
     pub sidecars: Vec<StorageItem>,
     pub supports_range: bool,
-    pub supports_moviehash: bool,
+    pub hash_algorithms: Vec<String>,
 }
 
 /// The payload handle is scoped to the returning indexer, even if another

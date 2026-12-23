@@ -182,6 +182,7 @@ pub(crate) fn metadata_contribution(
                 1.0
             },
             source_plugin_id: source_plugin_id.to_owned(),
+            globally_unique_episode_id: e.globally_unique_episode_id,
         })
         .collect();
 

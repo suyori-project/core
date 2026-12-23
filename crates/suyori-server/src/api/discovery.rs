@@ -20,6 +20,7 @@ struct Feed {
     key: CacheKey,
     domain: MediaDomain,
     seeds: Vec<Seed>,
+    supports_profile_history: bool,
     window: usize,
 }
 
@@ -30,7 +31,7 @@ pub(super) async fn members(
     window: usize,
 ) -> Result<CatalogMembers, String> {
     let domain = MediaDomain::parse(&catalog.domain).map_err(|_| "invalid catalog domain")?;
-    let seeds = match &catalog.source {
+    let (seeds, supports_profile_history) = match &catalog.source {
         CatalogSource::LocalCanonical => {
             return Ok(CatalogMembers {
                 domain,
@@ -38,30 +39,31 @@ pub(super) async fn members(
                 degraded: false,
             });
         }
-        CatalogSource::PluginCatalog { .. } => vec![],
+        CatalogSource::PluginCatalog { .. } => (vec![], false),
         CatalogSource::PluginRecommendation {
             plugin_id,
             seed_statuses,
             min_seed_score,
         } => {
-            let canonical = if let Ok(plugin) = state.plugins.get(plugin_id) {
-                let status = plugin.status_record().await;
-                status
-                    .manifest
-                    .as_option()
-                    .map(|m| m.id.clone())
-                    .unwrap_or_else(|| plugin_id.clone())
-            } else {
-                plugin_id.clone()
+            let Ok(rec_caps) = fetch::recommendation_capabilities(state, plugin_id, domain).await
+            else {
+                return Ok(CatalogMembers {
+                    domain,
+                    ids: Some(Vec::new()),
+                    degraded: true,
+                });
             };
-            let namespace = canonical
-                .strip_prefix("metadata_")
-                .or_else(|| canonical.strip_prefix("recommendation_"))
-                .unwrap_or(&canonical);
-            state
+            let seeds = state
                 .store
-                .recommendation_seeds(viewer, domain, namespace, seed_statuses, *min_seed_score)
-                .await?
+                .recommendation_seeds(
+                    viewer,
+                    domain,
+                    &rec_caps.seed_id_providers,
+                    seed_statuses,
+                    *min_seed_score,
+                )
+                .await?;
+            (seeds, rec_caps.supports_profile_history)
         }
     };
     // Changing a seed, filter, source or domain invalidates the snapshot.
@@ -76,6 +78,7 @@ pub(super) async fn members(
         key,
         domain,
         seeds,
+        supports_profile_history,
         window,
     };
     if let Some(current) = state.store.discovery_snapshot(&feed.key).await? {

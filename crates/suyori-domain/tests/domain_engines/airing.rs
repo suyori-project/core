@@ -215,6 +215,7 @@ fn repeated_enrichment_preserves_explicit_false_and_fills_missing_fields() {
         domain: MediaDomain::Movie,
         confidence: 1.0,
         source_plugin_id: "second".into(),
+        globally_unique_episode_id: false,
     });
     let mut sources = EpisodeOrigins::new();
     let order: [String; 2] = ["first".into(), "second".into()];
