@@ -248,6 +248,20 @@ impl PluginRegistry {
             .collect()
     }
 
+    /// Return the human-readable display name from `PluginManifest.name`, falling back to `plugin_id`.
+    pub async fn display_name(&self, plugin_id: &str) -> String {
+        if let Ok(entry) = self.get(plugin_id) {
+            let rt = entry.runtime.read().await;
+            if let Some(manifest) = &rt.manifest {
+                let name = manifest.name.trim();
+                if !name.is_empty() {
+                    return name.to_owned();
+                }
+            }
+        }
+        plugin_id.to_owned()
+    }
+
     /// Collect all plugin statuses for `OpsService.ListPluginStatuses`.
     pub async fn list_statuses(&self) -> Vec<PluginStatusRecord> {
         let mut out = Vec::with_capacity(self.entries.len());

@@ -108,6 +108,12 @@ impl IdentityPluginService for MockIdentityPlugin {
         let (sub, username, display, groups) = match r.code.as_str() {
             "code-alice" => ("sub-alice", "alice", "Alice", vec!["owners".to_string()]),
             "code-bob" => ("sub-bob", "bob", "Bob", vec!["viewers".to_string()]),
+            "code-synthetic" => (
+                "sub-synthetic",
+                "synthetic",
+                "Synthetic Owner",
+                vec!["owners".to_string()],
+            ),
             _ => return Err(ConnectError::unauthenticated("unknown auth code")),
         };
         Ok(Response::new(CompleteAuthorizationResponse {

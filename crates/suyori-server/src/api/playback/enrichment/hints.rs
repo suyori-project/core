@@ -33,14 +33,20 @@ impl SelectionHints<'_> {
         &self,
         state: &CoreState,
         languages: &[String],
-    ) -> SearchSubtitlesRequest {
+        requested_algorithms: &HashSet<String>,
+    ) -> (SearchSubtitlesRequest, HashMap<String, String>) {
         let selected = &self.chosen.candidate;
         let mut request = context(self.refs, languages);
+        let mut hashes = HashMap::new();
         if let Some(storage) = self.storage() {
             request.file_name = basename(&storage.video.path);
-            request.file_hash = storage_hash(state, &selected.source_plugin_id, storage)
-                .await
-                .unwrap_or_default();
+            hashes = storage_hashes(
+                state,
+                &selected.source_plugin_id,
+                storage,
+                requested_algorithms,
+            )
+            .await;
         } else if let Some(route) = self.candidates.releases.get(&selected.candidate_id)
             && route.source == selected.source_plugin_id
         {
@@ -52,7 +58,7 @@ impl SelectionHints<'_> {
                 request.release_title = title.to_owned();
             }
         }
-        request
+        (request, hashes)
     }
 }
 
@@ -195,40 +201,87 @@ fn confirmed_name(file: &MatchedFile, original_size: u64) -> Option<String> {
     basename(&file.name)
 }
 
-pub(in crate::api::playback) fn is_moviehash(name: &str) -> bool {
-    matches!(
-        name.to_ascii_lowercase().as_str(),
-        "opensubtitles" | "opensubtitles_moviehash" | "opensubtitles-moviehash" | "moviehash"
-    )
+fn normalize_algorithm(name: &str) -> Option<String> {
+    let trimmed = name.trim().to_ascii_lowercase();
+    (!trimmed.is_empty()
+        && trimmed.len() <= 128
+        && trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b)))
+    .then_some(trimmed)
 }
 
-fn hash(item: &StorageItem) -> Option<String> {
-    let mut value = None;
-    for (algorithm, raw) in &item.hashes {
-        if !is_moviehash(algorithm) {
+fn normalize_digest(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty()
+        || trimmed.len() > 256
+        || trimmed.bytes().all(|b| b == b'0')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b"._:-".contains(&b))
+    {
+        return None;
+    }
+    if trimmed.bytes().all(|b| b.is_ascii_hexdigit()) {
+        Some(trimmed.to_ascii_lowercase())
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+fn collect_hashes(
+    item: &StorageItem,
+    allowed_algorithms: &HashSet<String>,
+) -> HashMap<String, String> {
+    let mut out: HashMap<String, String> = HashMap::new();
+    let mut invalid: HashSet<String> = HashSet::new();
+    for (raw_algo, raw_val) in &item.hashes {
+        let Some(algo) = normalize_algorithm(raw_algo) else {
+            continue;
+        };
+        if !allowed_algorithms.contains(&algo) {
             continue;
         }
-        if raw.len() != 16
-            || raw == "0000000000000000"
-            || !raw.bytes().all(|b| b.is_ascii_hexdigit())
-            || value
-                .as_ref()
-                .is_some_and(|prior: &String| !prior.eq_ignore_ascii_case(raw))
-        {
-            return None;
+        let Some(digest) = normalize_digest(raw_val) else {
+            invalid.insert(algo);
+            continue;
+        };
+        if let Some(existing) = out.get(&algo) {
+            if !existing.eq_ignore_ascii_case(&digest) {
+                invalid.insert(algo);
+            }
+        } else {
+            out.insert(algo, digest);
         }
-        value = Some(raw.to_ascii_lowercase());
     }
-    value
+    for algo in invalid {
+        out.remove(&algo);
+    }
+    out
 }
 
-async fn storage_hash(state: &CoreState, plugin: &str, storage: &StorageMatch) -> Option<String> {
+async fn storage_hashes(
+    state: &CoreState,
+    plugin: &str,
+    storage: &StorageMatch,
+    requested_algorithms: &HashSet<String>,
+) -> HashMap<String, String> {
+    let intersection: HashSet<String> = storage
+        .hash_algorithms
+        .iter()
+        .filter(|algo| requested_algorithms.contains(*algo))
+        .cloned()
+        .collect();
+    if intersection.is_empty() {
+        return HashMap::new();
+    }
     let selected = &storage.video;
-    if selected.hashes.keys().any(|name| is_moviehash(name)) || !storage.supports_moviehash {
-        return hash(selected);
+    let listed = collect_hashes(selected, &intersection);
+    if intersection.iter().all(|algo| listed.contains_key(algo)) {
+        return listed;
     }
     // Some listings omit checksums. Ask only for this item after resolution.
-    let item = state
+    let Some(item) = state
         .plugins
         .execute_guarded(plugin, |cfg| async move {
             let client =
@@ -243,15 +296,19 @@ async fn storage_hash(state: &CoreState, plugin: &str, storage: &StorageMatch) -
             Ok(response.into_view().to_owned_message().item.into_option())
         })
         .await
-        .ok()??;
+        .ok()
+        .flatten()
+    else {
+        return listed;
+    };
     if item.item_id != selected.item_id
         || item.path != selected.path
         || item.size_bytes != selected.size_bytes
         || item.modified_at != selected.modified_at
     {
-        return None;
+        return HashMap::new();
     }
-    hash(&item)
+    collect_hashes(&item, &intersection)
 }
 
 #[cfg(test)]

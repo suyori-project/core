@@ -19,6 +19,8 @@ impl LibraryPluginService for MockLibraryPlugin {
                 ],
                 supports_pull: true,
                 supports_push: false,
+                native_id_provider: "anilist".into(),
+                supported_id_providers: vec!["anilist".into()],
                 ..Default::default()
             }),
             ..Default::default()
@@ -152,6 +154,7 @@ impl MetadataPluginService for MockMetadataPlugin {
         Ok(Response::new(GetMetadataCapabilitiesResponse {
             capabilities: MessageField::some(MetadataCapabilities {
                 supported_domains: vec![EnumValue::from(ProtoMediaDomain::MEDIA_DOMAIN_ANIME)],
+                native_id_provider: "anilist".into(),
                 supported_id_providers: vec!["anilist".into()],
                 supports_episodes: true,
                 max_batch_size: 50,

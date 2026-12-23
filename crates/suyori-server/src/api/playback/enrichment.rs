@@ -1,15 +1,19 @@
 //! Subtitle and skip markers are best-effort. A track is usable only by its
 //! owning profile while the associated playback session is active.
 
+use std::collections::HashSet;
 use std::sync::Arc;
 
-use suyori_contracts::connectrpc::{ConnectError, RequestContext, Response, ServiceResult};
+use suyori_contracts::connectrpc::{
+    ConnectError, ErrorCode, RequestContext, Response, ServiceResult,
+};
 use suyori_contracts::suyori::api::v1::{
     FetchSubtitleRequest, FetchSubtitleResponse, ResolvePlaybackResponse,
 };
 use suyori_contracts::suyori::plugin::v1::{
     FetchSubtitleRequest as PluginFetchSubtitleRequest, GetPlaybackSegmentsRequest,
-    PlaybackEnrichmentPluginServiceClient, SubtitleTrack, SubtitlesPluginServiceClient,
+    GetSubtitleCapabilitiesRequest, PlaybackEnrichmentPluginServiceClient, SubtitleCapabilities,
+    SubtitleTrack, SubtitlesPluginServiceClient,
 };
 
 use crate::auth_ctx::{require_caller, require_owned_profile};
@@ -24,7 +28,7 @@ mod hints;
 use super::cleanup::PendingPlayback;
 use super::helpers::{file_extension, infer_subtitle_lang, parse_uuid};
 use super::source::storage_url;
-pub(super) use hints::{SelectionHints, is_moviehash, matched_file};
+pub(super) use hints::{SelectionHints, matched_file};
 
 const MAX_PAYLOAD: usize = 16 * 1024 * 1024;
 
@@ -126,15 +130,70 @@ async fn provider_tracks(
     if providers.is_empty() {
         return;
     }
-    let request = hints
-        .request(state, &profile.preferred_subtitle_languages)
-        .await;
-    for plugin in providers {
+    let mut provider_algos: Vec<(String, Vec<String>)> = Vec::with_capacity(providers.len());
+    let mut requested_algos: HashSet<String> = HashSet::new();
+    for plugin in &providers {
         let pid = &plugin.config.id;
-        let req = request.clone();
-        let Ok(tracks) = state
+        let Ok(caps) = state
             .plugins
             .execute_guarded(pid, |cfg| async move {
+                let client =
+                    SubtitlesPluginServiceClient::new(PluginRegistry::http_client_for(&cfg)?, cfg);
+                match client
+                    .get_subtitle_capabilities(GetSubtitleCapabilitiesRequest::default())
+                    .await
+                {
+                    Ok(resp) => Ok(resp
+                        .into_view()
+                        .to_owned_message()
+                        .capabilities
+                        .into_option()
+                        .unwrap_or_default()),
+                    Err(err) if err.code == ErrorCode::Unimplemented => {
+                        Ok(SubtitleCapabilities::default())
+                    }
+                    Err(_) => Err("subtitle capabilities failed".to_string()),
+                }
+            })
+            .await
+        else {
+            continue;
+        };
+        let mut algos = Vec::new();
+        for name in &caps.supported_hash_algorithms {
+            let normalized = name.trim().to_ascii_lowercase();
+            if !normalized.is_empty() && !algos.contains(&normalized) {
+                requested_algos.insert(normalized.clone());
+                algos.push(normalized);
+            }
+        }
+        provider_algos.push((pid.clone(), algos));
+    }
+    if provider_algos.is_empty() {
+        return;
+    }
+    let (base_request, storage_hashes) = hints
+        .request(
+            state,
+            &profile.preferred_subtitle_languages,
+            &requested_algos,
+        )
+        .await;
+    for (pid, algos) in provider_algos {
+        let mut req = base_request.clone();
+        for algo in &algos {
+            if let Some(digest) = storage_hashes.get(algo) {
+                req.file_hashes.insert(algo.clone(), digest.clone());
+            }
+        }
+        if req.file_hashes.len() == 1
+            && let Some((_, only)) = req.file_hashes.iter().next()
+        {
+            req.file_hash = only.clone();
+        }
+        let Ok(tracks) = state
+            .plugins
+            .execute_guarded(&pid, |cfg| async move {
                 let client =
                     SubtitlesPluginServiceClient::new(PluginRegistry::http_client_for(&cfg)?, cfg);
                 let response = client

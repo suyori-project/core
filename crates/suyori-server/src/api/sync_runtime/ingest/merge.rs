@@ -67,7 +67,15 @@ fn rank(policy: &Policy, field: &str, pid: &str) -> usize {
         .unwrap_or(usize::MAX)
 }
 
-fn numbering(item: &PendingIngest, domain: MediaDomain, policy: &Policy) -> Numbering {
+fn numbering(
+    state: &CoreState,
+    item: &PendingIngest,
+    domain: MediaDomain,
+    policy: &Policy,
+) -> Numbering {
+    if domain == MediaDomain::Movie {
+        return Numbering::default();
+    }
     let old = item.previous.as_ref().map(|p| &p.numbering);
     let mut rules = item.rules.clone();
     if item.incomplete
@@ -81,36 +89,33 @@ fn numbering(item: &PendingIngest, domain: MediaDomain, policy: &Policy) -> Numb
     keys.extend(item.sources.values().map(|s| s.native_id.clone()));
     keys.sort();
     keys.dedup();
-    // Episode structure and numbering are independent. Anime stays flat even
-    // when a seasonal source provides the preferred episode descriptions.
-    let namespaces: &[&str] = match domain {
-        MediaDomain::Anime => &["anilist", "mal", "anidb", "kitsu", "simkl"],
-        MediaDomain::Show => &["tvdb", "tmdb", "imdb"],
-        MediaDomain::Movie => return Numbering::default(),
-    };
-    // A temporary outage must not change the numbering used by tracker
-    // history. Prefer the configured provider's mapped native ID even when
-    // its data request failed after capability negotiation.
-    let configured = if domain == MediaDomain::Show {
-        policy
-            .get("episodes")
-            .into_iter()
-            .flatten()
-            .find_map(|pid| {
-                let name = item.episode_providers.get(pid)?;
-                keys.iter().find(|key| &key.provider == name).cloned()
-            })
-    } else {
-        None
-    };
+    // Drive the canonical numbering anchor exclusively from declarative domain
+    // precedence (`numbering`, falling back to `episodes`, `titles`, then
+    // deterministic enabled metadata plugin order) and each plugin's declared
+    // `native_id_provider`. A temporary outage never alters an established anchor.
+    let enabled_plugins: Vec<String> = state
+        .plugins
+        .by_category("metadata")
+        .into_iter()
+        .map(|entry| entry.config.id.clone())
+        .collect();
+    let configured = ["numbering", "episodes", "titles"]
+        .into_iter()
+        .flat_map(|field| policy.get(field).into_iter().flatten().map(String::as_str))
+        .chain(enabled_plugins.iter().map(String::as_str))
+        .find_map(|pid| {
+            let namespace = item
+                .plugin_native_providers
+                .get(pid)
+                .map(String::as_str)
+                .or_else(|| item.sources.get(pid).map(|s| s.native_id.provider.as_str()))?;
+            keys.iter()
+                .find(|key| key.provider.eq_ignore_ascii_case(namespace))
+                .cloned()
+        });
     let anchor = old
         .and_then(|r| r.anchor.clone())
         .or(configured)
-        .or_else(|| {
-            namespaces
-                .iter()
-                .find_map(|name| keys.iter().find(|k| k.provider == *name).cloned())
-        })
         .or_else(|| keys.into_iter().next());
     Numbering { anchor, rules }
 }
@@ -244,7 +249,7 @@ pub(super) async fn commit(
         );
         item.incomplete = true;
     }
-    let numbering = numbering(&item, domain, &policy);
+    let numbering = numbering(state, &item, domain, &policy);
     let mut media = if !item.sources.is_empty() {
         combine(state, id, domain, &item, &numbering, &policy, now).await?
     } else if let Some(current) = good {

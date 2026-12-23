@@ -218,11 +218,11 @@ impl LibraryService for LibraryServiceImpl {
             .map_err(|_| ConnectError::internal("cannot list conflicts"))?;
         let more = rows.len() > size as usize;
         let total = (!more).then_some(u64::from(offset) + rows.len() as u64);
-        let conflicts = rows
-            .into_iter()
-            .take(size as usize)
-            .map(|(record, domain)| conflict_to_proto(&record, domain))
-            .collect();
+        let mut conflicts = Vec::with_capacity(rows.len().min(size as usize));
+        for (record, domain) in rows.into_iter().take(size as usize) {
+            let display_name = self.state.plugins.display_name(&record.plugin_id).await;
+            conflicts.push(conflict_to_proto(&record, domain, display_name));
+        }
         Ok(Response::new(ListSyncConflictsResponse {
             conflicts,
             page: MessageField::some(PageResponse {

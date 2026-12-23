@@ -43,7 +43,7 @@ impl Candidates {
                 continue;
             }
             let pid = &storage.config.id;
-            let Ok((supports_range, supports_moviehash, items)) =
+            let Ok((supports_range, hash_algorithms, items)) =
                 state.plugins.execute_guarded(pid, list).await
             else {
                 self.reject("storage_listing", pid, "storage listing unavailable");
@@ -85,7 +85,7 @@ impl Candidates {
                         episode_id,
                         sidecars,
                         supports_range,
-                        supports_moviehash,
+                        hash_algorithms: hash_algorithms.clone(),
                     },
                 );
             }
@@ -95,7 +95,7 @@ impl Candidates {
 
 // A repeated cursor, duplicate identifier or truncated walk cannot provide a
 // complete inventory. Fail this endpoint before publishing any of its files.
-async fn list(config: ClientConfig) -> Result<(bool, bool, Vec<StorageItem>), String> {
+async fn list(config: ClientConfig) -> Result<(bool, Vec<String>, Vec<StorageItem>), String> {
     let http = PluginRegistry::http_client_for(&config)?;
     let client = StoragePluginServiceClient::new(http, config);
     let caps = client
@@ -106,7 +106,7 @@ async fn list(config: ClientConfig) -> Result<(bool, bool, Vec<StorageItem>), St
         .to_owned_message()
         .capabilities;
     if !caps.supports_direct_url {
-        return Ok((false, false, Vec::new()));
+        return Ok((false, Vec::new(), Vec::new()));
     }
     const PAGE_SIZE: u32 = 250;
     let mut all = Vec::new();
@@ -146,12 +146,16 @@ async fn list(config: ClientConfig) -> Result<(bool, bool, Vec<StorageItem>), St
             {
                 return Err("incomplete storage listing".into());
             }
-            let moviehash = caps.supports_file_hashing
-                && caps
-                    .hash_algorithms
-                    .iter()
-                    .any(|name| super::super::enrichment::is_moviehash(name));
-            return Ok((caps.supports_byte_range, moviehash, all));
+            let mut hash_algorithms = Vec::new();
+            if caps.supports_file_hashing {
+                for name in &caps.hash_algorithms {
+                    let normalized = name.trim().to_ascii_lowercase();
+                    if !normalized.is_empty() && !hash_algorithms.contains(&normalized) {
+                        hash_algorithms.push(normalized);
+                    }
+                }
+            }
+            return Ok((caps.supports_byte_range, hash_algorithms, all));
         }
         if !cursors.insert(token.clone()) {
             break;

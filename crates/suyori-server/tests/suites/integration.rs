@@ -53,6 +53,8 @@ mod accounts;
 mod identity;
 #[path = "integration/persistence.rs"]
 mod persistence;
+#[path = "integration/synthetic_providers.rs"]
+mod synthetic_providers;
 use identity::MockIdentityPlugin;
 
 fn test_server_yaml(plugin_endpoint: &str, dead_endpoint: &str, postgres_backends: bool) -> String {

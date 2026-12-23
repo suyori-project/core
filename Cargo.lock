@@ -2462,7 +2462,7 @@ dependencies = [
 [[package]]
 name = "suyori-contracts"
 version = "0.1.0"
-source = "git+https://github.com/suyori-project/sdk-rust?rev=1acbcdaa8c6d8e798b0fc88a72621e85e10c3023#1acbcdaa8c6d8e798b0fc88a72621e85e10c3023"
+source = "git+https://github.com/suyori-project/sdk-rust?rev=e7c42876aa38ca6583b03836f752f16bc0d8e273#e7c42876aa38ca6583b03836f752f16bc0d8e273"
 dependencies = [
  "buffa",
  "buffa-types",
@@ -2504,7 +2504,7 @@ dependencies = [
 [[package]]
 name = "suyori-plugin-sdk"
 version = "0.1.0"
-source = "git+https://github.com/suyori-project/sdk-rust?rev=1acbcdaa8c6d8e798b0fc88a72621e85e10c3023#1acbcdaa8c6d8e798b0fc88a72621e85e10c3023"
+source = "git+https://github.com/suyori-project/sdk-rust?rev=e7c42876aa38ca6583b03836f752f16bc0d8e273#e7c42876aa38ca6583b03836f752f16bc0d8e273"
 dependencies = [
  "axum",
  "buffa",

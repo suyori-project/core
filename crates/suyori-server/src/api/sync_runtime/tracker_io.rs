@@ -21,40 +21,20 @@ use super::super::conversions::{
 };
 pub(super) fn find_provider_external_id(
     media: Option<&CanonicalMedia>,
-    plugin_id: &str,
+    caps: &LibraryCapabilities,
 ) -> Option<ExternalId> {
     let media = media?;
-    let expected_provider = plugin_id.strip_prefix("library_").unwrap_or(plugin_id);
-    // Prefer the tracker's native ID, then only documented alternatives.
-    // Keep the source namespace intact. The plugin resolves its own aliases.
-    let aliases: &[&str] = match expected_provider {
-        "mal" => &["mal_id", "myanimelist"],
-        "simkl" => &[
-            "simkl_id",
-            "mal",
-            "anilist",
-            "anidb",
-            "imdb",
-            "tmdb",
-            "tvdb",
-            "themoviedb",
-            "thetvdb",
-            "myanimelist",
-        ],
-        "trakt" => &[
-            "trakt_id",
-            "imdb",
-            "tmdb",
-            "tvdb",
-            "trakt_slug",
-            "slug",
-            "themoviedb",
-            "thetvdb",
-        ],
-        _ => &[],
-    };
-    let link = std::iter::once(expected_provider)
-        .chain(aliases.iter().copied())
+    let native = caps.native_id_provider.trim();
+    let link = (!native.is_empty())
+        .then_some(native)
+        .into_iter()
+        .chain(
+            caps.supported_id_providers
+                .iter()
+                .map(String::as_str)
+                .map(str::trim)
+                .filter(|name| !name.is_empty()),
+        )
         .find_map(|name| {
             media.external_ids.iter().find(|e| {
                 e.domain == media.domain

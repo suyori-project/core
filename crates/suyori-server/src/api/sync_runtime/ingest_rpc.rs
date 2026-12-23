@@ -40,12 +40,10 @@ pub(super) async fn fetch_pending_metadata_batches(
         {
             continue;
         }
-        if caps.supports_episodes
-            && let Some(native) = caps.supported_id_providers.first()
-        {
+        if let Some(native) = metadata_native_provider(&caps) {
             for item in pending.iter_mut() {
-                item.episode_providers
-                    .insert(id.clone(), native.to_ascii_lowercase());
+                item.plugin_native_providers
+                    .insert(id.clone(), native.clone());
             }
         }
         let chunk_size = match caps.max_batch_size {
@@ -107,8 +105,8 @@ pub(super) async fn fetch_pending_metadata_batches(
                         }) {
                             continue;
                         }
-                        let native = caps
-                            .supported_id_providers
+                        let ordered_providers = ordered_metadata_id_providers(&caps);
+                        let native = ordered_providers
                             .iter()
                             .find_map(|p| {
                                 row.external_ids
@@ -125,15 +123,35 @@ pub(super) async fn fetch_pending_metadata_batches(
     }
 }
 
+pub(crate) fn metadata_native_provider(caps: &MetadataCapabilities) -> Option<String> {
+    let native = caps.native_id_provider.trim();
+    (!native.is_empty()).then(|| native.to_ascii_lowercase())
+}
+
+pub(crate) fn ordered_metadata_id_providers(caps: &MetadataCapabilities) -> Vec<String> {
+    let mut out = Vec::new();
+    if let Some(native) = metadata_native_provider(caps) {
+        out.push(native);
+    }
+    for provider in &caps.supported_id_providers {
+        let trimmed = provider.trim();
+        if !trimmed.is_empty() && !out.iter().any(|p| p.eq_ignore_ascii_case(trimmed)) {
+            out.push(trimmed.to_ascii_lowercase());
+        }
+    }
+    out
+}
+
 fn candidates(item: &PendingIngest, caps: &MetadataCapabilities) -> Vec<ExternalId> {
+    let accepted = ordered_metadata_id_providers(caps);
     let mut eligible: Vec<_> = item
         .all_ext_ids
         .iter()
         .filter_map(|id| {
-            let index = if caps.supported_id_providers.is_empty() {
+            let index = if accepted.is_empty() {
                 0
             } else {
-                caps.supported_id_providers
+                accepted
                     .iter()
                     .position(|p| p.eq_ignore_ascii_case(&id.provider))?
             };

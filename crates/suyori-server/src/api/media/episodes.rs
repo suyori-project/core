@@ -123,14 +123,20 @@ async fn fetch(
             if !caps.supports_episodes || !caps.supported_domains.contains(&domain.into()) {
                 return Ok(None);
             }
-            let Some(id) = caps
-                .supported_id_providers
+            let ordered_providers = crate::api::sync_runtime::ordered_metadata_id_providers(&caps);
+            let Some(id) = ordered_providers
                 .iter()
                 .find_map(|p| ids.iter().find(|id| p.eq_ignore_ascii_case(&id.provider)))
             else {
                 return Ok(None);
             };
-            let native = ProviderId::new(&id.provider, &id.value);
+            let native_id = crate::api::sync_runtime::metadata_native_provider(&caps)
+                .and_then(|native_provider| {
+                    ids.iter()
+                        .find(|ext| ext.provider.eq_ignore_ascii_case(&native_provider))
+                })
+                .unwrap_or(id);
+            let native = ProviderId::new(&native_id.provider, &native_id.value);
             let response = client
                 .get_episodes_metadata(GetEpisodesMetadataRequest {
                     external_id: Some(id.clone()).into(),

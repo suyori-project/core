@@ -143,6 +143,7 @@ async fn batch_ingest_chunks_over_50_and_preserves_existing_episodes() {
                     value: "1".into(),
                     confidence: 1.0,
                     source_plugin_id: "library_sync".into(),
+                    globally_unique_episode_id: false,
                 }],
                 relations: Vec::new(),
                 updated_at: OffsetDateTime::now_utc(),

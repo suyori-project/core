@@ -59,31 +59,40 @@ fn only_a_single_size_consistent_remote_match_can_supply_a_name() {
 }
 
 #[test]
-fn only_typed_and_consistent_opensubtitles_hashes_are_eligible() {
+fn only_allowed_and_consistent_file_hashes_are_eligible() {
+    let allowed: HashSet<String> = ["custom_hash_64".to_owned(), "sha256".to_owned()]
+        .into_iter()
+        .collect();
     let mut item = StorageItem::default();
-    for kind in ["sha256", "info_hash", "hash", "ed2k", "btih", "crc64"] {
+    for kind in ["unrequested", "crc64"] {
         item.hashes.insert(kind.into(), "0123456789ABCDEF".into());
     }
-    assert!(hash(&item).is_none());
-    for value in [
-        "",
-        "0123",
-        "0000000000000000",
-        "123456789ABCDEFQ",
-        "0123456789ABCDEF0",
-    ] {
-        item.hashes.insert("moviehash".into(), value.into());
-        assert!(hash(&item).is_none());
+    assert!(collect_hashes(&item, &allowed).is_empty());
+    for value in ["", "0000000000000000", "bad value/slash"] {
+        item.hashes.insert("custom_hash_64".into(), value.into());
+        assert!(collect_hashes(&item, &allowed).is_empty());
     }
     item.hashes
-        .insert("moviehash".into(), "0123456789ABCDEF".into());
-    assert_eq!(hash(&item).as_deref(), Some("0123456789abcdef"));
+        .insert("custom_hash_64".into(), "0123456789ABCDEF".into());
+    assert_eq!(
+        collect_hashes(&item, &allowed)
+            .get("custom_hash_64")
+            .map(String::as_str),
+        Some("0123456789abcdef")
+    );
+    // Case-insensitive duplicate with the same value stays valid.
     item.hashes
-        .insert("OpenSubtitles".into(), "0123456789abcdef".into());
-    assert_eq!(hash(&item).as_deref(), Some("0123456789abcdef"));
+        .insert("CUSTOM_HASH_64".into(), "0123456789abcdef".into());
+    assert_eq!(
+        collect_hashes(&item, &allowed)
+            .get("custom_hash_64")
+            .map(String::as_str),
+        Some("0123456789abcdef")
+    );
+    // Conflicting duplicate for the same normalized algorithm is rejected.
     item.hashes
-        .insert("OpenSubtitles".into(), "fedcba9876543210".into());
-    assert!(hash(&item).is_none());
+        .insert("CUSTOM_HASH_64".into(), "fedcba9876543210".into());
+    assert!(!collect_hashes(&item, &allowed).contains_key("custom_hash_64"));
 }
 
 #[test]

@@ -132,8 +132,31 @@ async fn send(
     {
         return Err("unsupported tracker policy".into());
     }
+    let caps = state
+        .plugins
+        .execute_guarded(plugin, |cfg| async move {
+            let http = PluginRegistry::http_client_for(&cfg)?;
+            let client = LibraryPluginServiceClient::new(http, cfg);
+            client
+                .get_library_capabilities(GetLibraryCapabilitiesRequest::default())
+                .await
+                .map_err(|_| "tracker capabilities unavailable")?
+                .into_view()
+                .to_owned_message()
+                .capabilities
+                .into_option()
+                .ok_or_else(|| "tracker capabilities missing".to_owned())
+        })
+        .await
+        .map_err(|err| match err {
+            PluginCallError::CircuitOpen(_) | PluginCallError::BulkheadSaturated(_) => BUSY,
+            _ => "tracker unavailable",
+        })?;
     let ext =
-        find_provider_external_id(Some(&media), plugin).ok_or("tracker mapping unavailable")?;
+        find_provider_external_id(Some(&media), &caps).ok_or("tracker mapping unavailable")?;
+    if !caps.supported_domains.contains(&ext.domain) {
+        return Err("unsupported tracker domain".into());
+    }
     let auth = credentials::authorized(state, &mut link).await?;
     let current = state.store.get_library_entry(profile, media_id).await?;
     let entry = current.as_ref();
@@ -159,18 +182,6 @@ async fn send(
         .execute_guarded(plugin, |cfg| async move {
             let http = PluginRegistry::http_client_for(&cfg)?;
             let client = LibraryPluginServiceClient::new(http, cfg);
-            let caps = client
-                .get_library_capabilities(GetLibraryCapabilitiesRequest::default())
-                .await
-                .map_err(|_| "tracker capabilities unavailable")?
-                .into_view()
-                .to_owned_message()
-                .capabilities
-                .into_option()
-                .ok_or("tracker capabilities missing")?;
-            if !caps.supported_domains.contains(&ext.domain) {
-                return Err("unsupported tracker domain".into());
-            }
 
             if let Some(entry) = entry {
                 if !caps.supports_push || (entry.is_private && !caps.supports_private_flag) {

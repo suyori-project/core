@@ -96,12 +96,12 @@ pub struct ProfileServiceImpl {
 }
 
 impl ProfileServiceImpl {
-    fn public_profile(
+    async fn public_profile(
         &self,
         saved: &ProfileRecord,
         available: &mut HashMap<Uuid, Vec<String>>,
     ) -> Profile {
-        let mut profile = profile_to_proto(&self.state, saved);
+        let mut profile = profile_to_proto(&self.state, saved).await;
         profile.available_presence_plugin_ids =
             available.remove(&saved.profile_id).unwrap_or_default();
         profile
@@ -160,7 +160,7 @@ impl ProfileServiceImpl {
             None if revoked => bindings(&self.state, BindingCheck::Revocation).await,
             None => bindings(&self.state, BindingCheck::Probe).await,
         };
-        Ok(self.public_profile(&saved, &mut available))
+        Ok(self.public_profile(&saved, &mut available).await)
     }
 
     pub(crate) fn new(state: Arc<CoreState>) -> Self {
@@ -267,12 +267,13 @@ impl ProfileService for ProfileServiceImpl {
             .map_err(|e| ConnectError::internal(format!("failed listing profiles: {e}")))?;
 
         let mut available = bindings(&self.state, BindingCheck::Probe).await;
+        let mut out = Vec::with_capacity(profiles.len());
+        for p in &profiles {
+            out.push(self.public_profile(p, &mut available).await);
+        }
         Ok(Response::new(ListProfilesResponse {
             available_trackers: oauth::available_trackers(&self.state).await,
-            profiles: profiles
-                .iter()
-                .map(|p| self.public_profile(p, &mut available))
-                .collect(),
+            profiles: out,
             ..Default::default()
         }))
     }
@@ -298,7 +299,7 @@ impl ProfileService for ProfileServiceImpl {
 
         let mut available = bindings(&self.state, BindingCheck::Probe).await;
         Ok(Response::new(CreateProfileResponse {
-            profile: MessageField::some(self.public_profile(&saved, &mut available)),
+            profile: MessageField::some(self.public_profile(&saved, &mut available).await),
             ..Default::default()
         }))
     }
