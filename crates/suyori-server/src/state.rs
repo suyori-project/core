@@ -90,6 +90,8 @@ pub struct CoreState {
     pub secrets: CoreSecrets,
     /// Optional HMAC-SHA256 signer for opaque `/media/` relay tickets.
     pub relay_signer: Option<TicketSigner>,
+    /// Broadcast signal closed/set to `true` when the server begins graceful shutdown.
+    shutdown_tx: tokio::sync::watch::Sender<bool>,
     /// HTTP client used for fetching sidecar subtitles cleanly.
     pub http_client: reqwest::Client,
     pub(crate) prewarm_slots: Arc<tokio::sync::Semaphore>,
@@ -245,9 +247,20 @@ impl CoreState {
             store,
             secrets,
             relay_signer,
+            shutdown_tx: tokio::sync::watch::channel(false).0,
             http_client,
             prewarm_slots: Arc::new(tokio::sync::Semaphore::new(16)),
         }))
+    }
+
+    /// Signal long-lived server streams (such as `WatchRevocations`) to drain immediately.
+    pub fn signal_shutdown(&self) {
+        let _ = self.shutdown_tx.send(true);
+    }
+
+    /// Subscribe to server graceful shutdown notifications.
+    pub(crate) fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
     }
 
     pub(crate) async fn prune_local_backends(&self) {

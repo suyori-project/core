@@ -152,6 +152,7 @@ impl Session {
         let operation = Acquisition {
             policy,
             key: Uuid::now_v7(),
+            renewal_payload_uri: route.candidate.payload_uri.clone(),
             candidate: route.candidate,
             indexer: route.indexer,
             matched_file: route.matched_file,

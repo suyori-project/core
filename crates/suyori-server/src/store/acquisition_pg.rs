@@ -27,6 +27,8 @@ pub(crate) struct Acquisition {
     pub candidate: ReleaseCandidate,
     pub indexer: String,
     #[serde(default)]
+    pub renewal_payload_uri: String,
+    #[serde(default)]
     pub matched_file: Option<MatchedFile>,
     pub input: CandidateInput,
     pub signals: Vec<IntelSignal>,

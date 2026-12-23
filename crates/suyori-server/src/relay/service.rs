@@ -13,8 +13,8 @@ use suyori_contracts::connectrpc::{
 };
 use suyori_contracts::suyori::common::v1::EpisodeRef;
 use suyori_contracts::suyori::plugin::v1::{
-    GetStorageDirectUrlRequest, ReleaseCandidate, ResolveStreamRequest, SourcePluginServiceClient,
-    StoragePluginServiceClient,
+    GetStorageDirectUrlRequest, ReleaseCandidate, ReleaseSourceSessionRequest,
+    ResolveStreamRequest, SourcePluginServiceClient, StoragePluginServiceClient,
 };
 use suyori_contracts::suyori::relay::v1::{
     RelayControlService, RelayControlServiceExt, RelayDestinationPolicy, RelayGrant,
@@ -32,7 +32,8 @@ use crate::registry::{PluginRegistry, chrono_to_proto_ts};
 use crate::state::CoreState;
 
 use super::store::{
-    RelayGrantMeta, RenewalRecipe, ReplayOutcome, RevocationRecord, StoredRelayGrant,
+    RelayGrantMeta, RenewalRecipe, ReplayOutcome, RevocationRecord, SourceSessionHandle,
+    StoredRelayGrant,
 };
 use super::ticket::{TicketError, TicketKind};
 use super::{RELAY_REVOCATION_TOPIC, build_proto_grant};
@@ -137,68 +138,10 @@ impl RelayControlService for RelayControlServiceImpl {
             if !payload.renewable {
                 return Err(ConnectError::failed_precondition("relay grant expired"));
             }
-            let live = self
-                .state
-                .store
-                .is_playback_session_live(meta.session_id)
-                .await
-                .map_err(|_| ConnectError::internal("session liveness check failed"))?;
-            if !live {
-                super::revoke_session(&self.state, meta.session_id, "expired").await;
-                return Err(ConnectError::failed_precondition(
-                    "playback session is no longer active",
-                ));
-            }
-            let Some(recipe) = payload.renewal.clone() else {
-                return Err(ConnectError::failed_precondition("relay grant expired"));
-            };
-            let (fresh_url, fresh_headers, upstream_expiry) =
-                refresh_upstream(&self.state, &recipe).await?;
-            let ttl_secs = self
-                .state
-                .effective_config
-                .config
-                .media_relay
-                .as_ref()
-                .map(|cfg| cfg.ticket_ttl_seconds)
-                .unwrap_or(900);
-            let max_exp = OffsetDateTime::now_utc() + time::Duration::seconds(ttl_secs as i64);
-            let new_expires = upstream_expiry.map_or(max_exp, |exp| exp.min(max_exp));
-            if new_expires <= OffsetDateTime::now_utc() {
-                return Err(ConnectError::unavailable(
-                    "upstream returned an already-expired stream URL",
-                ));
-            }
-            payload.upstream_url = fresh_url;
-            payload.upstream_headers = fresh_headers;
-            if let Some(new_rev) = self
-                .state
-                .store
-                .update_renewed_relay_grant(
-                    &meta,
-                    meta.revision,
-                    &payload,
-                    new_expires,
-                    &self.state.secrets.cipher,
-                )
-                .await
-                .map_err(|_| ConnectError::internal("failed persisting renewed relay grant"))?
-            {
-                meta.revision = new_rev;
-                meta.expires_at = new_expires;
-            } else if let Some((latest_meta, latest_payload)) = self
-                .state
-                .store
-                .get_relay_grant(&claims.gid, &self.state.secrets.cipher)
-                .await
-                .map_err(|_| ConnectError::internal("relay grant lookup failed"))?
-            {
-                if latest_meta.revoked_at.is_some() {
-                    return Err(ConnectError::failed_precondition("relay grant revoked"));
-                }
-                meta = latest_meta;
-                payload = latest_payload;
-            }
+            let (renewed_meta, renewed_payload) =
+                perform_grant_renewal(&self.state, meta, payload, &claims.gid).await?;
+            meta = renewed_meta;
+            payload = renewed_payload;
         }
         Ok(Response::new(ResolveRelayGrantResponse {
             grant: MessageField::some(build_proto_grant(&meta, &payload)),
@@ -224,7 +167,7 @@ impl RelayControlService for RelayControlServiceImpl {
                 "grant_id does not match ticket",
             ));
         }
-        let Some((meta, mut payload)) = self
+        let Some((meta, payload)) = self
             .state
             .store
             .get_relay_grant(&claims.gid, &self.state.secrets.cipher)
@@ -249,87 +192,10 @@ impl RelayControlService for RelayControlServiceImpl {
                 ..Default::default()
             }));
         }
-        let live = self
-            .state
-            .store
-            .is_playback_session_live(meta.session_id)
-            .await
-            .map_err(|_| ConnectError::internal("session liveness check failed"))?;
-        if !live {
-            let _ = super::revoke_session(&self.state, meta.session_id, "expired").await;
-            return Err(ConnectError::failed_precondition(
-                "playback session is no longer active",
-            ));
-        }
-        if !payload.renewable {
-            return Err(ConnectError::failed_precondition(
-                "relay grant is not renewable",
-            ));
-        }
-        let Some(recipe) = payload.renewal.clone() else {
-            return Err(ConnectError::failed_precondition(
-                "relay grant has no renewal recipe",
-            ));
-        };
-
-        let (fresh_url, fresh_headers, upstream_expiry) =
-            refresh_upstream(&self.state, &recipe).await?;
-        let ttl_secs = self
-            .state
-            .effective_config
-            .config
-            .media_relay
-            .as_ref()
-            .map(|cfg| cfg.ticket_ttl_seconds)
-            .unwrap_or(900);
-        let max_exp = OffsetDateTime::now_utc() + time::Duration::seconds(ttl_secs as i64);
-        let new_expires = upstream_expiry.map_or(max_exp, |exp| exp.min(max_exp));
-        if new_expires <= OffsetDateTime::now_utc() {
-            return Err(ConnectError::unavailable(
-                "upstream returned an already-expired stream URL",
-            ));
-        }
-
-        payload.upstream_url = fresh_url;
-        payload.upstream_headers = fresh_headers;
-
-        if let Some(new_rev) = self
-            .state
-            .store
-            .update_renewed_relay_grant(
-                &meta,
-                meta.revision,
-                &payload,
-                new_expires,
-                &self.state.secrets.cipher,
-            )
-            .await
-            .map_err(|_| ConnectError::internal("failed persisting renewed relay grant"))?
-        {
-            let mut updated_meta = meta;
-            updated_meta.revision = new_rev;
-            updated_meta.expires_at = new_expires;
-            return Ok(Response::new(RenewRelayGrantResponse {
-                grant: MessageField::some(build_proto_grant(&updated_meta, &payload)),
-                ..Default::default()
-            }));
-        }
-
-        // Another replica won the CAS race; re-read the winning state.
-        let Some((latest_meta, latest_payload)) = self
-            .state
-            .store
-            .get_relay_grant(&claims.gid, &self.state.secrets.cipher)
-            .await
-            .map_err(|_| ConnectError::internal("relay grant lookup failed"))?
-        else {
-            return Err(ConnectError::not_found("relay grant not found"));
-        };
-        if latest_meta.revoked_at.is_some() {
-            return Err(ConnectError::failed_precondition("relay grant revoked"));
-        }
+        let (updated_meta, updated_payload) =
+            perform_grant_renewal(&self.state, meta, payload, &claims.gid).await?;
         Ok(Response::new(RenewRelayGrantResponse {
-            grant: MessageField::some(build_proto_grant(&latest_meta, &latest_payload)),
+            grant: MessageField::some(build_proto_grant(&updated_meta, &updated_payload)),
             ..Default::default()
         }))
     }
@@ -364,6 +230,7 @@ impl RelayControlService for RelayControlServiceImpl {
 
         let (tx, rx) = mpsc::channel::<Result<WatchRevocationsResponse, ConnectError>>(64);
         let state = Arc::clone(&self.state);
+        let mut shutdown_rx = self.state.subscribe_shutdown();
         tokio::spawn(async move {
             let mut last_seq = after_sequence;
             match initial {
@@ -412,12 +279,21 @@ impl RelayControlService for RelayControlServiceImpl {
                 return;
             }
 
+            if *shutdown_rx.borrow() {
+                return;
+            }
+
             let mut ticker = tokio::time::interval(heartbeat_every);
             ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             ticker.tick().await; // consume immediate tick
 
             loop {
                 tokio::select! {
+                    changed = shutdown_rx.changed() => {
+                        if changed.is_err() || *shutdown_rx.borrow() {
+                            break;
+                        }
+                    }
                     _ = ticker.tick() => {
                         if let Ok(head) = state.store.relay_revocation_head().await {
                             last_seq = last_seq.max(head);
@@ -482,6 +358,140 @@ impl RelayControlService for RelayControlServiceImpl {
     }
 }
 
+async fn perform_grant_renewal(
+    state: &CoreState,
+    meta: RelayGrantMeta,
+    mut payload: StoredRelayGrant,
+    grant_id: &str,
+) -> Result<(RelayGrantMeta, StoredRelayGrant), ConnectError> {
+    let live = state
+        .store
+        .is_playback_session_live(meta.session_id)
+        .await
+        .map_err(|_| ConnectError::internal("session liveness check failed"))?;
+    if !live {
+        super::revoke_session(state, meta.session_id, "expired").await;
+        return Err(ConnectError::failed_precondition(
+            "playback session is no longer active",
+        ));
+    }
+    if !payload.renewable {
+        return Err(ConnectError::failed_precondition(
+            "relay grant is not renewable",
+        ));
+    }
+    let Some(recipe) = payload.renewal.clone() else {
+        return Err(ConnectError::failed_precondition(
+            "relay grant has no renewal recipe",
+        ));
+    };
+
+    let (fresh_url, fresh_headers, upstream_expiry, new_source_session) =
+        refresh_upstream(state, &recipe).await?;
+    let ttl_secs = state
+        .effective_config
+        .config
+        .media_relay
+        .as_ref()
+        .map(|cfg| cfg.ticket_ttl_seconds)
+        .unwrap_or(900);
+    let max_exp = OffsetDateTime::now_utc() + time::Duration::seconds(ttl_secs as i64);
+    let new_expires = upstream_expiry.map_or(max_exp, |exp| exp.min(max_exp));
+    if new_expires <= OffsetDateTime::now_utc() {
+        if let Some(orphan) = &new_source_session {
+            release_source_session(state, orphan).await;
+        }
+        return Err(ConnectError::unavailable(
+            "upstream returned an already-expired stream URL",
+        ));
+    }
+
+    let previous_session = payload.active_source_session.clone();
+    payload.upstream_url = fresh_url;
+    payload.upstream_headers = fresh_headers;
+    payload.active_source_session = new_source_session.clone();
+
+    let cas_result = state
+        .store
+        .update_renewed_relay_grant(
+            &meta,
+            meta.revision,
+            &payload,
+            new_expires,
+            &state.secrets.cipher,
+        )
+        .await;
+    match cas_result {
+        Ok(Some(new_rev)) => {
+            // Release any previously renewed upstream source session superseded by this turnover.
+            if let Some(prev) = previous_session
+                && Some(&prev) != new_source_session.as_ref()
+            {
+                release_source_session(state, &prev).await;
+            }
+            let mut updated_meta = meta;
+            updated_meta.revision = new_rev;
+            updated_meta.expires_at = new_expires;
+            Ok((updated_meta, payload))
+        }
+        Ok(None) => {
+            // Another replica won the CAS race or revoked the grant; release our newly
+            // opened upstream session so no source slot leaks.
+            if let Some(orphan) = &new_source_session {
+                release_source_session(state, orphan).await;
+            }
+            let Some((latest_meta, latest_payload)) = state
+                .store
+                .get_relay_grant(grant_id, &state.secrets.cipher)
+                .await
+                .map_err(|_| ConnectError::internal("relay grant lookup failed"))?
+            else {
+                return Err(ConnectError::not_found("relay grant not found"));
+            };
+            if latest_meta.revoked_at.is_some() {
+                return Err(ConnectError::failed_precondition("relay grant revoked"));
+            }
+            Ok((latest_meta, latest_payload))
+        }
+        Err(_) => {
+            if let Some(orphan) = &new_source_session {
+                release_source_session(state, orphan).await;
+            }
+            Err(ConnectError::internal(
+                "failed persisting renewed relay grant",
+            ))
+        }
+    }
+}
+
+pub(super) async fn release_source_session(state: &CoreState, handle: &SourceSessionHandle) {
+    let session_id = handle.session_id.clone();
+    let result = state
+        .plugins
+        .execute_guarded(&handle.plugin, |cfg| async move {
+            let client =
+                SourcePluginServiceClient::new(PluginRegistry::http_client_for(&cfg)?, cfg);
+            match client
+                .release_source_session(ReleaseSourceSessionRequest {
+                    session_id,
+                    ..Default::default()
+                })
+                .await
+            {
+                Ok(_) => Ok(()),
+                Err(err) if err.code == suyori_contracts::connectrpc::ErrorCode::NotFound => Ok(()),
+                Err(_) => Err("upstream source release failed".to_owned()),
+            }
+        })
+        .await;
+    if result.is_err() {
+        tracing::warn!(
+            plugin_id = %handle.plugin,
+            "failed releasing renewed upstream source session"
+        );
+    }
+}
+
 async fn refresh_upstream(
     state: &CoreState,
     recipe: &RenewalRecipe,
@@ -490,6 +500,7 @@ async fn refresh_upstream(
         String,
         std::collections::BTreeMap<String, String>,
         Option<OffsetDateTime>,
+        Option<SourceSessionHandle>,
     ),
     ConnectError,
 > {
@@ -522,20 +533,40 @@ async fn refresh_upstream(
             }
             let expires = direct.expires_at.as_option().and_then(proto_ts_to_offset);
             let headers = direct.headers.into_iter().collect();
-            Ok((direct.url, headers, expires))
+            Ok((direct.url, headers, expires, None))
         }
         RenewalRecipe::Source {
             plugin,
+            indexer_plugin_id,
             candidate_json,
             raw_payload_b64,
             episode_json,
             allow_uncached,
         } => {
-            let candidate: ReleaseCandidate = serde_json::from_str(candidate_json)
+            let mut candidate: ReleaseCandidate = serde_json::from_str(candidate_json)
                 .map_err(|_| ConnectError::internal("corrupted renewal candidate"))?;
-            let raw_payload = BASE64_STANDARD
+            let mut raw_payload = BASE64_STANDARD
                 .decode(raw_payload_b64)
                 .map_err(|_| ConnectError::internal("corrupted renewal payload"))?;
+            // Re-materialize payload bytes via the originating indexer when omitted
+            // (e.g., after async acquisition where initial payload bytes were not cached inline).
+            if raw_payload.is_empty()
+                && !candidate.payload_uri.trim().is_empty()
+                && let Some(indexer) = indexer_plugin_id.as_deref().filter(|s| !s.is_empty())
+            {
+                let route = crate::api::playback::discovery::ReleaseRoute {
+                    source: plugin.clone(),
+                    indexer: indexer.to_owned(),
+                    candidate: candidate.clone(),
+                    matched_file: None,
+                };
+                if let Ok((materialized, bytes)) =
+                    crate::api::playback::payload::materialize(state, &route).await
+                {
+                    candidate = materialized;
+                    raw_payload = bytes;
+                }
+            }
             let episode: Option<EpisodeRef> = episode_json
                 .as_deref()
                 .map(serde_json::from_str)
@@ -565,14 +596,22 @@ async fn refresh_upstream(
                 .stream
                 .into_option()
                 .ok_or_else(|| ConnectError::unavailable("source renewal returned no stream"))?;
+            let session_handle =
+                (!stream.session_id.trim().is_empty()).then(|| SourceSessionHandle {
+                    plugin: plugin.clone(),
+                    session_id: stream.session_id.clone(),
+                });
             if !valid_url(&stream.stream_url) {
+                if let Some(orphan) = &session_handle {
+                    release_source_session(state, orphan).await;
+                }
                 return Err(ConnectError::unavailable(
                     "source plugin returned invalid renewal URL",
                 ));
             }
             let expires = stream.expires_at.as_option().and_then(proto_ts_to_offset);
             let headers = stream.required_headers.into_iter().collect();
-            Ok((stream.stream_url, headers, expires))
+            Ok((stream.stream_url, headers, expires, session_handle))
         }
     }
 }

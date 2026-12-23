@@ -11,7 +11,7 @@ use suyori_contracts::suyori::plugin::v1::{
 
 const MAX_BYTES: usize = 16 * 1024 * 1024;
 
-pub(super) async fn materialize(
+pub(crate) async fn materialize(
     state: &CoreState,
     route: &ReleaseRoute,
 ) -> Result<(ReleaseCandidate, Vec<u8>), ()> {

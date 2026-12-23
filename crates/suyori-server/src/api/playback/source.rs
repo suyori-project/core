@@ -10,7 +10,7 @@ use suyori_contracts::suyori::plugin::v1::{
 use suyori_domain::playback::RankedCandidate;
 
 use crate::registry::PluginRegistry;
-use crate::relay::{RenewalRecipe, source_renewal_recipe};
+use crate::relay::{RenewalRecipe, source_renewal_recipe, upstream_matches_plugin_endpoint};
 use crate::state::CoreState;
 use crate::store::playback_pg::{Handle, Resources};
 
@@ -117,7 +117,8 @@ pub(super) async fn open(
     let (candidate, raw_payload) = super::payload::materialize(state, route).await?;
     let renewal = source_renewal_recipe(
         plugin,
-        &candidate,
+        Some(route.indexer.as_str()),
+        &route.candidate,
         &raw_payload,
         refs.episode.as_ref(),
         !ranking.cached_only,
@@ -134,10 +135,12 @@ pub(super) async fn open(
     let response = resolve(state, plugin, request).await?.ok_or(())?;
     let stream = response.stream.into_option().ok_or(())?;
     let descriptor = accept(plugin, stream, ranking, resources)?;
+    let allow_private_upstream =
+        upstream_matches_plugin_endpoint(state, plugin, &descriptor.stream_url);
     Ok(OpenedSource {
         descriptor,
         renewal,
-        allow_private_upstream: false,
+        allow_private_upstream,
     })
 }
 

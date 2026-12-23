@@ -531,7 +531,52 @@ async fn relay_control_service_auth_resolve_renew_and_active_revocation_end_to_e
     assert_eq!(renewed.revision, 2);
     assert!(renewed.upstream_url.contains("private-token-2"));
 
-    // ReportPlaybackFailure immediately broadcasts SESSION_REVOKED for the failed session!
+    // Second renewal supersedes renewed source session #2 and releases it immediately!
+    let renewed2 = relay
+        .renew_relay_grant(RenewRelayGrantRequest {
+            ticket: ticket.clone(),
+            grant_id: grant.grant_id.clone(),
+            current_revision: 2,
+            reason: EnumValue::from(RelayRenewalReason::RELAY_RENEWAL_REASON_UPSTREAM_REJECTED),
+            upstream_status_code: Some(403),
+            relay_instance_id: "relay-1".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("second RenewRelayGrant succeeds")
+        .into_view()
+        .to_owned_message()
+        .grant
+        .into_option()
+        .unwrap();
+    assert_eq!(renewed2.revision, 3);
+    assert!(renewed2.upstream_url.contains("private-token-3"));
+    {
+        let released = source.released.lock().await;
+        assert!(
+            released.contains(&"src-cand-primary-2".to_owned()),
+            "superseded renewed source session must be released, got {released:?}"
+        );
+    }
+
+    // Verify Finding #1: signed ticket spans full 4h session lease (> 3h) while renewable
+    // RelayGrant.expires_at stays clamped to ticket_ttl_seconds/upstream expiry (<= 900s).
+    let now_unix = OffsetDateTime::now_utc().unix_timestamp();
+    let stream_exp = stream.expires_at.as_option().unwrap().seconds;
+    assert!(
+        stream_exp > now_unix + 3 * 3600,
+        "client ticket/session lease must outlive 15m renewal window, got {}s",
+        stream_exp - now_unix
+    );
+    let grant_exp = renewed2.expires_at.as_option().unwrap().seconds;
+    assert!(
+        grant_exp <= now_unix + 900,
+        "renewable grant expiry must remain bounded by ticket_ttl_seconds (900s), got {}s",
+        grant_exp - now_unix
+    );
+
+    // ReportPlaybackFailure immediately broadcasts SESSION_REVOKED and releases both original
+    // and latest renewed source sessions!
     let failed = playback
         .report_playback_failure(ReportPlaybackFailureRequest {
             profile_id: profile_id.to_string(),
@@ -543,6 +588,15 @@ async fn relay_control_service_auth_resolve_renew_and_active_revocation_end_to_e
         .expect("failover succeeds")
         .into_view()
         .to_owned_message();
+    {
+        let released = source.released.lock().await;
+        assert!(
+            released.contains(&"src-cand-primary-1".to_owned())
+                && released.contains(&"src-cand-primary-2".to_owned())
+                && released.contains(&"src-cand-primary-3".to_owned()),
+            "teardown must release initial and all renewed source sessions, got {released:?}"
+        );
+    }
     let rev_msg = tokio::time::timeout(Duration::from_secs(2), watch.message())
         .await
         .expect("failover revocation arrives immediately")
@@ -638,6 +692,14 @@ async fn relay_control_service_auth_resolve_renew_and_active_revocation_end_to_e
         EnumValue::from(RevocationEventKind::REVOCATION_EVENT_KIND_HEARTBEAT)
     );
     assert_eq!(r2.event.as_option().unwrap().sequence, 2);
+
+    // Graceful shutdown immediately drains open WatchRevocations streams cleanly.
+    state.signal_shutdown();
+    let drained = tokio::time::timeout(Duration::from_secs(2), watch.message())
+        .await
+        .expect("watch stream drains promptly on shutdown")
+        .expect("clean EOF");
+    assert!(drained.is_none());
 
     let _ = tx.send(());
     let _ = task.await;
@@ -936,4 +998,137 @@ async fn bounded_failover_enforces_max_attempts_and_resolution_deadline() {
 
     let _ = tx.send(());
     let _ = task.await;
+}
+
+#[tokio::test]
+async fn relay_policy_allows_in_cluster_plugin_origin_and_preserves_non_renewable_lease() {
+    let plugins_yaml = r#"  - id: mock_identity
+    endpoint: "http://127.0.0.1:5000"
+    categories: ["identity"]
+  - id: source_incluster
+    endpoint: "http://plugin-runner.suyori.svc:8081/plugins/source_incluster"
+    categories: ["source"]"#;
+    let cfg = build_relay_test_config(plugins_yaml, "", true);
+    let state =
+        CoreState::new_in_memory(cfg, LoadedPresentation::default(), CoreSecrets::default())
+            .unwrap();
+
+    // Finding #2: same origin/host as operator-configured plugin endpoint -> allow_private_networks=true;
+    // external third-party origin -> allow_private_networks=false, require_tls=true.
+    let same_origin = crate::relay::upstream_matches_plugin_endpoint(
+        &state,
+        "source_incluster",
+        "http://plugin-runner.suyori.svc:8081/plugins/source_incluster/streams/abc",
+    );
+    assert!(same_origin);
+    let external_origin = crate::relay::upstream_matches_plugin_endpoint(
+        &state,
+        "source_incluster",
+        "https://external-cdn.example.net/media/abc.mkv",
+    );
+    assert!(!external_origin);
+
+    // Finding #1: non-renewable grant (e.g. worker output with 2h lease) is NOT clamped to 900s.
+    let now = OffsetDateTime::now_utc();
+    let two_hours = now + time::Duration::hours(2);
+    let session_id = Uuid::now_v7();
+    let minted = crate::relay::issue_grant(
+        &state,
+        crate::relay::GrantRequest {
+            session_id,
+            kind: crate::relay::TicketKind::Stream,
+            audience: crate::relay::GrantAudience::Public,
+            upstream_url:
+                "http://plugin-runner.suyori.svc:8081/plugins/source_incluster/streams/abc".into(),
+            upstream_headers: Default::default(),
+            content_type: Some("video/mp4".into()),
+            content_length: None,
+            supports_byte_range: true,
+            upstream_expires_at: Some(two_hours),
+            session_expires_at: None,
+            allow_private_upstream: same_origin,
+            renewal: None,
+        },
+    )
+    .await
+    .expect("non-renewable grant issues");
+    assert!(
+        minted.expires_at >= now + time::Duration::minutes(115),
+        "non-renewable grant must preserve 2h upstream lease instead of 900s clamp"
+    );
+
+    let ticket = minted
+        .url
+        .strip_prefix("https://watch.example.test/media/streams/")
+        .unwrap()
+        .to_owned();
+    let relay_t = ServiceTransport::new(ConnectRpcService::new(build_relay_control_router(
+        state.clone(),
+    )));
+    let base_uri: Uri = "http://localhost".parse().unwrap();
+    let relay = RelayControlServiceClient::new(
+        relay_t,
+        ClientConfig::new(base_uri).with_protocol(Protocol::Connect),
+    );
+    let grant = relay
+        .resolve_relay_grant(ResolveRelayGrantRequest {
+            ticket,
+            expected_kind: EnumValue::from(RelayGrantKind::RELAY_GRANT_KIND_STREAM),
+            relay_instance_id: "relay-1".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("ResolveRelayGrant succeeds")
+        .into_view()
+        .to_owned_message()
+        .grant
+        .into_option()
+        .unwrap();
+    let dest = grant.destination_policy.as_option().unwrap();
+    assert!(dest.allow_private_networks);
+    assert_eq!(dest.max_redirects, 0);
+    assert!(grant.expires_at.as_option().unwrap().seconds >= now.unix_timestamp() + 7000);
+
+    // External origin stays strict: allow_private_networks=false, require_tls=true.
+    let ext_minted = crate::relay::issue_grant(
+        &state,
+        crate::relay::GrantRequest {
+            session_id: Uuid::now_v7(),
+            kind: crate::relay::TicketKind::Stream,
+            audience: crate::relay::GrantAudience::Public,
+            upstream_url: "https://external-cdn.example.net/media/abc.mkv".into(),
+            upstream_headers: Default::default(),
+            content_type: Some("video/x-matroska".into()),
+            content_length: None,
+            supports_byte_range: true,
+            upstream_expires_at: Some(two_hours),
+            session_expires_at: None,
+            allow_private_upstream: external_origin,
+            renewal: None,
+        },
+    )
+    .await
+    .expect("external grant issues");
+    let ext_ticket = ext_minted
+        .url
+        .strip_prefix("https://watch.example.test/media/streams/")
+        .unwrap()
+        .to_owned();
+    let ext_grant = relay
+        .resolve_relay_grant(ResolveRelayGrantRequest {
+            ticket: ext_ticket,
+            expected_kind: EnumValue::from(RelayGrantKind::RELAY_GRANT_KIND_STREAM),
+            relay_instance_id: "relay-1".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("external ResolveRelayGrant succeeds")
+        .into_view()
+        .to_owned_message()
+        .grant
+        .into_option()
+        .unwrap();
+    let ext_dest = ext_grant.destination_policy.as_option().unwrap();
+    assert!(!ext_dest.allow_private_networks);
+    assert!(ext_dest.require_tls);
 }

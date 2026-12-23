@@ -211,23 +211,38 @@ async fn run() -> Result<(), String> {
         None
     };
 
-    let mut workers = state.start_background(shutdown_rx);
+    let mut workers = state.clone().start_background(shutdown_rx);
     tokio::select! {
         _ = wait_for_shutdown_signal() => {},
         _ = &mut workers => return Err("background runtime stopped unexpectedly".into()),
     }
     tracing::info!("shutdown signal received; draining listeners");
+    state.signal_shutdown();
     let _ = shutdown_tx.send(true);
 
-    let _ = pub_task.await;
-    if let Some(task) = ops_task {
-        let _ = task.await;
-    }
-    if let Some(task) = relay_control_task {
-        let _ = task.await;
-    }
+    let drain_limit = std::time::Duration::from_secs(3);
+    let drain_pub = drain_listener(pub_task, drain_limit);
+    let drain_ops = async {
+        if let Some(task) = ops_task {
+            drain_listener(task, drain_limit).await;
+        }
+    };
+    let drain_relay = async {
+        if let Some(task) = relay_control_task {
+            drain_listener(task, drain_limit).await;
+        }
+    };
+    tokio::join!(drain_pub, drain_ops, drain_relay);
     workers.await.map_err(|_| "background task failed")?;
     Ok(())
+}
+
+async fn drain_listener(mut task: tokio::task::JoinHandle<()>, limit: std::time::Duration) {
+    if tokio::time::timeout(limit, &mut task).await.is_err() {
+        tracing::warn!("listener drain timed out; aborting lingering idle connections");
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 fn parse_config_path() -> PathBuf {

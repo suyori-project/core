@@ -107,6 +107,42 @@ impl DataStore {
         }
     }
 
+    pub(crate) async fn extend_playback_lease(
+        &self,
+        id: PlaybackId,
+        expires: OffsetDateTime,
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(pool) => {
+                let result = sqlx::query(
+                    "UPDATE playback_sessions SET expires_at = GREATEST(expires_at, $4)
+                     WHERE session_id = $1 AND profile_id = $2 AND user_id = $3
+                       AND stopping_until IS NULL AND NOT acquiring AND expires_at > NOW()",
+                )
+                .bind(id.id)
+                .bind(id.profile)
+                .bind(id.user)
+                .bind(expires)
+                .execute(pool)
+                .await
+                .map_err(|_| "failed extending playback lease".to_owned())?;
+                let _ = result;
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::Memory(lock) => {
+                let mut guard = lock.write().await;
+                if let Some(session) = guard.playback_sessions.get_mut(&id.id)
+                    && session.profile == id.profile
+                    && session.is_live()
+                {
+                    session.expires_at = session.expires_at.max(expires);
+                }
+                Ok(())
+            }
+        }
+    }
+
     pub(crate) async fn register_playback(
         &self,
         id: PlaybackId,

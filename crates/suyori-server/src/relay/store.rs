@@ -11,6 +11,16 @@ use crate::store::{DataStore, SecretCipher};
 
 use super::ticket::TicketKind;
 
+/// Tracked upstream source session allocated by `RenewRelayGrant` so superseded,
+/// CAS-losing, and torn-down sessions are released cleanly via `ReleaseSourceSession`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct SourceSessionHandle {
+    /// Source plugin ID owning `session_id`.
+    pub plugin: String,
+    /// Upstream source session ID returned by `ResolveStream`.
+    pub session_id: String,
+}
+
 /// Sealed renewal recipe stored inside `relay_grants` so `RenewRelayGrant` can
 /// transparently refresh expired or upstream-rejected grants without exposing
 /// provider credentials to clients or `media-relay`.
@@ -28,9 +38,12 @@ pub enum RenewalRecipe {
     Source {
         /// Source plugin ID.
         plugin: String,
+        /// Optional originating indexer plugin ID used to re-materialize `raw_payload` when omitted.
+        #[serde(default)]
+        indexer_plugin_id: Option<String>,
         /// JSON-encoded `ReleaseCandidate` message.
         candidate_json: String,
-        /// Base64-encoded raw payload bytes.
+        /// Base64-encoded raw payload bytes (may be empty if `indexer_plugin_id` + `payload_uri` re-materializes).
         raw_payload_b64: String,
         /// Optional JSON-encoded `EpisodeRef` message.
         episode_json: Option<String>,
@@ -86,6 +99,9 @@ pub struct StoredRelayGrant {
     pub destination_policy: StoredDestinationPolicy,
     /// Optional upstream renewal recipe.
     pub renewal: Option<RenewalRecipe>,
+    /// Upstream source session allocated on the latest renewal (released on turnover/teardown).
+    #[serde(default)]
+    pub active_source_session: Option<SourceSessionHandle>,
 }
 
 /// Unencrypted metadata columns for a `relay_grants` row.
@@ -474,6 +490,70 @@ impl DataStore {
                 Ok(rec)
             }
         }
+    }
+
+    /// Return all renewed upstream source session handles attached to grants for `session_id`
+    /// so session teardown releases them cleanly via `ReleaseSourceSession`.
+    pub(crate) async fn list_session_source_handles(
+        &self,
+        session_id: Uuid,
+        cipher: &SecretCipher,
+    ) -> Result<Vec<SourceSessionHandle>, String> {
+        let mut handles = Vec::new();
+        match self {
+            Self::Postgres(pool) => {
+                let rows = sqlx::query(
+                    "SELECT grant_id, session_id, kind, revision, grant_aead, nonce, expires_at, revoked_at
+                     FROM relay_grants WHERE session_id = $1",
+                )
+                .bind(session_id)
+                .fetch_all(pool)
+                .await
+                .map_err(|_| "failed listing session relay grants".to_owned())?;
+                for row in rows {
+                    let kind_raw: String = row.try_get("kind").map_err(|_| "invalid grant kind")?;
+                    let Some(kind) = TicketKind::parse(&kind_raw) else {
+                        continue;
+                    };
+                    let rev: i64 = row.try_get("revision").unwrap_or(1);
+                    let meta = RelayGrantMeta {
+                        grant_id: row.try_get("grant_id").map_err(|_| "missing grant_id")?,
+                        session_id,
+                        kind,
+                        revision: u64::try_from(rev).unwrap_or(1),
+                        expires_at: row
+                            .try_get("expires_at")
+                            .map_err(|_| "missing expires_at")?,
+                        revoked_at: row.try_get("revoked_at").unwrap_or(None),
+                    };
+                    let aead: Vec<u8> = row
+                        .try_get("grant_aead")
+                        .map_err(|_| "missing grant_aead")?;
+                    let nonce: Vec<u8> = row.try_get("nonce").map_err(|_| "missing nonce")?;
+                    if let Ok(payload) = unseal_grant(cipher, &meta, &aead, &nonce)
+                        && let Some(handle) = payload.active_source_session
+                        && !handles.contains(&handle)
+                    {
+                        handles.push(handle);
+                    }
+                }
+            }
+            #[cfg(test)]
+            Self::Memory(lock) => {
+                let guard = lock.read().await;
+                for entry in guard.relay_grants.values() {
+                    if entry.meta.session_id == session_id
+                        && let Ok(payload) =
+                            unseal_grant(cipher, &entry.meta, &entry.grant_aead, &entry.nonce)
+                        && let Some(handle) = payload.active_source_session
+                        && !handles.contains(&handle)
+                    {
+                        handles.push(handle);
+                    }
+                }
+            }
+        }
+        Ok(handles)
     }
 
     /// Fetch the current monotonic revocation sequence head (0 when empty).

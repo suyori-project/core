@@ -162,6 +162,7 @@ async fn mint_worker_asset(
             content_length: None,
             supports_byte_range: true,
             upstream_expires_at,
+            session_expires_at: None,
             allow_private_upstream: true,
             renewal: None,
         },

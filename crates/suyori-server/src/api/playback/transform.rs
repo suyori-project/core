@@ -66,6 +66,7 @@ pub(super) async fn mint_stream_grant(
                 .expires_at
                 .as_option()
                 .and_then(proto_ts_to_offset),
+            session_expires_at: None,
             allow_private_upstream: source.allow_private_upstream,
             renewal: source.renewal.clone(),
         },
@@ -290,6 +291,7 @@ impl Delivery<'_> {
                     supports_byte_range: raw_stream.supports_byte_range
                         || !normalize_container(&raw_stream.container).eq_ignore_ascii_case("hls"),
                     upstream_expires_at: worker_expires,
+                    session_expires_at: None,
                     allow_private_upstream: true,
                     renewal: None,
                 },

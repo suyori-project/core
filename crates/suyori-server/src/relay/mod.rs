@@ -29,6 +29,8 @@ pub(crate) use store::{
 pub use ticket::{TicketClaims, TicketError, TicketKind, TicketSigner};
 
 pub(crate) const RELAY_REVOCATION_TOPIC: &str = "relay:revocations";
+/// Default playback session & signed ticket lease duration (4 hours).
+pub(crate) const DEFAULT_PLAYBACK_SESSION_LEASE_SECS: i64 = 4 * 3600;
 
 /// Result of minting a signed `/media/` relay grant and opaque URL.
 #[derive(Debug, Clone)]
@@ -57,13 +59,46 @@ pub(crate) struct GrantRequest {
     pub content_length: Option<u64>,
     pub supports_byte_range: bool,
     pub upstream_expires_at: Option<OffsetDateTime>,
+    pub session_expires_at: Option<OffsetDateTime>,
     pub allow_private_upstream: bool,
     pub renewal: Option<RenewalRecipe>,
 }
 
-/// Build a [`RenewalRecipe::Source`] safely from a candidate and payload.
+/// Return `true` when `upstream_url` shares the same HTTP(S) origin or host as the
+/// operator-configured `plugins[].endpoint` for `plugin_id` in `ServerConfig`.
+pub(crate) fn upstream_matches_plugin_endpoint(
+    state: &CoreState,
+    plugin_id: &str,
+    upstream_url: &str,
+) -> bool {
+    let Some(plugin_cfg) = state
+        .effective_config
+        .config
+        .plugins
+        .iter()
+        .find(|p| p.id == plugin_id)
+    else {
+        return false;
+    };
+    let (Ok(endpoint), Ok(upstream)) = (
+        reqwest::Url::parse(&plugin_cfg.endpoint),
+        reqwest::Url::parse(upstream_url),
+    ) else {
+        return false;
+    };
+    if endpoint.origin() == upstream.origin() {
+        return true;
+    }
+    match (endpoint.host_str(), upstream.host_str()) {
+        (Some(a), Some(b)) => a.eq_ignore_ascii_case(b),
+        _ => false,
+    }
+}
+
+/// Build a [`RenewalRecipe::Source`] safely from a candidate, optional indexer, and payload.
 pub(crate) fn source_renewal_recipe(
     plugin: &str,
+    indexer_plugin_id: Option<&str>,
     candidate: &ReleaseCandidate,
     raw_payload: &[u8],
     episode: Option<&EpisodeRef>,
@@ -73,6 +108,10 @@ pub(crate) fn source_renewal_recipe(
     let episode_json = episode.map(serde_json::to_string).transpose().ok()?;
     Some(RenewalRecipe::Source {
         plugin: plugin.to_owned(),
+        indexer_plugin_id: indexer_plugin_id
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(ToOwned::to_owned),
         candidate_json,
         raw_payload_b64: BASE64_STANDARD.encode(raw_payload),
         episode_json,
@@ -97,21 +136,35 @@ pub(crate) async fn issue_grant(
         .ok_or_else(|| "media_relay ticket signing key is unavailable".to_owned())?;
 
     let now = OffsetDateTime::now_utc();
-    let configured_exp = now + time::Duration::seconds(relay_cfg.ticket_ttl_seconds as i64);
-    let grant_expires_at = req
-        .upstream_expires_at
-        .map_or(configured_exp, |upstream| upstream.min(configured_exp));
-    if grant_expires_at <= now {
+    let session_exp = req
+        .session_expires_at
+        .unwrap_or_else(|| now + time::Duration::seconds(DEFAULT_PLAYBACK_SESSION_LEASE_SECS));
+    let renewable_ttl_exp = now + time::Duration::seconds(relay_cfg.ticket_ttl_seconds as i64);
+
+    // Decouple signed ticket lifetime from upstream grant renewal cadence:
+    // - Renewable grants keep the full playback session lease on `TicketClaims.exp` so
+    //   `media-relay` never rejects the ticket locally with 401 before calling
+    //   `RenewRelayGrant`, while clamping `RelayGrant.expires_at` to `ticket_ttl_seconds`
+    //   (or upstream expiry if sooner) to force periodic upstream refresh.
+    // - Non-renewable grants (e.g. `worker-ffmpeg` outputs/assets/previews) honor the
+    //   upstream/worker lease up to `session_exp` without premature 900s clamping.
+    let (grant_expires_at, ticket_expires_at) = if req.renewal.is_some() {
+        let grant_exp = req
+            .upstream_expires_at
+            .map_or(renewable_ttl_exp, |upstream| {
+                upstream.min(renewable_ttl_exp)
+            })
+            .min(session_exp);
+        (grant_exp, session_exp)
+    } else {
+        let bound = req
+            .upstream_expires_at
+            .map_or(session_exp, |upstream| upstream.min(session_exp));
+        (bound, bound)
+    };
+    if grant_expires_at <= now || ticket_expires_at <= now {
         return Err("upstream stream has already expired".into());
     }
-    // Renewable grants keep the full ticket TTL on the signed `/media/` token while
-    // recording the shorter upstream expiry on `RelayGrant.expires_at` so `media-relay`
-    // can invoke `RenewRelayGrant` transparently without dropping the client URL.
-    let ticket_expires_at = if req.renewal.is_some() {
-        configured_exp
-    } else {
-        grant_expires_at
-    };
 
     let grant_id = format!("rg_{}", Uuid::now_v7().simple());
     let destination_policy =
@@ -130,6 +183,7 @@ pub(crate) async fn issue_grant(
         },
         destination_policy,
         renewal: req.renewal,
+        active_source_session: None,
     };
     let meta = RelayGrantMeta {
         grant_id: grant_id.clone(),
@@ -170,13 +224,23 @@ pub(crate) async fn issue_grant(
     })
 }
 
-/// Immediately revoke all relay grants belonging to `session_id` and broadcast to all
-/// `WatchRevocations` subscribers across replicas.
+/// Immediately revoke all relay grants belonging to `session_id`, broadcast to all
+/// `WatchRevocations` subscribers across replicas, and release any renewed upstream
+/// source plugin sessions tracked on those grants.
 pub(crate) async fn revoke_session(state: &CoreState, session_id: Uuid, reason: &str) {
     match state.store.revoke_relay_session(session_id, reason).await {
         Ok(record) => publish_revocation(state, record).await,
         Err(err) => {
             tracing::warn!(error = %err, session_id = %session_id, "failed revoking relay session");
+        }
+    }
+    if let Ok(handles) = state
+        .store
+        .list_session_source_handles(session_id, &state.secrets.cipher)
+        .await
+    {
+        for handle in handles {
+            service::release_source_session(state, &handle).await;
         }
     }
 }
