@@ -31,6 +31,37 @@ pub struct CallerContext {
     pub roles: BTreeSet<String>,
 }
 
+fn credential_from_headers(headers: &http::HeaderMap) -> Option<(Credential, &str)> {
+    if let Some(val) = headers.get(http::header::AUTHORIZATION) {
+        let (scheme, token) = val.to_str().ok()?.trim().split_once(' ')?;
+        let token = token.trim();
+        return (scheme.eq_ignore_ascii_case("Bearer") && !token.is_empty())
+            .then_some((Credential::Bearer, token));
+    }
+
+    headers
+        .get(http::header::COOKIE)?
+        .to_str()
+        .ok()?
+        .split(';')
+        .find_map(|part| {
+            let (name, value) = part.trim().split_once('=')?;
+            let value = value.trim();
+            (name.trim() == SESSION_COOKIE_NAME && !value.is_empty())
+                .then_some((Credential::Cookie, value))
+        })
+}
+
+fn has_raw_credential(headers: &http::HeaderMap) -> bool {
+    headers.contains_key(http::header::AUTHORIZATION)
+        || headers.get(http::header::COOKIE).is_some_and(|v| {
+            v.to_str().ok().is_some_and(|raw| {
+                raw.split(';')
+                    .any(|part| part.trim().starts_with(&format!("{SESSION_COOKIE_NAME}=")))
+            })
+        })
+}
+
 // An explicit authorization header always takes precedence. A malformed or
 // expired bearer must not silently authenticate through an unrelated cookie.
 fn credential(ctx: &RequestContext) -> Option<(Credential, &str)> {
@@ -51,6 +82,71 @@ fn credential(ctx: &RequestContext) -> Option<(Credential, &str)> {
             (name.trim() == SESSION_COOKIE_NAME && !value.is_empty())
                 .then_some((Credential::Cookie, value))
         })
+}
+
+fn has_context_credential(ctx: &RequestContext) -> bool {
+    ctx.header(http::header::AUTHORIZATION).is_some()
+        || ctx.header(http::header::COOKIE).is_some_and(|v| {
+            v.to_str().ok().is_some_and(|raw| {
+                raw.split(';')
+                    .any(|part| part.trim().starts_with(&format!("{SESSION_COOKIE_NAME}=")))
+            })
+        })
+}
+
+fn has_ops_read_role(state: &CoreState, roles: &BTreeSet<String>) -> bool {
+    roles.iter().any(|r| {
+        state
+            .effective_config
+            .config
+            .identity
+            .rbac
+            .roles
+            .get(r)
+            .is_some_and(|cfg| cfg.ops_read)
+    })
+}
+
+/// Enforce `identity.rbac.roles.*.ops_read` on `OpsService` when
+/// `server.ops_auth_required` is enabled or whenever credentials are presented.
+pub async fn require_ops_read(state: &CoreState, ctx: &RequestContext) -> Result<(), ConnectError> {
+    if !state.effective_config.config.server.ops_auth_required && !has_context_credential(ctx) {
+        return Ok(());
+    }
+    let caller = require_caller(state, ctx).await?;
+    if !has_ops_read_role(state, &caller.roles) {
+        return Err(ConnectError::permission_denied(
+            "ops_read permission required",
+        ));
+    }
+    Ok(())
+}
+
+/// Enforce `identity.rbac.roles.*.ops_read` on management HTTP endpoints (`/metrics`).
+pub async fn require_ops_http_read(
+    state: &CoreState,
+    headers: &http::HeaderMap,
+) -> Result<(), http::StatusCode> {
+    if !state.effective_config.config.server.ops_auth_required && !has_raw_credential(headers) {
+        return Ok(());
+    }
+    let (kind, token) = credential_from_headers(headers).ok_or(http::StatusCode::UNAUTHORIZED)?;
+    let token_hash = hash_token(token);
+    let session = state
+        .store
+        .active_session(
+            kind,
+            &token_hash,
+            state.effective_config.config.identity.provisioning_mode
+                == suyori_config::ProvisioningMode::ScimOnly,
+        )
+        .await
+        .map_err(|_| http::StatusCode::SERVICE_UNAVAILABLE)?
+        .ok_or(http::StatusCode::UNAUTHORIZED)?;
+    if !has_ops_read_role(state, &session.user.roles) {
+        return Err(http::StatusCode::FORBIDDEN);
+    }
+    Ok(())
 }
 
 /// Authenticate the request against persistent sessions and active users.

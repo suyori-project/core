@@ -202,6 +202,10 @@ async fn send(
                 payload.clear_custom_lists = caps.supports_custom_lists
                     && entry.custom_lists.is_empty()
                     && item.payload["clear_custom_lists"] == true;
+                payload.clear_started_at =
+                    entry.started_at.is_none() && item.payload["clear_started_at"] == true;
+                payload.clear_completed_at =
+                    entry.completed_at.is_none() && item.payload["clear_completed_at"] == true;
                 let result = client
                     .upsert_remote_entries(UpsertRemoteEntriesRequest {
                         auth: MessageField::some(auth),

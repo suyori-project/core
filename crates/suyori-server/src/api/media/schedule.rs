@@ -4,7 +4,7 @@ use super::{
     RequestContext, episode_to_proto, media_to_proto, require_caller, require_owned_profile,
 };
 use crate::{
-    api::conversions::{proto_domain_to_domain, proto_ts_to_offset},
+    api::conversions::{attach_entry_progress, proto_domain_to_domain, proto_ts_to_offset},
     store::{
         SecretCipher,
         media_pg::{AiringKey, AiringQuery},
@@ -82,16 +82,32 @@ pub(super) async fn get(
     } else {
         String::new()
     };
+    let progress_map = if let Some(pid) = profile {
+        let entry_ids: Vec<uuid::Uuid> = rows
+            .iter()
+            .filter_map(|r| r.entry.is_some().then_some(r.media.canonical_id))
+            .collect();
+        state
+            .store
+            .load_entry_progress_batch(pid, &entry_ids)
+            .await
+            .map_err(|_| ConnectError::internal("cannot load schedule progress"))?
+    } else {
+        std::collections::HashMap::new()
+    };
     let entries = rows
         .into_iter()
-        .map(|row| AiringScheduleEntry {
-            media: MessageField::some(media_to_proto(
-                &row.media,
-                profile.unwrap_or_default(),
-                row.entry.as_ref(),
-            )),
-            episode: MessageField::some(episode_to_proto(&row.episode)),
-            ..Default::default()
+        .map(|row| {
+            let mut media =
+                media_to_proto(&row.media, profile.unwrap_or_default(), row.entry.as_ref());
+            if let Some(proto_entry) = media.profile_entry.as_option_mut() {
+                attach_entry_progress(proto_entry, progress_map.get(&row.media.canonical_id));
+            }
+            AiringScheduleEntry {
+                media: MessageField::some(media),
+                episode: MessageField::some(episode_to_proto(&row.episode)),
+                ..Default::default()
+            }
         })
         .collect();
     Ok(GetAiringScheduleResponse {

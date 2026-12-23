@@ -1,6 +1,6 @@
 //! Search canonical metadata without crossing domains or replacing a
 //! previously merged detail record with a provider's abbreviated search hit.
-use crate::api::conversions::{media_to_proto, proto_domain_to_domain};
+use crate::api::conversions::{attach_entry_progress, media_to_proto, proto_domain_to_domain};
 use crate::api::{
     discovery,
     sync_runtime::{hydrate_search, valid_metadata},
@@ -96,10 +96,25 @@ pub(super) async fn search(
         .display_media(owner, &ids[offset.min(end)..end])
         .await
         .map_err(|_| ConnectError::internal("cannot project search results"))?;
+    let entry_ids: Vec<Uuid> = rows
+        .iter()
+        .filter_map(|(m, l)| l.is_some().then_some(m.canonical_id))
+        .collect();
+    let progress_map = state
+        .store
+        .load_entry_progress_batch(owner.profile_id, &entry_ids)
+        .await
+        .map_err(|_| ConnectError::internal("cannot load search progress"))?;
     let items = rows
         .into_iter()
         .filter(|(m, _)| domain.is_none_or(|d| d == m.domain))
-        .map(|(m, l)| media_to_proto(&m, owner.profile_id, l.as_ref()))
+        .map(|(m, l)| {
+            let mut item = media_to_proto(&m, owner.profile_id, l.as_ref());
+            if let Some(proto_entry) = item.profile_entry.as_option_mut() {
+                attach_entry_progress(proto_entry, progress_map.get(&m.canonical_id));
+            }
+            item
+        })
         .collect();
     Ok(SearchMediaResponse {
         items,

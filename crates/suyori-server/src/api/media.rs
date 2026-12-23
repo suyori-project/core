@@ -21,7 +21,9 @@ use uuid::Uuid;
 use crate::auth_ctx::{require_caller, require_owned_profile};
 use crate::state::CoreState;
 
-use super::conversions::{episode_to_proto, media_to_proto};
+use super::conversions::{
+    attach_entry_progress, episode_to_proto, media_to_proto, resume_to_proto,
+};
 
 /// ConnectRPC `MediaService` handler.
 pub struct MediaServiceImpl {
@@ -93,11 +95,27 @@ impl MediaService for MediaServiceImpl {
             episodes::enrich(&self.state, &media, &mut episodes).await;
             MessageField::none()
         };
+        let progress = self
+            .state
+            .store
+            .load_entry_progress(profile.profile_id, media_id)
+            .await
+            .map_err(|_| ConnectError::internal("progress lookup failed"))?;
+        let mut wire_media = media_to_proto(&media, profile.profile_id, entry.as_ref());
+        if let Some(proto_entry) = wire_media.profile_entry.as_option_mut() {
+            attach_entry_progress(proto_entry, Some(&progress));
+        }
+        let episode_progress = progress
+            .episode_progress
+            .iter()
+            .map(resume_to_proto)
+            .collect();
         Ok(Response::new(GetMediaResponse {
             relations,
             file_inventory,
-            media: MessageField::some(media_to_proto(&media, profile.profile_id, entry.as_ref())),
+            media: MessageField::some(wire_media),
             episodes: episodes.iter().map(episode_to_proto).collect(),
+            episode_progress,
             ..Default::default()
         }))
     }

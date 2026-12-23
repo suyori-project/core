@@ -35,6 +35,11 @@
           "minLength": 3,
           "description": "Optional isolated internal/management address:port for read-only OpsService and /metrics (e.g. 0.0.0.0:9090)."
         },
+        "ops_auth_required": {
+          "type": "boolean",
+          "default": false,
+          "description": "When true, OpsService and /metrics on server.ops_listen require an authenticated session whose RBAC roles grant ops_read. Keep ops_listen network-isolated when false."
+        },
         "ha_mode": {
           "type": "boolean",
           "description": "When true, startup enforces HA-capable infrastructure backends and fails fast on in-memory multi-replica incompatibilities."
@@ -49,6 +54,7 @@
         },
         "cors_allowed_origins": {
           "type": "array",
+          "uniqueItems": true,
           "items": {
             "type": "string",
             "format": "uri"
@@ -153,7 +159,8 @@
               "enum": ["postgres", "nats"]
             },
             "endpoint": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1
             },
             "auth_file": {
               "$ref": "#/$defs/secretFileUri"
@@ -221,6 +228,9 @@
           },
           "secret_files": {
             "type": "object",
+            "propertyNames": {
+              "minLength": 1
+            },
             "additionalProperties": {
               "$ref": "#/$defs/secretFileUri"
             }
@@ -265,13 +275,17 @@
           "properties": {
             "roles": {
               "type": "object",
+              "propertyNames": {
+                "$ref": "#/$defs/identifier"
+              },
               "additionalProperties": {
                 "type": "object",
                 "additionalProperties": false,
                 "properties": {
                   "ops_read": {
                     "type": "boolean",
-                    "default": false
+                    "default": false,
+                    "description": "Grants read access to OpsService and /metrics when credentials are presented or server.ops_auth_required is true."
                   },
                   "multi_profile": {
                     "type": "boolean",
@@ -298,8 +312,12 @@
             },
             "group_mappings": {
               "type": "object",
+              "propertyNames": {
+                "minLength": 1
+              },
               "additionalProperties": {
                 "type": "array",
+                "uniqueItems": true,
                 "items": {
                   "$ref": "#/$defs/identifier"
                 }
@@ -362,6 +380,7 @@
               "domains": {
                 "type": "array",
                 "minItems": 1,
+                "uniqueItems": true,
                 "items": {
                   "$ref": "#/$defs/mediaDomain"
                 }
@@ -387,16 +406,11 @@
               },
               "status_fallback_map": {
                 "type": "object",
+                "propertyNames": {
+                  "$ref": "#/$defs/watchStatus"
+                },
                 "additionalProperties": {
-                  "type": "string",
-                  "enum": [
-                    "watching",
-                    "rewatching",
-                    "paused",
-                    "completed",
-                    "plan_to_watch",
-                    "dropped"
-                  ]
+                  "$ref": "#/$defs/watchStatus"
                 }
               }
             }
@@ -406,6 +420,9 @@
     },
     "ranking_profiles": {
       "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/identifier"
+      },
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
@@ -478,6 +495,7 @@
           },
           "allowed_protocols": {
             "type": "array",
+            "uniqueItems": true,
             "items": {
               "type": "string",
               "enum": ["bittorrent", "usenet_nzb", "http_direct", "storage_path"]
@@ -485,12 +503,17 @@
           },
           "rule_packs": {
             "type": "array",
+            "uniqueItems": true,
             "items": {
-              "type": "string"
+              "type": "string",
+              "minLength": 1
             }
           },
           "signal_weights": {
             "type": "object",
+            "propertyNames": {
+              "minLength": 1
+            },
             "additionalProperties": {
               "type": "integer"
             }
@@ -500,6 +523,9 @@
     },
     "delivery_policies": {
       "type": "object",
+      "propertyNames": {
+        "$ref": "#/$defs/identifier"
+      },
       "additionalProperties": {
         "type": "object",
         "additionalProperties": false,
@@ -538,6 +564,7 @@
           },
           "preferred_hw_accel": {
             "type": "array",
+            "uniqueItems": true,
             "items": {
               "type": "string",
               "enum": ["qsv", "vaapi", "nvenc", "none"]
@@ -547,6 +574,10 @@
             "type": "integer",
             "minimum": 0,
             "default": 2
+          },
+          "max_video_bitrate_kbps": {
+            "$ref": "#/$defs/bitrate",
+            "description": "Optional upper bound in kilobits per second passed to playback transform workers when video transcoding is allowed."
           }
         }
       }
@@ -610,20 +641,26 @@
       "properties": {
         "catalog_files": {
           "type": "array",
+          "uniqueItems": true,
           "items": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1
           }
         },
         "smart_view_files": {
           "type": "array",
+          "uniqueItems": true,
           "items": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1
           }
         },
         "shelf_files": {
           "type": "array",
+          "uniqueItems": true,
           "items": {
-            "type": "string"
+            "type": "string",
+            "minLength": 1
           }
         }
       }
@@ -667,6 +704,17 @@
       "type": "string",
       "enum": ["anime", "show", "movie"]
     },
+    "watchStatus": {
+      "type": "string",
+      "enum": [
+        "watching",
+        "rewatching",
+        "paused",
+        "completed",
+        "plan_to_watch",
+        "dropped"
+      ]
+    },
     "pluginCategory": {
       "type": "string",
       "enum": [
@@ -698,7 +746,8 @@
           "enum": ["postgres", "in_memory", "valkey", "redis", "nats"]
         },
         "endpoint": {
-          "type": "string"
+          "type": "string",
+          "minLength": 1
         },
         "auth_file": {
           "$ref": "#/$defs/secretFileUri"
@@ -711,30 +760,35 @@
       "properties": {
         "titles": {
           "type": "array",
+          "uniqueItems": true,
           "items": {
             "$ref": "#/$defs/identifier"
           }
         },
         "synopses": {
           "type": "array",
+          "uniqueItems": true,
           "items": {
             "$ref": "#/$defs/identifier"
           }
         },
         "episodes": {
           "type": "array",
+          "uniqueItems": true,
           "items": {
             "$ref": "#/$defs/identifier"
           }
         },
         "relations": {
           "type": "array",
+          "uniqueItems": true,
           "items": {
             "$ref": "#/$defs/identifier"
           }
         },
         "artwork": {
           "type": "array",
+          "uniqueItems": true,
           "items": {
             "$ref": "#/$defs/identifier"
           }

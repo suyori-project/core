@@ -16,6 +16,8 @@ pub(crate) struct Clears {
     pub score: bool,
     pub notes: bool,
     pub custom_lists: bool,
+    pub started_at: bool,
+    pub completed_at: bool,
 }
 
 impl Clears {
@@ -30,6 +32,8 @@ impl Clears {
             score: before.score_normalized.is_some() && after.score_normalized.is_none(),
             notes: !before.notes.is_empty() && after.notes.is_empty(),
             custom_lists: !before.custom_lists.is_empty() && after.custom_lists.is_empty(),
+            started_at: before.started_at.is_some() && after.started_at.is_none(),
+            completed_at: before.completed_at.is_some() && after.completed_at.is_none(),
         }
     }
 
@@ -39,6 +43,8 @@ impl Clears {
             ("clear_score", self.score),
             ("clear_notes", self.notes),
             ("clear_custom_lists", self.custom_lists),
+            ("clear_started_at", self.started_at),
+            ("clear_completed_at", self.completed_at),
         ] {
             if clear {
                 flags[key] = true.into();
@@ -176,7 +182,18 @@ impl<'a> LibraryEdit<'a> {
                 Ok(())
             }
             #[cfg(test)]
-            Write::Memory => Ok(()),
+            Write::Memory => {
+                self.state
+                    .store
+                    .upsert_title_progress(
+                        self.profile,
+                        self.media.canonical_id,
+                        position,
+                        duration,
+                        at,
+                    )
+                    .await
+            }
         }
     }
 

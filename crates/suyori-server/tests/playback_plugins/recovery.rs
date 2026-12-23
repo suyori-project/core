@@ -25,7 +25,7 @@ impl Catalog {
         if !req.allow_uncached
             || key.is_empty()
             || req.candidate.candidate_id != PRIMARY
-            || req.episode.episode_number != 1
+            || req.episode.episode_number != Some(1)
         {
             return Err(ConnectError::invalid_argument("invalid acquisition scope"));
         }

@@ -12,6 +12,9 @@ pub struct ServerListenerConfig {
     /// Optional isolated internal management bind address for `OpsService` and `/metrics`.
     #[serde(default)]
     pub ops_listen: Option<String>,
+    /// Require an authenticated session with an `ops_read` role for `OpsService` and `/metrics`.
+    #[serde(default)]
+    pub ops_auth_required: bool,
     /// Require HA-capable infrastructure backends at startup.
     pub ha_mode: bool,
     /// Enable declarative file hot-reload.

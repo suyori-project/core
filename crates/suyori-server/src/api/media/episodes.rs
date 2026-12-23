@@ -151,7 +151,10 @@ async fn fetch(
     let mut result = Vec::new();
     let mut seen = std::collections::HashSet::new();
     for raw in rows {
-        if raw.episode_ref.episode_number == 0 || raw.episode_ref.episode_number > i32::MAX as u32 {
+        let Some(ep_num) = raw.episode_ref.episode_number else {
+            continue;
+        };
+        if ep_num > i32::MAX as u32 {
             continue;
         }
         let mut ep = proto_episode_to_canonical(media.canonical_id, &raw, media.domain, plugin);

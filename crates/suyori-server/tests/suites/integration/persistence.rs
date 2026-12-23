@@ -12,7 +12,7 @@ async fn enrich_episodes(state: &CoreState, media: &CanonicalMedia) -> Result<()
     let mut raw = EpisodeMetadata {
         episode_ref: MessageField::some(EpisodeRef {
             season_number: Some(1),
-            episode_number: 1,
+            episode_number: Some(1),
             ..Default::default()
         }),
         aired_at: Some(Timestamp {

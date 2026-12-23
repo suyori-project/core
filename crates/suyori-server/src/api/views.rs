@@ -18,7 +18,7 @@ use suyori_contracts::suyori::api::v1::{
 use suyori_contracts::suyori::common::v1::PageResponse;
 use uuid::Uuid;
 
-use super::conversions::media_to_proto;
+use super::conversions::{attach_entry_progress, media_to_proto};
 use selection::Selection;
 
 /// ConnectRPC `ViewService` handler.
@@ -42,9 +42,25 @@ impl ViewServiceImpl {
             .display_media(profile, ids)
             .await
             .map_err(|_| ConnectError::internal("cannot load view items"))?;
+        let entry_ids: Vec<Uuid> = rows
+            .iter()
+            .filter_map(|(m, l)| l.is_some().then_some(m.canonical_id))
+            .collect();
+        let progress_map = self
+            .state
+            .store
+            .load_entry_progress_batch(profile.profile_id, &entry_ids)
+            .await
+            .map_err(|_| ConnectError::internal("cannot load view progress"))?;
         Ok(rows
             .into_iter()
-            .map(|(m, l)| media_to_proto(&m, profile.profile_id, l.as_ref()))
+            .map(|(m, l)| {
+                let mut item = media_to_proto(&m, profile.profile_id, l.as_ref());
+                if let Some(proto_entry) = item.profile_entry.as_option_mut() {
+                    attach_entry_progress(proto_entry, progress_map.get(&m.canonical_id));
+                }
+                item
+            })
             .collect())
     }
 }

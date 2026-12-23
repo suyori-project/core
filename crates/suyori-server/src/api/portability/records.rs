@@ -31,6 +31,11 @@ pub(super) struct Preferences {
     pub auto_skip_intro: bool,
     pub auto_skip_outro: bool,
     pub prefer_original_audio: bool,
+    #[serde(
+        default = "default_stream_selection_mode",
+        deserialize_with = "stream_selection_mode"
+    )]
+    pub stream_selection_mode: String,
 }
 
 #[derive(Serialize, Deserialize, PartialEq)]
@@ -137,6 +142,17 @@ fn valid_text(raw: &str) -> bool {
 }
 fn valid_time(t: OffsetDateTime) -> bool {
     t.nanosecond().is_multiple_of(1000) && t.year() > 0
+}
+fn default_stream_selection_mode() -> String {
+    "auto_best".to_owned()
+}
+fn stream_selection_mode<'de, D: serde::Deserializer<'de>>(de: D) -> Result<String, D::Error> {
+    let raw = Option::<String>::deserialize(de)?;
+    match raw.as_deref() {
+        None | Some("auto_best") => Ok("auto_best".to_owned()),
+        Some("always_choose") => Ok("always_choose".to_owned()),
+        Some(_) => Err(serde::de::Error::custom("invalid stream_selection_mode")),
+    }
 }
 fn string_list<'de, D: serde::Deserializer<'de>>(de: D) -> Result<Vec<String>, D::Error> {
     // Enforce per-row limits while decoding, before accumulating whole streams.
@@ -333,5 +349,51 @@ impl Data {
             return Err(bad());
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::Preferences;
+    use uuid::Uuid;
+
+    #[test]
+    fn preferences_preserve_stream_selection_mode_and_default_legacy_rows() {
+        let id = Uuid::now_v7();
+        let legacy = serde_json::json!({
+            "profile_id": id,
+            "preferred_audio_languages": ["ja"],
+            "preferred_subtitle_languages": ["en"],
+            "auto_skip_intro": true,
+            "auto_skip_outro": false,
+            "prefer_original_audio": true,
+        });
+        let parsed: Preferences = serde_json::from_value(legacy).unwrap();
+        assert_eq!(parsed.stream_selection_mode, "auto_best");
+
+        let explicit = serde_json::json!({
+            "profile_id": id,
+            "preferred_audio_languages": ["ja"],
+            "preferred_subtitle_languages": ["en"],
+            "auto_skip_intro": true,
+            "auto_skip_outro": false,
+            "prefer_original_audio": true,
+            "stream_selection_mode": "always_choose",
+        });
+        let parsed: Preferences = serde_json::from_value(explicit).unwrap();
+        assert_eq!(parsed.stream_selection_mode, "always_choose");
+        let serialized = serde_json::to_value(&parsed).unwrap();
+        assert_eq!(serialized["stream_selection_mode"], "always_choose");
+
+        let invalid = serde_json::json!({
+            "profile_id": id,
+            "preferred_audio_languages": [],
+            "preferred_subtitle_languages": [],
+            "auto_skip_intro": false,
+            "auto_skip_outro": false,
+            "prefer_original_audio": false,
+            "stream_selection_mode": "manual",
+        });
+        assert!(serde_json::from_value::<Preferences>(invalid).is_err());
     }
 }

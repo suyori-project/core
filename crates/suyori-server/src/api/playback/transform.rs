@@ -174,6 +174,7 @@ fn limits(
             && supports(DeliveryMode::VideoTranscode),
         preserve_ass_subtitles: policy.preserve_ass_subtitles,
         preserve_hdr_metadata: policy.preserve_hdr_metadata,
+        max_video_bitrate_kbps: policy.max_video_bitrate_kbps,
         ..Default::default()
     }
 }
