@@ -183,6 +183,31 @@ def main():
             )
             gate.reject_first = False
 
+            # Verify ReportPlaybackProgress actually extends playback_sessions.expires_at on PostgreSQL.
+            stack.sql(
+                f"UPDATE playback_sessions SET expires_at = NOW() + INTERVAL '5 minutes' WHERE session_id='{sid}'"
+            )
+            rpc(
+                stack.a,
+                "PlaybackService/ReportPlaybackProgress",
+                {
+                    "profileId": profile,
+                    "canonicalMediaId": stack.media,
+                    "canonicalEpisodeId": stack.episodes[1],
+                    "playbackSessionId": sid,
+                    "positionSeconds": 1.0,
+                    "durationSeconds": 4.0,
+                    "idempotencyKey": f"lease-extend-{sid}",
+                },
+                access,
+            )
+            assert (
+                stack.sql(
+                    f"SELECT expires_at > NOW() + INTERVAL '3 hours' FROM playback_sessions WHERE session_id='{sid}'"
+                )
+                == "t"
+            ), "ReportPlaybackProgress failed to extend playback_sessions.expires_at on PostgreSQL"
+
             # 2. Active in-flight revocation across replicas: start streaming via media-relay
             # (watching Core a), then stop session on Core b -> stream cuts off immediately & 410 Gone.
             gate.trickle = True

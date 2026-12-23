@@ -550,21 +550,42 @@ async fn refresh_upstream(
                 .map_err(|_| ConnectError::internal("corrupted renewal payload"))?;
             // Re-materialize payload bytes via the originating indexer when omitted
             // (e.g., after async acquisition where initial payload bytes were not cached inline).
-            if raw_payload.is_empty()
-                && !candidate.payload_uri.trim().is_empty()
-                && let Some(indexer) = indexer_plugin_id.as_deref().filter(|s| !s.is_empty())
-            {
-                let route = crate::api::playback::discovery::ReleaseRoute {
-                    source: plugin.clone(),
-                    indexer: indexer.to_owned(),
-                    candidate: candidate.clone(),
-                    matched_file: None,
-                };
-                if let Ok((materialized, bytes)) =
-                    crate::api::playback::payload::materialize(state, &route).await
-                {
+            // Fail closed so an un-scrubbed private indexer HTTP `payload_uri` NEVER crosses
+            // into a source plugin.
+            let protocol = candidate.protocol.as_known();
+            let needs_payload_materialization = matches!(
+                protocol,
+                Some(
+                    suyori_contracts::suyori::plugin::v1::ReleaseProtocol::RELEASE_PROTOCOL_BITTORRENT
+                        | suyori_contracts::suyori::plugin::v1::ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB
+                )
+            ) && !candidate.payload_uri.trim().is_empty()
+                && !candidate.payload_uri.starts_with("magnet:");
+            if needs_payload_materialization {
+                if raw_payload.is_empty() {
+                    let indexer = indexer_plugin_id
+                        .as_deref()
+                        .filter(|s| !s.is_empty())
+                        .ok_or_else(|| {
+                            ConnectError::unavailable("release payload indexer unavailable")
+                        })?;
+                    let route = crate::api::playback::discovery::ReleaseRoute {
+                        source: plugin.clone(),
+                        indexer: indexer.to_owned(),
+                        candidate: candidate.clone(),
+                        matched_file: None,
+                    };
+                    let (materialized, bytes) =
+                        crate::api::playback::payload::materialize(state, &route)
+                            .await
+                            .map_err(|()| {
+                                ConnectError::unavailable("release payload unavailable")
+                            })?;
                     candidate = materialized;
                     raw_payload = bytes;
+                } else {
+                    // Payload bytes are already present; defensively strip any indexer URL.
+                    candidate.payload_uri.clear();
                 }
             }
             let episode: Option<EpisodeRef> = episode_json

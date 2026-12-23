@@ -29,8 +29,12 @@ pub(crate) use store::{
 pub use ticket::{TicketClaims, TicketError, TicketKind, TicketSigner};
 
 pub(crate) const RELAY_REVOCATION_TOPIC: &str = "relay:revocations";
-/// Default playback session & signed ticket lease duration (4 hours).
+/// Default sliding playback session lease duration (4 hours, extended on progress).
 pub(crate) const DEFAULT_PLAYBACK_SESSION_LEASE_SECS: i64 = 4 * 3600;
+/// Hard ceiling for immutable signed renewable `/media/` tickets (24 hours) so
+/// progress-extended watch sessions >4h do not fail local `claims.exp` verification
+/// while active revocation and `is_playback_session_live` still govern liveness.
+pub(crate) const MAX_RENEWABLE_TICKET_LEASE_SECS: i64 = 24 * 3600;
 
 /// Result of minting a signed `/media/` relay grant and opaque URL.
 #[derive(Debug, Clone)]
@@ -141,28 +145,30 @@ pub(crate) async fn issue_grant(
         .unwrap_or_else(|| now + time::Duration::seconds(DEFAULT_PLAYBACK_SESSION_LEASE_SECS));
     let renewable_ttl_exp = now + time::Duration::seconds(relay_cfg.ticket_ttl_seconds as i64);
 
-    // Decouple signed ticket lifetime from upstream grant renewal cadence:
-    // - Renewable grants keep the full playback session lease on `TicketClaims.exp` so
-    //   `media-relay` never rejects the ticket locally with 401 before calling
-    //   `RenewRelayGrant`, while clamping `RelayGrant.expires_at` to `ticket_ttl_seconds`
-    //   (or upstream expiry if sooner) to force periodic upstream refresh.
+    // Decouple signed ticket lifetime, sliding session lease, and upstream renewal cadence:
+    // - Renewable grants carry a 24h hard ceiling on `TicketClaims.exp` so progress-extended
+    //   sessions >4h never hit local 401 before `RenewRelayGrant`, return the 4h sliding
+    //   `session_exp` on `MintedGrant.expires_at` for `playback_sessions.expires_at`, and
+    //   clamp `RelayGrant.expires_at` to `ticket_ttl_seconds` (or upstream expiry if sooner).
     // - Non-renewable grants (e.g. `worker-ffmpeg` outputs/assets/previews) honor the
     //   upstream/worker lease up to `session_exp` without premature 900s clamping.
-    let (grant_expires_at, ticket_expires_at) = if req.renewal.is_some() {
+    let (grant_expires_at, ticket_claims_exp, minted_expires_at) = if req.renewal.is_some() {
         let grant_exp = req
             .upstream_expires_at
             .map_or(renewable_ttl_exp, |upstream| {
                 upstream.min(renewable_ttl_exp)
             })
             .min(session_exp);
-        (grant_exp, session_exp)
+        let hard_ticket_exp =
+            session_exp.max(now + time::Duration::seconds(MAX_RENEWABLE_TICKET_LEASE_SECS));
+        (grant_exp, hard_ticket_exp, session_exp)
     } else {
         let bound = req
             .upstream_expires_at
             .map_or(session_exp, |upstream| upstream.min(session_exp));
-        (bound, bound)
+        (bound, bound, bound)
     };
-    if grant_expires_at <= now || ticket_expires_at <= now {
+    if grant_expires_at <= now || ticket_claims_exp <= now {
         return Err("upstream stream has already expired".into());
     }
 
@@ -203,7 +209,7 @@ pub(crate) async fn issue_grant(
         gid: grant_id.clone(),
         sid: req.session_id.to_string(),
         k: req.kind,
-        exp: ticket_expires_at.unix_timestamp(),
+        exp: ticket_claims_exp.unix_timestamp(),
         iat: Some(now.unix_timestamp()),
     };
     let ticket = signer
@@ -220,7 +226,7 @@ pub(crate) async fn issue_grant(
     let url = format!("{trimmed_base}/{}/{ticket}", req.kind.path_segment());
     Ok(MintedGrant {
         url,
-        expires_at: ticket_expires_at,
+        expires_at: minted_expires_at,
     })
 }
 

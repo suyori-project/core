@@ -114,10 +114,17 @@ impl DataStore {
     ) -> Result<(), String> {
         match self {
             Self::Postgres(pool) => {
-                let result = sqlx::query(
-                    "UPDATE playback_sessions SET expires_at = GREATEST(expires_at, $4)
-                     WHERE session_id = $1 AND profile_id = $2 AND user_id = $3
-                       AND stopping_until IS NULL AND NOT acquiring AND expires_at > NOW()",
+                sqlx::query(
+                    "UPDATE playback_sessions s
+                     SET expires_at = GREATEST(s.expires_at, $4)
+                     FROM profiles p
+                     WHERE s.session_id = $1
+                       AND s.profile_id = $2
+                       AND p.profile_id = s.profile_id
+                       AND p.user_id = $3
+                       AND s.stopping_until IS NULL
+                       AND NOT s.acquiring
+                       AND s.expires_at > NOW()",
                 )
                 .bind(id.id)
                 .bind(id.profile)
@@ -125,8 +132,7 @@ impl DataStore {
                 .bind(expires)
                 .execute(pool)
                 .await
-                .map_err(|_| "failed extending playback lease".to_owned())?;
-                let _ = result;
+                .map_err(|err| format!("failed extending playback lease: {err}"))?;
                 Ok(())
             }
             #[cfg(test)]

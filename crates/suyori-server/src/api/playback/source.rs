@@ -115,10 +115,12 @@ pub(super) async fn open(
     let route = candidates.releases.get(key).ok_or(())?;
     let plugin = &route.source;
     let (candidate, raw_payload) = super::payload::materialize(state, route).await?;
+    // Store the scrubbed `candidate` returned by `materialize` so private indexer
+    // HTTP `payload_uri` URLs (which may contain passkeys/API keys) never reach source plugins.
     let renewal = source_renewal_recipe(
         plugin,
         Some(route.indexer.as_str()),
-        &route.candidate,
+        &candidate,
         &raw_payload,
         refs.episode.as_ref(),
         !ranking.cached_only,

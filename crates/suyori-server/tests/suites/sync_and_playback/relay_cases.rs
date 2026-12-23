@@ -1132,3 +1132,312 @@ async fn relay_policy_allows_in_cluster_plugin_origin_and_preserves_non_renewabl
     assert!(!ext_dest.allow_private_networks);
     assert!(ext_dest.require_tls);
 }
+
+#[tokio::test]
+async fn renew_relay_grant_scrubs_indexer_payload_uri_and_fails_closed_on_materialize_error() {
+    struct NzbIndexer {
+        fail_fetch: AtomicBool,
+        candidate: ReleaseCandidate,
+    }
+    impl IndexerPluginService for NzbIndexer {
+        async fn get_indexer_capabilities<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _req: ServiceRequest<'_, GetIndexerCapabilitiesRequest>,
+        ) -> ServiceResult<impl Encodable<GetIndexerCapabilitiesResponse> + Send + use<'a>>
+        {
+            Ok(Response::new(GetIndexerCapabilitiesResponse::default()))
+        }
+        async fn search_by_ids<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _req: ServiceRequest<'_, SearchByIdsRequest>,
+        ) -> ServiceResult<impl Encodable<SearchByIdsResponse> + Send + use<'a>> {
+            Ok(Response::new(SearchByIdsResponse {
+                candidates: vec![self.candidate.clone()],
+                ..Default::default()
+            }))
+        }
+        async fn fetch_release_payload<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _req: ServiceRequest<'_, FetchReleasePayloadRequest>,
+        ) -> ServiceResult<impl Encodable<FetchReleasePayloadResponse> + Send + use<'a>> {
+            if self.fail_fetch.load(Ordering::SeqCst) {
+                return Err(ConnectError::unavailable("indexer temporarily offline"));
+            }
+            Ok(Response::new(FetchReleasePayloadResponse {
+                content_type: "application/x-nzb".into(),
+                payload: b"<nzb>verified-bytes</nzb>".to_vec(),
+                ..Default::default()
+            }))
+        }
+    }
+
+    struct InspectingSource {
+        seen_payload_uris: Mutex<Vec<String>>,
+        seen_raw_payloads: Mutex<Vec<Vec<u8>>>,
+    }
+    impl SourcePluginService for InspectingSource {
+        async fn get_source_capabilities<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _req: ServiceRequest<'_, GetSourceCapabilitiesRequest>,
+        ) -> ServiceResult<impl Encodable<GetSourceCapabilitiesResponse> + Send + use<'a>> {
+            Ok(Response::new(GetSourceCapabilitiesResponse::default()))
+        }
+        async fn check_availability<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            req: ServiceRequest<'_, CheckAvailabilityRequest>,
+        ) -> ServiceResult<impl Encodable<CheckAvailabilityResponse> + Send + use<'a>> {
+            let items = req
+                .to_owned_message()
+                .candidates
+                .into_iter()
+                .map(|c| CandidateAvailability {
+                    candidate_id: c.candidate_id,
+                    state: EnumValue::from(AvailabilityState::AVAILABILITY_STATE_INSTANT_CACHED),
+                    ..Default::default()
+                })
+                .collect();
+            Ok(Response::new(CheckAvailabilityResponse {
+                items,
+                ..Default::default()
+            }))
+        }
+        async fn prewarm_candidate<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _req: ServiceRequest<'_, PrewarmCandidateRequest>,
+        ) -> ServiceResult<impl Encodable<PrewarmCandidateResponse> + Send + use<'a>> {
+            Err::<Response<PrewarmCandidateResponse>, _>(ConnectError::unimplemented("unused"))
+        }
+        async fn resolve_stream<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            req: ServiceRequest<'_, ResolveStreamRequest>,
+        ) -> ServiceResult<impl Encodable<ResolveStreamResponse> + Send + use<'a>> {
+            let owned = req.to_owned_message();
+            let cand = owned.candidate.into_option().unwrap();
+            self.seen_payload_uris
+                .lock()
+                .await
+                .push(cand.payload_uri.clone());
+            self.seen_raw_payloads
+                .lock()
+                .await
+                .push(owned.raw_payload.clone());
+            let idx = self.seen_payload_uris.lock().await.len();
+            Ok(Response::new(ResolveStreamResponse {
+                stream: MessageField::some(MediaStreamDescriptor {
+                    session_id: format!("nzb-src-{idx}"),
+                    delivery_mode: EnumValue::from(ProtoDeliveryMode::DELIVERY_MODE_DIRECT_STREAM),
+                    stream_url: format!("https://cdn.example.invalid/nzb-{idx}.mp4"),
+                    container: "mp4".into(),
+                    video_codec: "h264".into(),
+                    audio_codec: "aac".into(),
+                    hdr_profile: EnumValue::from(HdrProfile::HDR_PROFILE_SDR),
+                    height: 1080,
+                    size_bytes: 1_000_000,
+                    supports_byte_range: true,
+                    expires_at: MessageField::some(Timestamp {
+                        seconds: OffsetDateTime::now_utc().unix_timestamp() + 300,
+                        nanos: 0,
+                        ..Default::default()
+                    }),
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        }
+        async fn release_source_session<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _req: ServiceRequest<'_, ReleaseSourceSessionRequest>,
+        ) -> ServiceResult<impl Encodable<ReleaseSourceSessionResponse> + Send + use<'a>> {
+            Ok(Response::new(ReleaseSourceSessionResponse::default()))
+        }
+    }
+
+    let secret_payload_uri = "https://private-indexer.example.invalid/dl/42?apikey=SUPER_SECRET";
+    let candidate = ReleaseCandidate {
+        candidate_id: "cand-nzb-1".into(),
+        title: "[Group] Show - 01 [1080p][H264][AAC].mp4".into(),
+        protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB),
+        indexer_name: "nzb_indexer".into(),
+        payload_uri: secret_payload_uri.into(),
+        size_bytes: 1_000_000,
+        ..Default::default()
+    };
+    let indexer = Arc::new(NzbIndexer {
+        fail_fetch: AtomicBool::new(false),
+        candidate: candidate.clone(),
+    });
+    let source = Arc::new(InspectingSource {
+        seen_payload_uris: Mutex::new(Vec::new()),
+        seen_raw_payloads: Mutex::new(Vec::new()),
+    });
+
+    let router = PluginServiceExt::register(Arc::new(MockAuthPlugin), Router::new());
+    let router = IdentityPluginServiceExt::register(Arc::new(MockAuthPlugin), router);
+    let router = IndexerPluginServiceExt::register(indexer.clone(), router);
+    let router = SourcePluginServiceExt::register(source.clone(), router);
+    let (addr, tx, task) = spawn_router(router).await;
+
+    let plugins_yaml = format!(
+        r#"  - id: mock_identity
+    endpoint: "http://{addr}"
+    categories: ["identity"]
+  - id: indexer_nzb
+    endpoint: "http://{addr}"
+    categories: ["indexer"]
+  - id: source_nzb
+    endpoint: "http://{addr}"
+    categories: ["source"]"#
+    );
+    let extra_yaml = r#"ranking_profiles:
+  default:
+    cached_only: true
+    allowed_protocols: [usenet_nzb]
+"#;
+    let cfg = build_relay_test_config(&plugins_yaml, extra_yaml, true);
+    let state =
+        CoreState::new_in_memory(cfg, LoadedPresentation::default(), CoreSecrets::default())
+            .unwrap();
+    let media_id = Uuid::now_v7();
+    state
+        .upsert_canonical_media(seed_media(media_id), Vec::new())
+        .await
+        .unwrap();
+
+    let pub_t = ServiceTransport::new(ConnectRpcService::new(build_public_router(state.clone())));
+    let relay_t = ServiceTransport::new(ConnectRpcService::new(build_relay_control_router(
+        state.clone(),
+    )));
+    let base_uri: Uri = "http://localhost".parse().unwrap();
+    let (owner_cfg, profile_id) = login_owner(&pub_t, &base_uri).await;
+
+    // 1. Direct ResolvePlayback -> RenewRelayGrant: scrubbed candidate & valid payload bytes reach source.
+    let resolved = PlaybackServiceClient::new(pub_t, owner_cfg)
+        .resolve_playback(ResolvePlaybackRequest {
+            profile_id: profile_id.to_string(),
+            canonical_media_id: media_id.to_string(),
+            client: MessageField::some(ClientCapabilities {
+                direct_containers: vec!["mp4".into()],
+                video_codecs: vec!["h264".into()],
+                audio_codecs: vec!["aac".into()],
+                max_height: 1080,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await
+        .expect("ResolvePlayback succeeds")
+        .into_view()
+        .to_owned_message();
+    let stream = resolved.primary_stream.into_option().unwrap();
+    let ticket = stream
+        .stream_url
+        .strip_prefix("https://watch.example.test/media/streams/")
+        .unwrap()
+        .to_owned();
+    let signer = state.relay_signer.as_ref().unwrap();
+    let claims = signer.verify(&ticket, None, false).unwrap();
+    // Verify renewable ticket hard ceiling is ~24h (so >4h progress-extended sessions stay valid).
+    assert!(claims.exp >= OffsetDateTime::now_utc().unix_timestamp() + 23 * 3600);
+
+    let relay = RelayControlServiceClient::new(
+        relay_t,
+        ClientConfig::new(base_uri).with_protocol(Protocol::Connect),
+    );
+    let grant = relay
+        .resolve_relay_grant(ResolveRelayGrantRequest {
+            ticket: ticket.clone(),
+            expected_kind: EnumValue::from(RelayGrantKind::RELAY_GRANT_KIND_STREAM),
+            relay_instance_id: "relay-1".into(),
+            ..Default::default()
+        })
+        .await
+        .unwrap()
+        .into_view()
+        .to_owned_message()
+        .grant
+        .into_option()
+        .unwrap();
+
+    relay
+        .renew_relay_grant(RenewRelayGrantRequest {
+            ticket: ticket.clone(),
+            grant_id: grant.grant_id.clone(),
+            current_revision: 1,
+            reason: EnumValue::from(RelayRenewalReason::RELAY_RENEWAL_REASON_UPSTREAM_REJECTED),
+            upstream_status_code: Some(403),
+            relay_instance_id: "relay-1".into(),
+            ..Default::default()
+        })
+        .await
+        .expect("RenewRelayGrant succeeds");
+    {
+        let uris = source.seen_payload_uris.lock().await;
+        let payloads = source.seen_raw_payloads.lock().await;
+        assert_eq!(uris.as_slice(), &["", ""]);
+        assert_eq!(payloads.len(), 2);
+        assert_eq!(payloads[1], b"<nzb>verified-bytes</nzb>");
+    }
+
+    // 2. Async acquisition recipe (empty raw_payload + payload_uri): when indexer re-materialization
+    // fails, RenewRelayGrant MUST fail closed (Unavailable) and NEVER forward raw payload_uri!
+    indexer.fail_fetch.store(true, Ordering::SeqCst);
+    let session_uuid = Uuid::parse_str(&stream.session_id).unwrap();
+    let fail_recipe = crate::relay::source_renewal_recipe(
+        "source_nzb",
+        Some("indexer_nzb"),
+        &candidate,
+        &[],
+        None,
+        true,
+    );
+    let acq_minted = crate::relay::issue_grant(
+        &state,
+        crate::relay::GrantRequest {
+            session_id: session_uuid,
+            kind: crate::relay::TicketKind::Stream,
+            audience: crate::relay::GrantAudience::Public,
+            upstream_url: "https://cdn.example.invalid/acq-1.mp4".into(),
+            upstream_headers: Default::default(),
+            content_type: Some("video/mp4".into()),
+            content_length: Some(1_000_000),
+            supports_byte_range: true,
+            upstream_expires_at: Some(OffsetDateTime::now_utc() + time::Duration::seconds(300)),
+            session_expires_at: None,
+            allow_private_upstream: false,
+            renewal: fail_recipe,
+        },
+    )
+    .await
+    .unwrap();
+    let acq_ticket = acq_minted
+        .url
+        .strip_prefix("https://watch.example.test/media/streams/")
+        .unwrap()
+        .to_owned();
+    let acq_err = relay
+        .renew_relay_grant(RenewRelayGrantRequest {
+            ticket: acq_ticket,
+            grant_id: String::new(),
+            current_revision: 1,
+            reason: EnumValue::from(RelayRenewalReason::RELAY_RENEWAL_REASON_UPSTREAM_REJECTED),
+            upstream_status_code: Some(403),
+            relay_instance_id: "relay-1".into(),
+            ..Default::default()
+        })
+        .await
+        .expect_err("failed payload re-materialization must fail closed");
+    assert_eq!(acq_err.code, ErrorCode::Unavailable);
+    // Source plugin MUST NOT have been called with the un-scrubbed payload_uri!
+    assert_eq!(source.seen_payload_uris.lock().await.len(), 2);
+
+    let _ = tx.send(());
+    let _ = task.await;
+}
