@@ -348,7 +348,7 @@ delivery_policies:
     let ops_t = ServiceTransport::new(ConnectRpcService::new(build_ops_router(state.clone())));
 
     let auth = AuthServiceClient::new(pub_t.clone(), anon_cfg);
-    let (owner_tok, _, owner_uid_str) = login_user(&auth, "code-alice").await?;
+    let (owner_tok, _, owner_uid_str) = login_user(&auth, "code-synthetic").await?;
     let owner_uid = Uuid::parse_str(&owner_uid_str)?;
     let owner_cfg = bearer_cfg(&base_uri, &owner_tok)?;
 
@@ -650,6 +650,50 @@ delivery_policies:
         assert!(!reqs[0].file_hashes.contains_key("unused_hash"));
         assert_eq!(reqs[0].file_hash, "deadbeefcafebabe");
     }
+
+    // Clean up all rows created by this test so shared PostgreSQL fixtures remain pristine.
+    let rec_show_id = state
+        .store
+        .find_media_by_external_id("beta_id", MediaDomain::Show, "701")
+        .await?;
+    let mut media_to_delete = vec![show_id, competing_media];
+    if let Some(rec_id) = rec_show_id {
+        media_to_delete.push(rec_id);
+    }
+    let _ = sqlx::query("DELETE FROM playback_sessions WHERE profile_id=$1")
+        .bind(profile_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM playback_traces WHERE profile_id=$1")
+        .bind(profile_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM discovery_snapshots WHERE profile_id=$1")
+        .bind(profile_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM infra_outbox WHERE topic='library_sync:acme_tracker'")
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM infra_cache WHERE cache_key LIKE 'rec-caps:v1:gamma_rec:%'")
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM canonical_media WHERE canonical_id = ANY($1)")
+        .bind(&media_to_delete)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM profiles WHERE profile_id=$1")
+        .bind(profile_id)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM user_sessions WHERE user_id=$1")
+        .bind(owner_uid)
+        .execute(&pool)
+        .await;
+    let _ = sqlx::query("DELETE FROM users WHERE user_id=$1")
+        .bind(owner_uid)
+        .execute(&pool)
+        .await;
 
     for tx in stops {
         let _ = tx.send(());
