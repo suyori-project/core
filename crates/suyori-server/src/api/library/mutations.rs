@@ -3,11 +3,23 @@
 use std::collections::HashSet;
 
 use super::*;
-use crate::api::conversions::proto_ts_to_offset;
+use crate::api::conversions::{attach_entry_progress, proto_ts_to_offset};
 use crate::store::{
     WatchedEpisodeRecord,
     library_write::{Clears, LibraryEdit},
 };
+
+const VALID_UPDATE_MASK_PATHS: &[&str] = &[
+    "status",
+    "progress_count",
+    "rewatch_count",
+    "score_normalized",
+    "notes",
+    "is_private",
+    "custom_lists",
+    "started_at",
+    "completed_at",
+];
 
 impl LibraryServiceImpl {
     pub(super) async fn update_library_entry_impl<'a>(
@@ -43,12 +55,16 @@ impl LibraryServiceImpl {
                 .current
                 .as_ref()
                 .ok_or_else(|| ConnectError::not_found("library entry was removed"))?;
+            let progress = self
+                .state
+                .store
+                .load_entry_progress(profile.profile_id, media_id)
+                .await
+                .map_err(|_| ConnectError::internal("progress lookup failed"))?;
+            let mut proto = library_entry_to_proto(profile.profile_id, &media, current);
+            attach_entry_progress(&mut proto, Some(&progress));
             return Ok(Response::new(UpdateLibraryEntryResponse {
-                entry: MessageField::some(library_entry_to_proto(
-                    profile.profile_id,
-                    &media,
-                    current,
-                )),
+                entry: MessageField::some(proto),
                 ..Default::default()
             }));
         }
@@ -72,11 +88,20 @@ impl LibraryServiceImpl {
             .as_option()
             .map(|m| m.paths.iter().cloned().collect())
             .unwrap_or_default();
+        for path in &mask_paths {
+            if !VALID_UPDATE_MASK_PATHS.contains(&path.as_str()) {
+                return Err(ConnectError::invalid_argument(format!(
+                    "unknown update_mask path: {path}"
+                )));
+            }
+        }
         let use_mask = !mask_paths.is_empty();
 
         let mut clear_score = false;
         let mut clear_notes = false;
         let mut clear_custom_lists = false;
+        let mut clear_started_at = false;
+        let mut clear_completed_at = false;
 
         if (!use_mask || mask_paths.contains("status"))
             && let Some(raw_st) = req.status
@@ -138,6 +163,7 @@ impl LibraryServiceImpl {
                 entry.started_at = proto_ts_to_offset(ts);
             } else if use_mask {
                 entry.started_at = None;
+                clear_started_at = true;
             }
         }
         if !use_mask || mask_paths.contains("completed_at") {
@@ -145,6 +171,7 @@ impl LibraryServiceImpl {
                 entry.completed_at = proto_ts_to_offset(ts);
             } else if use_mask {
                 entry.completed_at = None;
+                clear_completed_at = true;
             }
         }
 
@@ -156,13 +183,24 @@ impl LibraryServiceImpl {
                 score: clear_score,
                 notes: clear_notes,
                 custom_lists: clear_custom_lists,
+                started_at: clear_started_at,
+                completed_at: clear_completed_at,
             }),
         )
         .await
         .map_err(|_| ConnectError::internal("library update failed"))?;
 
+        let progress = self
+            .state
+            .store
+            .load_entry_progress(profile.profile_id, media_id)
+            .await
+            .map_err(|_| ConnectError::internal("progress lookup failed"))?;
+        let mut proto = library_entry_to_proto(profile.profile_id, &media, &entry);
+        attach_entry_progress(&mut proto, Some(&progress));
+
         Ok(Response::new(UpdateLibraryEntryResponse {
-            entry: MessageField::some(library_entry_to_proto(profile.profile_id, &media, &entry)),
+            entry: MessageField::some(proto),
             ..Default::default()
         }))
     }
@@ -271,12 +309,16 @@ impl LibraryServiceImpl {
                 .current
                 .as_ref()
                 .ok_or_else(|| ConnectError::not_found("library entry was removed"))?;
+            let progress = self
+                .state
+                .store
+                .load_entry_progress(profile.profile_id, media_id)
+                .await
+                .map_err(|_| ConnectError::internal("progress lookup failed"))?;
+            let mut proto = library_entry_to_proto(profile.profile_id, &media, current);
+            attach_entry_progress(&mut proto, Some(&progress));
             return Ok(Response::new(MarkEpisodeWatchedResponse {
-                entry: MessageField::some(library_entry_to_proto(
-                    profile.profile_id,
-                    &media,
-                    current,
-                )),
+                entry: MessageField::some(proto),
                 ..Default::default()
             }));
         }
@@ -327,8 +369,17 @@ impl LibraryServiceImpl {
             .await
             .map_err(|_| ConnectError::internal("library update failed"))?;
 
+        let progress = self
+            .state
+            .store
+            .load_entry_progress(profile.profile_id, media_id)
+            .await
+            .map_err(|_| ConnectError::internal("progress lookup failed"))?;
+        let mut proto = library_entry_to_proto(profile.profile_id, &media, &entry);
+        attach_entry_progress(&mut proto, Some(&progress));
+
         Ok(Response::new(MarkEpisodeWatchedResponse {
-            entry: MessageField::some(library_entry_to_proto(profile.profile_id, &media, &entry)),
+            entry: MessageField::some(proto),
             ..Default::default()
         }))
     }

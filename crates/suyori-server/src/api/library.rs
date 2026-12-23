@@ -26,8 +26,8 @@ use crate::registry::chrono_to_proto_ts;
 use crate::state::CoreState;
 
 use super::conversions::{
-    conflict_to_proto, library_entry_to_proto, media_to_proto, proto_domain_to_domain,
-    proto_watch_status_to_domain,
+    attach_entry_progress, conflict_to_proto, library_entry_to_proto, media_to_proto,
+    proto_domain_to_domain, proto_watch_status_to_domain,
 };
 use super::sync_runtime::sync_profile_trackers;
 
@@ -69,7 +69,15 @@ impl LibraryService for LibraryServiceImpl {
                     .await
                     .map_err(|err| ConnectError::internal(format!("get_media failed: {err}")))?
                     .ok_or_else(|| ConnectError::not_found("canonical media not found"))?;
-                MessageField::some(library_entry_to_proto(profile.profile_id, &media, &e))
+                let progress = self
+                    .state
+                    .store
+                    .load_entry_progress(profile.profile_id, media_id)
+                    .await
+                    .map_err(|_| ConnectError::internal("progress lookup failed"))?;
+                let mut item = library_entry_to_proto(profile.profile_id, &media, &e);
+                attach_entry_progress(&mut item, Some(&progress));
+                MessageField::some(item)
             }
             None => MessageField::none(),
         };
@@ -126,10 +134,18 @@ impl LibraryService for LibraryServiceImpl {
         } else {
             String::new()
         };
+        let media_ids: Vec<Uuid> = rows.iter().map(|(m, _)| m.canonical_id).collect();
+        let progress_map = self
+            .state
+            .store
+            .load_entry_progress_batch(profile.profile_id, &media_ids)
+            .await
+            .map_err(|_| ConnectError::internal("cannot load playback progress"))?;
         let mut entries = Vec::with_capacity(rows.len());
         let mut media = Vec::new();
         for (title, entry) in rows {
-            let item = library_entry_to_proto(profile.profile_id, &title, &entry);
+            let mut item = library_entry_to_proto(profile.profile_id, &title, &entry);
+            attach_entry_progress(&mut item, progress_map.get(&title.canonical_id));
             if req.include_media {
                 let mut details = media_to_proto(&title, profile.profile_id, None);
                 details.profile_entry = MessageField::some(item.clone());
@@ -252,10 +268,22 @@ impl LibraryService for LibraryServiceImpl {
             .await
             .map_err(|_| ConnectError::internal("could not resolve conflict"))?
             .ok_or_else(|| ConnectError::not_found("open sync conflict not found"))?;
+        let entry = match resolved {
+            Some(e) => {
+                let progress = self
+                    .state
+                    .store
+                    .load_entry_progress(profile.profile_id, media.canonical_id)
+                    .await
+                    .map_err(|_| ConnectError::internal("progress lookup failed"))?;
+                let mut item = library_entry_to_proto(profile.profile_id, &media, &e);
+                attach_entry_progress(&mut item, Some(&progress));
+                MessageField::some(item)
+            }
+            None => MessageField::none(),
+        };
         Ok(Response::new(ResolveSyncConflictResponse {
-            entry: resolved
-                .map(|e| library_entry_to_proto(profile.profile_id, &media, &e))
-                .into(),
+            entry,
             ..Default::default()
         }))
     }

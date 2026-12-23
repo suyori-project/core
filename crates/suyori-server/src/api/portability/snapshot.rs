@@ -26,7 +26,10 @@ const PREFS:&str = "SELECT profile_id,
     COALESCE(playback_prefs_json->'preferred_subtitle_languages','[]'::jsonb) preferred_subtitle_languages,
     COALESCE(playback_prefs_json->'auto_skip_intro','false'::jsonb) auto_skip_intro,
     COALESCE(playback_prefs_json->'auto_skip_outro','false'::jsonb) auto_skip_outro,
-    COALESCE(playback_prefs_json->'prefer_original_audio','false'::jsonb) prefer_original_audio
+    COALESCE(playback_prefs_json->'prefer_original_audio','false'::jsonb) prefer_original_audio,
+    CASE WHEN playback_prefs_json->>'stream_selection_mode' IN ('auto_best','always_choose')
+         THEN playback_prefs_json->>'stream_selection_mode'
+         ELSE 'auto_best' END stream_selection_mode
     FROM owned";
 
 const MEDIA:&str = "WITH used AS (

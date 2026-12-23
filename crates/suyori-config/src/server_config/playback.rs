@@ -137,6 +137,9 @@ pub struct DeliveryPolicyConfig {
     /// Maximum concurrent transform sessions allowed under this policy.
     #[serde(default = "default_max_transforms")]
     pub max_concurrent_transforms: u32,
+    /// Optional upper bound in kilobits per second for video transcoding.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub max_video_bitrate_kbps: Option<u32>,
 }
 
 impl Default for DeliveryPolicyConfig {
@@ -152,6 +155,7 @@ impl Default for DeliveryPolicyConfig {
             preserve_hdr_metadata: true,
             preferred_hw_accel: vec!["none".into()],
             max_concurrent_transforms: default_max_transforms(),
+            max_video_bitrate_kbps: None,
         }
     }
 }

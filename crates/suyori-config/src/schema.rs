@@ -18,6 +18,8 @@ pub const SHELF_BUNDLE_SCHEMA_JSON: &str = include_str!("../schemas/v1/shelf-bun
 /// Raw `export-manifest.schema.json` (v1).
 pub const EXPORT_MANIFEST_SCHEMA_JSON: &str =
     include_str!("../schemas/v1/export-manifest.schema.json");
+/// Raw `export-record.schema.json` (v1).
+pub const EXPORT_RECORD_SCHEMA_JSON: &str = include_str!("../schemas/v1/export-record.schema.json");
 
 /// Validate a parsed JSON value against an embedded Draft 2020-12 schema string.
 pub fn validate_against_schema(
@@ -26,8 +28,10 @@ pub fn validate_against_schema(
     instance: &Value,
 ) -> Result<(), ConfigError> {
     let schema_val: Value = serde_json::from_str(schema_json)?;
-    let validator =
-        jsonschema::validator_for(&schema_val).map_err(|err| ConfigError::SchemaValidation {
+    let validator = jsonschema::draft202012::options()
+        .should_validate_formats(true)
+        .build(&schema_val)
+        .map_err(|err| ConfigError::SchemaValidation {
             schema: schema_name.to_owned(),
             errors: vec![format!("failed to compile schema at {}", err.schema_path())],
         })?;

@@ -27,6 +27,7 @@ use suyori_contracts::suyori::api::v1::{
 };
 use tower_http::cors::{AllowOrigin, CorsLayer};
 
+use crate::auth_ctx::require_ops_http_read;
 use crate::ops::build_ops_router;
 use crate::state::CoreState;
 
@@ -102,7 +103,9 @@ async fn readyz_handler(State(state): State<Arc<CoreState>>) -> impl IntoRespons
 
 async fn metrics_handler(
     State(state): State<Arc<CoreState>>,
+    headers: http::HeaderMap,
 ) -> Result<impl IntoResponse, StatusCode> {
+    require_ops_http_read(&state, &headers).await?;
     let (pending, failed) = state
         .outbox
         .counts(None)

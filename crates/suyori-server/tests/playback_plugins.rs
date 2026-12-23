@@ -108,7 +108,7 @@ impl IndexerPluginService for Catalog {
         _: RequestContext,
         req: ServiceRequest<'_, SearchByIdsRequest>,
     ) -> ServiceResult<impl Encodable<SearchByIdsResponse> + Send + use<'a>> {
-        let n = req.to_owned_message().episode.episode_number;
+        let n = req.to_owned_message().episode.episode_number.unwrap_or(0);
         if self.dir.join("parallel").exists() {
             return Ok(Response::new(discovery::search(self).await));
         }
@@ -198,7 +198,7 @@ impl SourcePluginService for Catalog {
         request: ServiceRequest<'_, CheckAvailabilityRequest>,
     ) -> ServiceResult<impl Encodable<CheckAvailabilityResponse> + Send + use<'a>> {
         let req = request.to_owned_message();
-        let n = req.episode.episode_number;
+        let n = req.episode.episode_number.unwrap_or(0);
         if self.dir.join("parallel").exists() {
             return Ok(Response::new(discovery::availability(self, req).await?));
         }
@@ -306,7 +306,8 @@ impl SourcePluginService for Catalog {
         }
         self.log(&format!(
             "hint {} {}",
-            req.episode.episode_number, req.allow_uncached
+            req.episode.episode_number.unwrap_or(0),
+            req.allow_uncached
         ));
         while self.dir.join("hold").exists() {
             tokio::time::sleep(Duration::from_millis(25)).await;

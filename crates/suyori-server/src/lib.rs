@@ -49,3 +49,6 @@ mod integration;
 #[cfg(test)]
 #[path = "../tests/suites/sync_and_playback.rs"]
 mod sync_and_playback;
+#[cfg(test)]
+#[path = "../tests/suites/v1_contract_freeze.rs"]
+mod v1_contract_freeze;

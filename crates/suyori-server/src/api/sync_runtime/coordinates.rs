@@ -46,7 +46,7 @@ pub(super) async fn outgoing(
             let mapped = numbering
                 .from_canonical(&key, canonical)
                 .ok_or("cannot map watched episode")?;
-            row.episode_number = mapped.number;
+            row.episode_number = Some(mapped.number);
             row.season_number = mapped.season;
             if media.domain == MediaDomain::Anime {
                 row.absolute_number = Some(mapped.number);
@@ -78,8 +78,11 @@ pub(super) async fn incoming(
     let mut watched = Vec::new();
     let mut seen = HashSet::new();
     for raw in &remote.watched_episodes {
+        let Some(number) = raw.episode_number else {
+            continue;
+        };
         let mut at = Coordinate {
-            number: raw.episode_number,
+            number,
             season: raw.season_number,
         };
         let kind = match raw.kind.as_known() {
@@ -96,8 +99,7 @@ pub(super) async fn incoming(
             Some(Kind::EPISODE_KIND_SPECIAL) => EpisodeKind::Special,
             _ => continue,
         };
-        if at.number == 0
-            || at.number > i32::MAX as u32
+        if at.number > i32::MAX as u32
             || at.season.is_some_and(|s| s > i32::MAX as u32)
             || (domain == MediaDomain::Show && at.season.is_none())
             || !seen.insert((kind, at))

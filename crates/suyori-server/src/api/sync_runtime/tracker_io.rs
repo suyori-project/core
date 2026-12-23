@@ -78,6 +78,8 @@ pub(super) fn validate_entry(rem: &RemoteLibraryEntry) -> Result<(), String> {
             .is_some_and(|v| v > 100 || rem.clear_score && v != 0)
         || (rem.clear_notes && !rem.notes.is_empty())
         || (rem.clear_custom_lists && !rem.custom_lists.is_empty())
+        || (rem.clear_started_at && rem.started_at.is_set())
+        || (rem.clear_completed_at && rem.completed_at.is_set())
         || (proto_watch_status_to_domain(rem.status).is_none()
             && rem.score_normalized.is_none()
             && !rem.clear_score)
@@ -129,16 +131,22 @@ pub(super) fn remote_entry_to_state(
             previous.map_or(0, |p| p.rewatch_count)
         },
         score_normalized: score,
-        started_at: rem
-            .started_at
-            .as_option()
-            .and_then(proto_ts_to_offset)
-            .or_else(|| previous.and_then(|p| p.started_at)),
-        completed_at: rem
-            .completed_at
-            .as_option()
-            .and_then(proto_ts_to_offset)
-            .or_else(|| previous.and_then(|p| p.completed_at)),
+        started_at: if rem.clear_started_at {
+            None
+        } else {
+            rem.started_at
+                .as_option()
+                .and_then(proto_ts_to_offset)
+                .or_else(|| previous.and_then(|p| p.started_at))
+        },
+        completed_at: if rem.clear_completed_at {
+            None
+        } else {
+            rem.completed_at
+                .as_option()
+                .and_then(proto_ts_to_offset)
+                .or_else(|| previous.and_then(|p| p.completed_at))
+        },
         notes: if !rem.notes.is_empty() || rem.clear_notes {
             rem.notes.clone()
         } else {
@@ -240,5 +248,73 @@ pub(super) fn tracker_capabilities(caps_proto: &LibraryCapabilities) -> TrackerC
         supports_private_flag: caps_proto.supports_private_flag,
         score_max: caps_proto.score_max,
         score_step: caps_proto.score_step,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use suyori_contracts::suyori::common::v1::WatchStatus as ProtoWatchStatus;
+
+    #[test]
+    fn remote_clear_date_flags_clear_started_and_completed_at() {
+        let now = OffsetDateTime::now_utc();
+        let prev = LibraryEntryState {
+            status: WatchStatus::Completed,
+            progress_count: 12,
+            rewatch_count: 0,
+            score_normalized: Some(90),
+            started_at: Some(now),
+            completed_at: Some(now),
+            notes: "great".into(),
+            is_private: false,
+            custom_lists: vec!["fav".into()],
+            updated_at: now,
+        };
+        let caps = TrackerCapabilities {
+            supported_domains: std::collections::BTreeSet::new(),
+            supported_statuses: std::collections::BTreeSet::new(),
+            supports_pull: true,
+            supports_push: true,
+            supports_rewatch_count: true,
+            supports_notes: true,
+            supports_custom_lists: true,
+            supports_private_flag: true,
+            score_max: 100,
+            score_step: 1.0,
+        };
+
+        // Omitting timestamps without clear flags preserves prior local dates.
+        let preserve = RemoteLibraryEntry {
+            status: ProtoWatchStatus::WATCH_STATUS_COMPLETED.into(),
+            progress_count: 12,
+            ..Default::default()
+        };
+        assert!(validate_entry(&preserve).is_ok());
+        let kept = remote_entry_to_state(&preserve, Some(&prev), &caps, now).unwrap();
+        assert_eq!(kept.started_at, Some(now));
+        assert_eq!(kept.completed_at, Some(now));
+
+        // Explicit clear flags clear started_at and completed_at.
+        let clear = RemoteLibraryEntry {
+            status: ProtoWatchStatus::WATCH_STATUS_WATCHING.into(),
+            progress_count: 6,
+            clear_started_at: true,
+            clear_completed_at: true,
+            ..Default::default()
+        };
+        assert!(validate_entry(&clear).is_ok());
+        let cleared = remote_entry_to_state(&clear, Some(&prev), &caps, now).unwrap();
+        assert_eq!(cleared.started_at, None);
+        assert_eq!(cleared.completed_at, None);
+
+        // Contradictory clear flag + timestamp is rejected.
+        let bad = RemoteLibraryEntry {
+            status: ProtoWatchStatus::WATCH_STATUS_WATCHING.into(),
+            started_at: MessageField::some(chrono_to_proto_ts(now)),
+            clear_started_at: true,
+            ..Default::default()
+        };
+        assert!(validate_entry(&bad).is_err());
     }
 }

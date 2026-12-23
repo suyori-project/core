@@ -124,6 +124,8 @@ impl CoreState {
                 "score_normalized" => clears.score |= entry.score_normalized.is_none(),
                 "notes" => clears.notes |= entry.notes.is_empty(),
                 "custom_lists" => clears.custom_lists |= entry.custom_lists.is_empty(),
+                "started_at" => clears.started_at |= entry.started_at.is_none(),
+                "completed_at" => clears.completed_at |= entry.completed_at.is_none(),
                 _ => {}
             }
         }

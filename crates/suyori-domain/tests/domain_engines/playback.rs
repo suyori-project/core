@@ -31,6 +31,7 @@ fn playback_guardrails_and_delivery_negotiation_cascade_transparently() {
         preserve_hdr_metadata: true,
         preferred_hw_accel: vec!["vaapi".into()],
         max_concurrent_transforms: 2,
+        ..Default::default()
     };
     let browser_client = ClientProfile {
         direct_containers: vec!["mp4".into(), "webm".into()],

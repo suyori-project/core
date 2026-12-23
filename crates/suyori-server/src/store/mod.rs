@@ -12,6 +12,7 @@ pub mod oauth_state_pg;
 pub(crate) mod playback_pg;
 pub(crate) mod presence_pg;
 pub mod profiles_pg;
+pub(crate) mod progress_pg;
 pub(crate) mod reconcile_pg;
 mod rooms_pg;
 mod rotation;
@@ -43,6 +44,7 @@ use tokio::sync::RwLock;
 use uuid::Uuid;
 
 pub use crypto::{SecretCipher, constant_time_eq, generate_random_token, hash_token};
+pub use progress_pg::{EntryPlaybackProgress, PlaybackResumeRecord};
 
 /// Persistent authenticated user identity record.
 #[derive(Debug, Clone)]
@@ -289,6 +291,8 @@ pub struct RuntimeStore {
     pub(crate) metadata: HashMap<Uuid, media_pg::MetadataRecord>,
     /// Watched episodes keyed by `(profile_id, canonical_episode_id)`.
     pub watched_episodes: HashMap<(Uuid, Uuid), WatchedEpisodeRecord>,
+    /// Title-level playback progress keyed by `(profile_id, canonical_media_id)`.
+    pub playback_progress: HashMap<(Uuid, Uuid), PlaybackResumeRecord>,
     /// Users keyed by `user_id`.
     pub users: BTreeMap<Uuid, UserRecord>,
     /// Sessions keyed by `session_id`.

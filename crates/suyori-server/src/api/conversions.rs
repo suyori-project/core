@@ -11,9 +11,9 @@ use std::collections::BTreeSet;
 use suyori_contracts::buffa::{EnumValue, MessageField};
 use suyori_contracts::buffa_types::google::protobuf::Timestamp;
 use suyori_contracts::suyori::api::v1::{
-    LibraryEntry as ProtoLibraryEntry, PlaybackPreferences, Profile as ProtoProfile,
-    StreamSelectionMode, SyncConflict as ProtoSyncConflict, TrackerLinkSummary, UserAccount,
-    WatchTogetherRoom as ProtoWatchTogetherRoom,
+    LibraryEntry as ProtoLibraryEntry, PlaybackPreferences, PlaybackResumeState,
+    Profile as ProtoProfile, StreamSelectionMode, SyncConflict as ProtoSyncConflict,
+    TrackerLinkSummary, UserAccount, WatchTogetherRoom as ProtoWatchTogetherRoom,
 };
 use suyori_contracts::suyori::common::v1::{
     CanonicalRef, EpisodeKind as ProtoEpisodeKind, EpisodeRef, FallbackDecision, FallbackTrace,
@@ -29,7 +29,9 @@ use uuid::Uuid;
 use crate::ops::{to_proto_delivery_mode, to_proto_domain};
 use crate::registry::chrono_to_proto_ts;
 use crate::state::CoreState;
-use crate::store::{OpenSyncConflict, ProfileRecord, StreamSelection};
+use crate::store::{
+    EntryPlaybackProgress, OpenSyncConflict, PlaybackResumeRecord, ProfileRecord, StreamSelection,
+};
 
 pub(crate) fn user_to_proto(
     state: &CoreState,
@@ -165,6 +167,36 @@ pub(crate) fn library_entry_to_proto(
         custom_lists: entry.custom_lists.clone(),
         ..Default::default()
     }
+}
+
+pub(crate) fn resume_to_proto(rec: &PlaybackResumeRecord) -> PlaybackResumeState {
+    PlaybackResumeState {
+        canonical_episode_id: rec.canonical_episode_id.map(|id| id.to_string()),
+        position_seconds: rec.position_seconds,
+        duration_seconds: rec.duration_seconds,
+        updated_at: MessageField::some(chrono_to_proto_ts(rec.updated_at)),
+        ..Default::default()
+    }
+}
+
+pub(crate) fn attach_entry_progress(
+    entry: &mut ProtoLibraryEntry,
+    progress: Option<&EntryPlaybackProgress>,
+) {
+    let Some(progress) = progress else {
+        return;
+    };
+    entry.watched_episode_ids = progress
+        .watched_episode_ids
+        .iter()
+        .map(Uuid::to_string)
+        .collect();
+    entry.resume = progress
+        .resume
+        .as_ref()
+        .map(resume_to_proto)
+        .map(MessageField::some)
+        .unwrap_or_default();
 }
 
 pub(crate) fn conflict_to_proto(c: &OpenSyncConflict, domain: MediaDomain) -> ProtoSyncConflict {

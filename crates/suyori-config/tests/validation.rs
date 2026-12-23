@@ -292,3 +292,55 @@ fn typed_conversion_errors_never_retain_untrusted_values() {
     assert!(!format!("{error:?}").contains(marker));
     assert!(std::error::Error::source(&error).is_none());
 }
+
+#[test]
+fn format_validation_and_v1_schema_tightening_are_enforced() {
+    let valid_uris = format!(
+        "{SAMPLE_CONFIG}
+server_override_unused: ignored
+"
+    );
+    let _ = valid_uris;
+    let with_uris = SAMPLE_CONFIG.replace(
+        "  ha_mode: true",
+        "  ha_mode: true\n  ops_auth_required: true\n  otel_endpoint: \"https://otel.example.org/v1/traces\"\n  cors_allowed_origins: [\"https://watch.example.org\"]",
+    );
+    let eff = ServerConfig::from_yaml_str(&with_uris).expect("valid URIs and ops_auth_required");
+    assert!(eff.config.server.ops_auth_required);
+
+    let with_bitrate = format!(
+        "{SAMPLE_CONFIG}
+delivery_policies:
+  transcode_cap:
+    allow_video_transcode: true
+    max_video_bitrate_kbps: 15000
+"
+    );
+    let eff_cap = ServerConfig::from_yaml_str(&with_bitrate).expect("valid max_video_bitrate_kbps");
+    assert_eq!(
+        eff_cap.config.delivery_policies["transcode_cap"].max_video_bitrate_kbps,
+        Some(15000)
+    );
+
+    for bad in [
+        SAMPLE_CONFIG.replace(
+            "  ha_mode: true",
+            "  ha_mode: true\n  otel_endpoint: \"not a valid uri\"",
+        ),
+        SAMPLE_CONFIG.replace(
+            "  ha_mode: true",
+            "  ha_mode: true\n  cors_allowed_origins: [\"not-a-uri\"]",
+        ),
+        format!("{SAMPLE_CONFIG}\nranking_profiles:\n  \"Bad Name\": {{}}"),
+        format!("{SAMPLE_CONFIG}\ndelivery_policies:\n  \"Bad Policy\": {{}}"),
+        format!("{SAMPLE_CONFIG}\ndelivery_policies:\n  cap:\n    max_video_bitrate_kbps: 0"),
+        format!(
+            "{SAMPLE_CONFIG}\nlibrary_sync:\n  trackers:\n    - plugin_id: library_anilist\n      domains: [anime]\n      sync_role: bidirectional\n      status_fallback_map:\n        on_hold: paused"
+        ),
+    ] {
+        assert!(
+            ServerConfig::from_yaml_str(&bad).is_err(),
+            "expected schema validation failure for:\n{bad}"
+        );
+    }
+}

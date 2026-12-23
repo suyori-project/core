@@ -8,7 +8,7 @@ pub(crate) fn episode_to_proto(ep: &CanonicalEpisode) -> ProtoEpisodeMetadata {
             canonical_media_id: ep.canonical_media_id.to_string(),
             kind: EnumValue::from(episode_kind_to_proto(ep.kind)),
             season_number: ep.season_number,
-            episode_number: ep.episode_number,
+            episode_number: Some(ep.episode_number),
             absolute_number: ep.absolute_number,
             external_ids: ep
                 .external_ids
@@ -57,7 +57,7 @@ pub(crate) fn proto_episode_to_canonical(
         .and_then(|r| r.kind.as_known())
         .map(proto_episode_kind_to_domain)
         .unwrap_or(EpisodeKind::Regular);
-    let episode_number = ep_ref.map(|r| r.episode_number).unwrap_or(1).max(1);
+    let episode_number = ep_ref.and_then(|r| r.episode_number).unwrap_or(1);
     let season_number = ep_ref.and_then(|r| r.season_number);
     let absolute_number = ep_ref.and_then(|r| r.absolute_number);
     let ep_id = ep_ref
@@ -121,7 +121,15 @@ pub(crate) fn deterministic_episode_uuid(
     let mut hasher = Sha256::new();
     hasher.update(media_id.as_bytes());
     hasher.update(kind.as_str().as_bytes());
-    hasher.update(season_number.unwrap_or(0).to_be_bytes());
+    match season_number {
+        Some(season) => {
+            hasher.update([1u8]);
+            hasher.update(season.to_be_bytes());
+        }
+        None => {
+            hasher.update([0u8]);
+        }
+    }
     hasher.update(episode_number.to_be_bytes());
     let digest = hasher.finalize();
     let mut bytes = [0u8; 16];

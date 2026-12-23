@@ -24,6 +24,7 @@ use suyori_contracts::suyori::ops::v1::{
 use suyori_domain::media::MediaDomain;
 use suyori_domain::playback::DeliveryMode;
 
+use crate::auth_ctx::require_ops_read;
 use crate::registry::chrono_to_proto_ts;
 use crate::state::CoreState;
 
@@ -47,9 +48,10 @@ pub fn build_ops_router(state: Arc<CoreState>) -> Router {
 impl OpsService for OpsServiceImpl {
     async fn get_system_overview<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         _request: ServiceRequest<'_, GetSystemOverviewRequest>,
     ) -> ServiceResult<impl Encodable<GetSystemOverviewResponse> + Send + use<'a>> {
+        require_ops_read(&self.state, &ctx).await?;
         let (plugins_total, plugins_degraded, plugins_unhealthy) =
             self.state.plugins.health_counts().await;
         let db_ok = self.state.store.ping().await.is_ok();
@@ -98,9 +100,10 @@ impl OpsService for OpsServiceImpl {
 
     async fn list_plugin_statuses<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         _request: ServiceRequest<'_, ListPluginStatusesRequest>,
     ) -> ServiceResult<impl Encodable<ListPluginStatusesResponse> + Send + use<'a>> {
+        require_ops_read(&self.state, &ctx).await?;
         let plugins = self.state.plugins.list_statuses().await;
         Ok(Response::new(ListPluginStatusesResponse {
             plugins,
@@ -110,9 +113,10 @@ impl OpsService for OpsServiceImpl {
 
     async fn get_infrastructure_status<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         _request: ServiceRequest<'_, GetInfrastructureStatusRequest>,
     ) -> ServiceResult<impl Encodable<GetInfrastructureStatusResponse> + Send + use<'a>> {
+        require_ops_read(&self.state, &ctx).await?;
         let db_ok = self.state.store.ping().await.is_ok();
         let backends = self
             .state
@@ -143,9 +147,10 @@ impl OpsService for OpsServiceImpl {
 
     async fn list_sync_statuses<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         _request: ServiceRequest<'_, ListSyncStatusesRequest>,
     ) -> ServiceResult<impl Encodable<ListSyncStatusesResponse> + Send + use<'a>> {
+        require_ops_read(&self.state, &ctx).await?;
         let mut trackers = Vec::new();
         for tracker in &self.state.effective_config.config.library_sync.trackers {
             let open_conflicts = self
@@ -187,9 +192,10 @@ impl OpsService for OpsServiceImpl {
 
     async fn list_all_sync_conflicts<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, ListAllSyncConflictsRequest>,
     ) -> ServiceResult<impl Encodable<ListAllSyncConflictsResponse> + Send + use<'a>> {
+        require_ops_read(&self.state, &ctx).await?;
         let req = request.to_owned_message();
         let page_size = req
             .page
@@ -248,9 +254,10 @@ impl OpsService for OpsServiceImpl {
 
     async fn get_effective_config<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         _request: ServiceRequest<'_, GetEffectiveConfigRequest>,
     ) -> ServiceResult<impl Encodable<GetEffectiveConfigResponse> + Send + use<'a>> {
+        require_ops_read(&self.state, &ctx).await?;
         Ok(Response::new(GetEffectiveConfigResponse {
             schema_version: self.state.effective_config.config.api_version.clone(),
             config_sha256: self.state.effective_config.sha256.clone(),
@@ -262,9 +269,10 @@ impl OpsService for OpsServiceImpl {
 
     async fn list_playback_traces<'a>(
         &'a self,
-        _ctx: RequestContext,
+        ctx: RequestContext,
         request: ServiceRequest<'_, ListPlaybackTracesRequest>,
     ) -> ServiceResult<impl Encodable<ListPlaybackTracesResponse> + Send + use<'a>> {
+        require_ops_read(&self.state, &ctx).await?;
         let req = request.to_owned_message();
         let page_size = req
             .page
