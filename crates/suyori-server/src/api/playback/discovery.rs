@@ -85,7 +85,7 @@ pub(super) struct StorageMatch {
 /// The payload handle is scoped to the returning indexer, even if another
 /// indexer uses the same local release ID.
 #[derive(Serialize, Deserialize)]
-pub(super) struct ReleaseRoute {
+pub(crate) struct ReleaseRoute {
     pub source: String,
     pub indexer: String,
     pub candidate: ReleaseCandidate,

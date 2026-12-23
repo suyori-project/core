@@ -143,6 +143,19 @@ async fn playback_prefers_direct_playable_candidate_without_transform_worker() {
         stream.delivery_mode,
         EnumValue::from(ProtoDeliveryMode::DELIVERY_MODE_DIRECT_STREAM)
     );
+    assert!(
+        stream
+            .stream_url
+            .starts_with("https://watch.example.test/media/streams/v1."),
+        "stream_url must be a signed /media/streams/ ticket, got {}",
+        stream.stream_url
+    );
+    assert!(
+        !stream.stream_url.contains("cdn.example.invalid")
+            && !stream.stream_url.contains("secret-token"),
+        "upstream URL must never reach client"
+    );
+    assert!(stream.required_headers.is_empty());
 
     let trace = resp.trace.into_option().unwrap();
     assert!(

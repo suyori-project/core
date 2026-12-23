@@ -152,6 +152,7 @@ impl Session {
         let operation = Acquisition {
             policy,
             key: Uuid::now_v7(),
+            renewal_payload_uri: route.candidate.payload_uri.clone(),
             candidate: route.candidate,
             indexer: route.indexer,
             matched_file: route.matched_file,
@@ -273,12 +274,13 @@ impl Session {
                 .map_err(|_| ConnectError::unavailable("release payload unavailable"))?
         };
         op.candidate = candidate.clone();
+        #[allow(deprecated)]
         let req = ResolveStreamRequest {
             candidate: Some(candidate).into(),
             episode: refs.episode.clone().into(),
             raw_payload,
             allow_uncached: true,
-            prefer_direct_redirect: self.policy.delivery.prefer_direct_redirect,
+            prefer_direct_redirect: false,
             acquisition_key: Some(op.key.to_string()),
             acquisition_session_id: handle,
             ..Default::default()

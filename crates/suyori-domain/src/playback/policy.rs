@@ -223,4 +223,10 @@ fn restrict_delivery(choice: &mut DeliveryPolicyConfig, limits: &DeliveryPolicyC
     choice.max_concurrent_transforms = choice
         .max_concurrent_transforms
         .min(limits.max_concurrent_transforms);
+    choice.max_failover_attempts = choice
+        .max_failover_attempts
+        .min(limits.max_failover_attempts);
+    choice.resolution_deadline_ms = choice
+        .resolution_deadline_ms
+        .min(limits.resolution_deadline_ms);
 }

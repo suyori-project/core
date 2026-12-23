@@ -61,6 +61,7 @@ jobs:
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/metadata.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/subtitles.py
           "$RUNNER_TEMP/core-tests/bin/python" tests/container/inspection.py
+          "$RUNNER_TEMP/core-tests/bin/python" tests/container/relay.py
 
   hygiene:
     uses: suyori-project/.github/.github/workflows/reusable-public-hygiene.yml@main

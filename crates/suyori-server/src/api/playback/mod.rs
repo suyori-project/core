@@ -4,15 +4,15 @@
 mod capabilities;
 mod cleanup;
 pub(crate) use cleanup::{expire, stop};
-mod discovery;
+pub(crate) mod discovery;
 mod enrichment;
-mod helpers;
+pub(crate) mod helpers;
 mod inspection;
 mod inventory;
 mod metadata;
 pub(super) use inventory::file_inventory;
 mod options;
-mod payload;
+pub(crate) mod payload;
 mod prewarm;
 mod resolve;
 mod selection;

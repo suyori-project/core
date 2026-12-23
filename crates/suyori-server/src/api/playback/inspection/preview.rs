@@ -1,14 +1,18 @@
 //! Standalone previews occupy the same revocable worker slot as a transform.
 //! They never replace a direct stream or create a second lease on a transform.
-use super::super::{cleanup::PendingPlayback, helpers::valid_url};
+use super::super::{
+    cleanup::PendingPlayback, helpers::valid_url, source::OpenedSource,
+    transform::mint_stream_grant,
+};
 use super::{Worker, live};
 use crate::{
     api::conversions::proto_ts_to_offset,
     registry::{OptionalFeature, PluginRegistry, chrono_to_proto_ts},
+    relay::{GrantAudience, GrantRequest, TicketKind, issue_grant},
     state::CoreState,
     store::playback_pg::Handle,
 };
-use std::{sync::Arc, time::Duration};
+use std::{collections::BTreeMap, sync::Arc, time::Duration};
 use suyori_contracts::suyori::plugin::v1::{
     GenerateTrickplayRequest, MediaStreamDescriptor, PlaybackTransformPluginServiceClient,
     TrickplaySheet,
@@ -21,21 +25,27 @@ const START_BUDGET: Duration = Duration::from_millis(2500);
 pub(in crate::api::playback) async fn generate(
     state: &Arc<CoreState>,
     worker: Worker,
-    source: &MediaStreamDescriptor,
+    source: &OpenedSource,
+    worker_input: Option<&MediaStreamDescriptor>,
     pending: &mut PendingPlayback,
 ) -> Option<TrickplaySheet> {
     if !worker.preview
-        || !live(source)
-        || !source.supports_byte_range
+        || !live(&source.descriptor)
+        || !source.descriptor.supports_byte_range
         || worker.snapshot.active_sessions >= worker.snapshot.max_concurrent_sessions
         || pending.resources.transform.is_some()
     {
         return None;
     }
-    let mut original = source.clone();
+    let mut original = match worker_input {
+        Some(existing) => existing.clone(),
+        None => mint_stream_grant(state, pending, source, GrantAudience::Internal)
+            .await
+            .ok()?,
+    };
     original.session_id.clear();
     let limit = OffsetDateTime::now_utc() + time::Duration::hours(4);
-    let deadline = source
+    let deadline = original
         .expires_at
         .as_option()
         .and_then(proto_ts_to_offset)
@@ -46,7 +56,7 @@ pub(in crate::api::playback) async fn generate(
     original.expires_at = Some(chrono_to_proto_ts(deadline)).into();
     let plugin = worker.snapshot.plugin_id;
     let mut lease = PendingPlayback::new(state, pending.id.user, pending.id.profile);
-    let state = Arc::clone(state);
+    let task_state = Arc::clone(state);
     // A slow worker may still return a handle after the player's deadline
     // or disconnect. The detached task owns cleanup until explicit handoff.
     let task = tokio::spawn(async move {
@@ -55,7 +65,7 @@ pub(in crate::api::playback) async fn generate(
             source_stream: Some(original).into(),
             ..Default::default()
         };
-        let result = state
+        let result = task_state
             .plugins
             .optional_guarded(
                 &plugin,
@@ -86,10 +96,59 @@ pub(in crate::api::playback) async fn generate(
         {
             return None;
         }
-        Some((lease, sheet))
+        Some((lease, sheet, expires))
     });
-    let (mut lease, sheet) = timeout(START_BUDGET, task).await.ok()?.ok()??;
+    let (mut lease, mut sheet, expires) = timeout(START_BUDGET, task).await.ok()?.ok()??;
     pending.resources.transform = lease.resources.transform.take();
+
+    // Wrap every worker trickplay URL in a public `/media/assets/` relay ticket.
+    let raw_vtt = sheet.vtt_url.take()?;
+    let minted_vtt = issue_grant(
+        state,
+        GrantRequest {
+            session_id: pending.id.id,
+            kind: TicketKind::Asset,
+            audience: GrantAudience::Public,
+            upstream_url: raw_vtt,
+            upstream_headers: BTreeMap::new(),
+            content_type: Some("text/vtt; charset=utf-8".to_owned()),
+            content_length: None,
+            supports_byte_range: true,
+            upstream_expires_at: Some(expires),
+            session_expires_at: None,
+            allow_private_upstream: true,
+            renewal: None,
+        },
+    )
+    .await
+    .ok()?;
+    pending.has_relay_grants = true;
+    sheet.vtt_url = Some(minted_vtt.url);
+
+    let mut relayed_sprites = Vec::with_capacity(sheet.sprite_urls.len());
+    for raw_sprite in &sheet.sprite_urls {
+        let minted = issue_grant(
+            state,
+            GrantRequest {
+                session_id: pending.id.id,
+                kind: TicketKind::Asset,
+                audience: GrantAudience::Public,
+                upstream_url: raw_sprite.clone(),
+                upstream_headers: BTreeMap::new(),
+                content_type: Some("image/jpeg".to_owned()),
+                content_length: None,
+                supports_byte_range: true,
+                upstream_expires_at: Some(expires),
+                session_expires_at: None,
+                allow_private_upstream: true,
+                renewal: None,
+            },
+        )
+        .await
+        .ok()?;
+        relayed_sprites.push(minted.url);
+    }
+    sheet.sprite_urls = relayed_sprites;
     Some(sheet)
 }
 

@@ -73,7 +73,25 @@ pub(super) fn profile(client_proto: &ClientCapabilities) -> ClientProfile {
             0
         },
         max_audio_channels: client_proto.max_audio_channels,
-        supports_direct_redirect: client_proto.supports_direct_redirect,
+        supports_direct_redirect: false,
+        supports_webgpu: client_proto.supports_webgpu,
+        supplemental_video_codecs: client_proto
+            .supplemental_video_codecs
+            .iter()
+            .map(|name| canonical_codec(name))
+            .collect(),
+        supplemental_audio_codecs: client_proto
+            .supplemental_audio_codecs
+            .iter()
+            .map(|name| canonical_codec(name))
+            .collect(),
+        supported_subtitle_renderers: client_proto
+            .supported_subtitle_renderers
+            .iter()
+            .map(|name| name.trim().to_ascii_lowercase())
+            .filter(|name| !name.is_empty())
+            .collect(),
+        supports_tone_mapping: client_proto.supports_tone_mapping,
     }
 }
 

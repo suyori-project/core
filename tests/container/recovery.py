@@ -62,7 +62,8 @@ class Recovery(PolicyStack):
 
     def decode(self, result, filename):
         stream = result["primaryStream"]
-        assert stream["streamUrl"].endswith("/" + filename)
+        assert stream["streamUrl"].startswith(f"http://{self.media_relay}/media/streams/v1.")
+        assert filename not in stream["streamUrl"] and not stream.get("requiredHeaders")
         received = self.root / "received.mp4"
         status, content = get(stream["streamUrl"])
         assert status == 200 and content == (self.root / filename).read_bytes()

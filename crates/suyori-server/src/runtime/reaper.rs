@@ -64,5 +64,13 @@ pub(super) async fn reap(state: &CoreState) -> Result<(), &'static str> {
             tracing::warn!("expired playback cleanup will retry");
         }
     }
+    let replay_size = state
+        .effective_config
+        .config
+        .media_relay
+        .as_ref()
+        .map(|c| c.revocation.replay_buffer_size)
+        .unwrap_or(4096);
+    crate::relay::prune_relay_tables(pool, replay_size).await?;
     Ok(())
 }

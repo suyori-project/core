@@ -344,3 +344,69 @@ delivery_policies:
         );
     }
 }
+
+#[test]
+fn media_relay_config_validates_redacts_secrets_and_enforces_failover_bounds() {
+    let with_relay = format!(
+        "{SAMPLE_CONFIG}
+media_relay:
+  public_base_url: \"https://watch.example.org/media\"
+  internal_base_url: \"http://media-relay.suyori.svc:8082/media\"
+  control_listen: \"0.0.0.0:9095\"
+  control_endpoint: \"http://core.suyori.svc:9095\"
+  ticket_signing_key_file: \"file:///run/secrets/relay/signing-key\"
+  control_auth_token_file: \"file:///run/secrets/relay/control-token\"
+  ticket_ttl_seconds: 600
+  revocation:
+    heartbeat_seconds: 10
+    staleness_window_seconds: 45
+    replay_buffer_size: 2048
+    fail_closed: true
+delivery_policies:
+  bounded:
+    max_failover_attempts: 4
+    resolution_deadline_ms: 8000
+"
+    );
+    let eff = ServerConfig::from_yaml_str(&with_relay).expect("valid media_relay config");
+    let relay = eff.config.media_relay.as_ref().expect("media_relay parsed");
+    assert_eq!(relay.ticket_ttl_seconds, 600);
+    assert_eq!(relay.revocation.heartbeat_seconds, 10);
+    assert_eq!(relay.revocation.replay_buffer_size, 2048);
+    assert_eq!(
+        eff.config.delivery_policies["bounded"].max_failover_attempts,
+        4
+    );
+    assert_eq!(
+        eff.config.delivery_policies["bounded"].resolution_deadline_ms,
+        8000
+    );
+    assert!(!eff.redacted_yaml.contains("/run/secrets/relay/signing-key"));
+    assert!(
+        !eff.redacted_yaml
+            .contains("/run/secrets/relay/control-token")
+    );
+
+    // Requires control_listen or ops_listen.
+    let no_listener = with_relay
+        .replace("  ops_listen: \"0.0.0.0:9090\"\n", "")
+        .replace("  control_listen: \"0.0.0.0:9095\"\n", "");
+    assert!(matches!(
+        ServerConfig::from_yaml_str(&no_listener),
+        Err(ConfigError::IncompatibleTopology(_))
+    ));
+
+    // Reject out-of-range failover limits and non-file:// signing key.
+    for bad in [
+        format!("{SAMPLE_CONFIG}\ndelivery_policies:\n  bad:\n    max_failover_attempts: 0"),
+        format!("{SAMPLE_CONFIG}\ndelivery_policies:\n  bad:\n    max_failover_attempts: 21"),
+        format!("{SAMPLE_CONFIG}\ndelivery_policies:\n  bad:\n    resolution_deadline_ms: 50"),
+        format!("{SAMPLE_CONFIG}\ndelivery_policies:\n  bad:\n    resolution_deadline_ms: 120001"),
+        with_relay.replace("file:///run/secrets/relay/signing-key", "inline-secret"),
+    ] {
+        assert!(
+            ServerConfig::from_yaml_str(&bad).is_err(),
+            "expected failure for:\n{bad}"
+        );
+    }
+}

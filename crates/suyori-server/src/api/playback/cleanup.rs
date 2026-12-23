@@ -20,6 +20,7 @@ pub(super) struct PendingPlayback {
     state: Arc<CoreState>,
     pub id: PlaybackId,
     pub resources: Resources,
+    pub has_relay_grants: bool,
 }
 
 impl PendingPlayback {
@@ -32,6 +33,7 @@ impl PendingPlayback {
                 user,
             },
             resources: Resources::default(),
+            has_relay_grants: false,
         }
     }
 
@@ -91,10 +93,15 @@ impl PendingPlayback {
             .await
             .map_err(|_| ConnectError::internal("failed to store playback session"))?;
         self.resources = Resources::default();
+        self.has_relay_grants = false;
         Ok(())
     }
 
     pub async fn rollback(&mut self) -> bool {
+        if self.has_relay_grants {
+            crate::relay::revoke_session(&self.state, self.id.id, "resolution_cancelled").await;
+            self.has_relay_grants = false;
+        }
         let released = self
             .state
             .release_uncommitted(self.id, &mut self.resources)
@@ -109,14 +116,20 @@ impl Drop for PendingPlayback {
         if self.resources.source.is_none()
             && self.resources.transform.is_none()
             && self.resources.prewarm.is_none()
+            && !self.has_relay_grants
         {
             return;
         }
-        // The Connect request can be cancelled after opening a provider session.
+        // The Connect request can be cancelled after opening a provider session or relay grant.
         let state = self.state.clone();
         let id = self.id;
+        let revoke = self.has_relay_grants;
+        self.has_relay_grants = false;
         let mut handles = std::mem::take(&mut self.resources);
         tokio::spawn(async move {
+            if revoke {
+                crate::relay::revoke_session(&state, id.id, "resolution_cancelled").await;
+            }
             state.release_uncommitted(id, &mut handles).await;
         });
     }
@@ -183,14 +196,24 @@ async fn close(state: &CoreState, id: PlaybackId, access: Access) -> Result<bool
     else {
         return Ok(false);
     };
-    finish_claimed(state, id, handles).await
+    let reason = match access {
+        Access::Stop => "session_stopped",
+        Access::Expire => "expired",
+        Access::Fail => "failover",
+        Access::Read => "session_stopped",
+    };
+    finish_claimed(state, id, handles, reason).await
 }
 
 pub(super) async fn finish_claimed(
     state: &CoreState,
     id: PlaybackId,
     mut handles: Resources,
+    revocation_reason: &str,
 ) -> Result<bool, ConnectError> {
+    // Revoke all `/media/` relay grants for this session immediately so active
+    // streams terminate before/while upstream handles are released.
+    crate::relay::revoke_session(state, id.id, revocation_reason).await;
     let cipher = &state.secrets.cipher;
     let released = release(state, &mut handles).await;
     state

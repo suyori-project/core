@@ -11,8 +11,9 @@ use suyori_domain::playback::{
 
 use super::super::cleanup::PendingPlayback;
 use super::super::discovery::{Candidates, Refs};
-use super::super::transform::Delivery;
-use super::super::{inspection, source};
+use super::super::inspection;
+use super::super::source::{self, OpenedSource};
+use super::super::transform::{DeliverError, Delivery};
 use crate::state::CoreState;
 
 pub(super) struct Attempt<'a> {
@@ -36,6 +37,7 @@ pub(super) enum Rejection {
     Guardrail,
     Source,
     Delivery,
+    DeferredVideoTranscode,
     Cleanup,
 }
 
@@ -45,6 +47,7 @@ impl Attempt<'_> {
         chosen: &mut RankedCandidate,
         pending: &mut PendingPlayback,
         decisions: &mut Vec<FallbackDecisionRecord>,
+        allow_video_transcode_this_pass: bool,
     ) -> Result<Opened, Rejection> {
         let source = source::open(
             self.state,
@@ -56,7 +59,16 @@ impl Attempt<'_> {
             &mut pending.resources,
         )
         .await;
-        let failure = match self.deliver(chosen, source, pending, decisions).await {
+        let failure = match self
+            .deliver(
+                chosen,
+                source,
+                pending,
+                decisions,
+                allow_video_transcode_this_pass,
+            )
+            .await
+        {
             Ok(opened) => return Ok(opened),
             Err(failure) => failure,
         };
@@ -89,9 +101,10 @@ impl Attempt<'_> {
     pub async fn deliver(
         &self,
         chosen: &mut RankedCandidate,
-        source: Result<MediaStreamDescriptor, ()>,
+        source: Result<OpenedSource, ()>,
         pending: &mut PendingPlayback,
         decisions: &mut Vec<FallbackDecisionRecord>,
+        allow_video_transcode_this_pass: bool,
     ) -> Result<Opened, Rejection> {
         let plugin = chosen.candidate.source_plugin_id.clone();
         let option = chosen.candidate.candidate_id.clone();
@@ -111,7 +124,7 @@ impl Attempt<'_> {
                 Rejection::Source
             }
             Ok(mut source) => {
-                if !inspection::live(&source) {
+                if !inspection::live(&source.descriptor) {
                     return Err(Rejection::Source);
                 }
                 decisions.push(record(
@@ -127,7 +140,9 @@ impl Attempt<'_> {
                     client: self.client,
                 };
                 let predicted = chosen.total_score;
-                let Ok(worker) = inspection.refine(pending.id, chosen, &mut source).await else {
+                let Ok((worker, worker_input)) =
+                    inspection.refine(pending, chosen, &mut source).await
+                else {
                     decisions.push(record(
                         "guardrail",
                         "rejected",
@@ -135,7 +150,7 @@ impl Attempt<'_> {
                     ));
                     return Err(Rejection::Guardrail);
                 };
-                if !inspection::live(&source) {
+                if !inspection::live(&source.descriptor) {
                     return Err(Rejection::Source);
                 }
                 if predicted != chosen.total_score {
@@ -156,31 +171,46 @@ impl Attempt<'_> {
                     plugin: &plugin,
                     release: &chosen.parsed,
                 };
-                match delivery.deliver(&source, pending, decisions).await {
+                match delivery
+                    .deliver(
+                        &source,
+                        worker_input.as_ref(),
+                        pending,
+                        decisions,
+                        allow_video_transcode_this_pass,
+                    )
+                    .await
+                {
                     Ok((stream, trace, mut response)) => {
                         if matches!(
                             trace.selected_mode,
                             DeliveryMode::DirectStream | DeliveryMode::DirectRedirect
                         ) && let Some(worker) = worker
                         {
-                            response.trickplay =
-                                inspection::generate(self.state, worker, &source, pending)
-                                    .await
-                                    .into();
+                            response.trickplay = inspection::generate(
+                                self.state,
+                                worker,
+                                &source,
+                                worker_input.as_ref(),
+                                pending,
+                            )
+                            .await
+                            .into();
                         }
                         if !inspection::live(&stream) {
                             return Err(Rejection::Source);
                         }
                         return Ok(Opened {
-                            original_size: source.size_bytes,
+                            original_size: source.descriptor.size_bytes,
                             stream,
                             trace,
                             response,
                         });
                     }
-                    Err(reason) => {
+                    Err(DeliverError::DeferredVideoTranscode) => Rejection::DeferredVideoTranscode,
+                    Err(DeliverError::Failed(reason)) => {
                         record_negotiation_failure(
-                            &delivery.spec(&source),
+                            &delivery.spec(&source.descriptor),
                             self.client,
                             decisions,
                             &reason,
@@ -218,7 +248,52 @@ pub(super) fn select_candidate_index(
         return idx;
     }
 
+    if has_transform_worker
+        && explicit_pref.is_none()
+        && ranked
+            .first()
+            .is_some_and(|r| r.predicted_mode == DeliveryMode::VideoTranscode)
+        && let Some(idx) = ranked
+            .iter()
+            .position(|r| r.predicted_mode != DeliveryMode::VideoTranscode)
+    {
+        return idx;
+    }
+
     0
+}
+
+pub(super) fn candidate_order(
+    ranked: &[RankedCandidate],
+    first: usize,
+    has_explicit_pref: bool,
+) -> Vec<usize> {
+    if has_explicit_pref {
+        let mut order = Vec::with_capacity(ranked.len());
+        order.push(first);
+        order.extend(
+            (0..ranked.len()).filter(|&i| {
+                i != first && ranked[i].predicted_mode != DeliveryMode::VideoTranscode
+            }),
+        );
+        order.extend(
+            (0..ranked.len()).filter(|&i| {
+                i != first && ranked[i].predicted_mode == DeliveryMode::VideoTranscode
+            }),
+        );
+        return order;
+    }
+    let mut order = Vec::with_capacity(ranked.len());
+    order.push(first);
+    order.extend(
+        (0..ranked.len())
+            .filter(|&i| i != first && ranked[i].predicted_mode != DeliveryMode::VideoTranscode),
+    );
+    order.extend(
+        (0..ranked.len())
+            .filter(|&i| i != first && ranked[i].predicted_mode == DeliveryMode::VideoTranscode),
+    );
+    order
 }
 
 pub(super) fn record_negotiation_failure(
@@ -234,20 +309,31 @@ pub(super) fn record_negotiation_failure(
     let hdr_ok = client
         .hdr_profiles
         .iter()
-        .any(|h| h.eq_ignore_ascii_case(&spec.hdr_profile));
+        .any(|h| h.eq_ignore_ascii_case(&spec.hdr_profile))
+        || (client.supports_tone_mapping
+            && !spec.hdr_profile.is_empty()
+            && spec.hdr_profile != "unknown");
     let height_ok = client.max_height == 0 || spec.height <= client.max_height;
-    let video_ok = client
+    let video_ok = (client
         .video_codecs
         .iter()
         .any(|v| v.eq_ignore_ascii_case(&spec.video_codec))
+        && !spec.exceeds_depth(client)
+        || client
+            .supplemental_video_codecs
+            .iter()
+            .any(|v| v.eq_ignore_ascii_case(&spec.video_codec)))
         && hdr_ok
-        && height_ok
-        && !spec.exceeds_depth(client);
-    let audio_ok = client
+        && height_ok;
+    let audio_ok = (client
         .audio_codecs
         .iter()
         .any(|a| a.eq_ignore_ascii_case(&spec.audio_codec))
-        && !spec.exceeds_channels(client);
+        && !spec.exceeds_channels(client))
+        || client
+            .supplemental_audio_codecs
+            .iter()
+            .any(|a| a.eq_ignore_ascii_case(&spec.audio_codec));
 
     decisions.push(FallbackDecisionRecord {
         step: "direct_play".into(),

@@ -74,9 +74,19 @@ pub fn build_public_axum_router(state: Arc<CoreState>) -> axum::Router {
     }
 }
 
-/// Assemble the isolated read-only management Axum router (`/healthz`, `/metrics`, `OpsService`).
+/// Assemble the isolated read-only management Axum router (`/healthz`, `/metrics`, `OpsService`,
+/// and `RelayControlService` when `media_relay` is enabled without a dedicated `control_listen`).
 pub fn build_ops_axum_router(state: Arc<CoreState>) -> axum::Router {
-    let ops_service = build_ops_router(state.clone()).into_axum_service();
+    let mut connect = build_ops_router(state.clone());
+    if let Some(relay) = &state.effective_config.config.media_relay
+        && relay.control_listen.is_none()
+    {
+        connect = suyori_contracts::suyori::relay::v1::RelayControlServiceExt::register(
+            Arc::new(crate::relay::RelayControlServiceImpl::new(state.clone())),
+            connect,
+        );
+    }
+    let ops_service = connect.into_axum_service();
     axum::Router::new()
         .route("/healthz", get(healthz_handler))
         .route("/metrics", get(metrics_handler))

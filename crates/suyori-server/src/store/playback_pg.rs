@@ -79,6 +79,13 @@ pub(crate) struct MemorySession {
     prewarm_started: bool,
 }
 
+#[cfg(test)]
+impl MemorySession {
+    pub(crate) fn is_live(&self) -> bool {
+        !self.stopping && self.expires_at > OffsetDateTime::now_utc()
+    }
+}
+
 pub(super) fn seal(
     id: PlaybackId,
     cipher: &SecretCipher,
@@ -97,6 +104,48 @@ impl DataStore {
             #[cfg(test)]
             Self::Memory(lock) => Ok(lock.read().await.playback_sessions.values()
                 .filter(|s|!s.stopping && s.expires_at>OffsetDateTime::now_utc()).count() as u64),
+        }
+    }
+
+    pub(crate) async fn extend_playback_lease(
+        &self,
+        id: PlaybackId,
+        expires: OffsetDateTime,
+    ) -> Result<(), String> {
+        match self {
+            Self::Postgres(pool) => {
+                sqlx::query(
+                    "UPDATE playback_sessions s
+                     SET expires_at = GREATEST(s.expires_at, $4)
+                     FROM profiles p
+                     WHERE s.session_id = $1
+                       AND s.profile_id = $2
+                       AND p.profile_id = s.profile_id
+                       AND p.user_id = $3
+                       AND s.stopping_until IS NULL
+                       AND NOT s.acquiring
+                       AND s.expires_at > NOW()",
+                )
+                .bind(id.id)
+                .bind(id.profile)
+                .bind(id.user)
+                .bind(expires)
+                .execute(pool)
+                .await
+                .map_err(|err| format!("failed extending playback lease: {err}"))?;
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::Memory(lock) => {
+                let mut guard = lock.write().await;
+                if let Some(session) = guard.playback_sessions.get_mut(&id.id)
+                    && session.profile == id.profile
+                    && session.is_live()
+                {
+                    session.expires_at = session.expires_at.max(expires);
+                }
+                Ok(())
+            }
         }
     }
 

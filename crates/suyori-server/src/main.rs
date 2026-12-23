@@ -18,7 +18,10 @@ use suyori_infra::postgres::run_migrations;
 use suyori_plugin_sdk::bind_axum;
 use suyori_server::state::LoadedPresentation;
 use suyori_server::store::SecretCipher;
-use suyori_server::{CoreSecrets, CoreState, build_ops_axum_router, build_public_axum_router};
+use suyori_server::{
+    CoreSecrets, CoreState, build_ops_axum_router, build_public_axum_router,
+    build_relay_control_axum_router,
+};
 use tokio::sync::watch;
 
 #[tokio::main]
@@ -96,10 +99,31 @@ async fn run() -> Result<(), String> {
         .as_deref()
         .map(|uri| read_file_uri("identity.scim_bearer_token_file", uri))
         .transpose()?;
+    let relay_ticket_signing_key = effective
+        .config
+        .media_relay
+        .as_ref()
+        .map(|cfg| {
+            read_file_uri(
+                "media_relay.ticket_signing_key_file",
+                &cfg.ticket_signing_key_file,
+            )
+            .map(String::into_bytes)
+        })
+        .transpose()?;
+    let relay_control_auth_token = effective
+        .config
+        .media_relay
+        .as_ref()
+        .and_then(|cfg| cfg.control_auth_token_file.as_deref())
+        .map(|uri| read_file_uri("media_relay.control_auth_token_file", uri))
+        .transpose()?;
 
     let secrets = CoreSecrets {
         cipher: SecretCipher::from_key_material(kek.as_bytes()),
         scim_bearer_token,
+        relay_ticket_signing_key,
+        relay_control_auth_token,
     };
 
     let public_addr: SocketAddr = effective
@@ -116,6 +140,16 @@ async fn run() -> Result<(), String> {
         .map(|raw| {
             raw.parse()
                 .map_err(|e| format!("invalid server.ops_listen: {e}"))
+        })
+        .transpose()?;
+    let relay_control_addr: Option<SocketAddr> = effective
+        .config
+        .media_relay
+        .as_ref()
+        .and_then(|cfg| cfg.control_listen.as_deref())
+        .map(|raw| {
+            raw.parse()
+                .map_err(|e| format!("invalid media_relay.control_listen: {e}"))
         })
         .transpose()?;
 
@@ -156,20 +190,59 @@ async fn run() -> Result<(), String> {
         None
     };
 
-    let mut workers = state.start_background(shutdown_rx);
+    let relay_control_task = if let Some(addr) = relay_control_addr {
+        let relay_app = build_relay_control_axum_router(state.clone());
+        let relay_server = bind_axum(addr, relay_app)
+            .await
+            .map_err(|e| format!("failed binding isolated relay control listener {addr}: {e}"))?;
+        tracing::info!(
+            addr = %relay_server.local_addr(),
+            "suyori-core isolated RelayControlService listening"
+        );
+        let mut relay_rx = shutdown_rx.clone();
+        Some(tokio::spawn(async move {
+            let _ = relay_server
+                .serve_until(async move {
+                    let _ = relay_rx.changed().await;
+                })
+                .await;
+        }))
+    } else {
+        None
+    };
+
+    let mut workers = state.clone().start_background(shutdown_rx);
     tokio::select! {
         _ = wait_for_shutdown_signal() => {},
         _ = &mut workers => return Err("background runtime stopped unexpectedly".into()),
     }
     tracing::info!("shutdown signal received; draining listeners");
+    state.signal_shutdown();
     let _ = shutdown_tx.send(true);
 
-    let _ = pub_task.await;
-    if let Some(task) = ops_task {
-        let _ = task.await;
-    }
+    let drain_limit = std::time::Duration::from_secs(3);
+    let drain_pub = drain_listener(pub_task, drain_limit);
+    let drain_ops = async {
+        if let Some(task) = ops_task {
+            drain_listener(task, drain_limit).await;
+        }
+    };
+    let drain_relay = async {
+        if let Some(task) = relay_control_task {
+            drain_listener(task, drain_limit).await;
+        }
+    };
+    tokio::join!(drain_pub, drain_ops, drain_relay);
     workers.await.map_err(|_| "background task failed")?;
     Ok(())
+}
+
+async fn drain_listener(mut task: tokio::task::JoinHandle<()>, limit: std::time::Duration) {
+    if tokio::time::timeout(limit, &mut task).await.is_err() {
+        tracing::warn!("listener drain timed out; aborting lingering idle connections");
+        task.abort();
+        let _ = task.await;
+    }
 }
 
 fn parse_config_path() -> PathBuf {

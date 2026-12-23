@@ -171,6 +171,28 @@ pub(super) async fn report_playback_progress_impl(
         .await
         .map_err(|_| ConnectError::internal("progress write failed"))?;
     super::prewarm::on_progress(state, caller.user_id, profile.profile_id, media_id, &req);
+    if let Ok(session_id) = uuid::Uuid::parse_str(req.playback_session_id.trim()) {
+        let extended = OffsetDateTime::now_utc()
+            + time::Duration::seconds(crate::relay::DEFAULT_PLAYBACK_SESSION_LEASE_SECS);
+        if let Err(err) = state
+            .store
+            .extend_playback_lease(
+                crate::store::playback_pg::PlaybackId {
+                    user: caller.user_id,
+                    profile: profile.profile_id,
+                    id: session_id,
+                },
+                extended,
+            )
+            .await
+        {
+            tracing::warn!(
+                error = %err,
+                session_id = %session_id,
+                "failed extending active playback session lease"
+            );
+        }
+    }
 
     Ok(Response::new(ReportPlaybackProgressResponse {
         auto_marked_watched: completed,

@@ -7,14 +7,16 @@ pub(super) use cache::hydrate;
 pub(super) use preview::generate;
 
 use super::{
+    cleanup::PendingPlayback,
     discovery::{Candidates, Refs},
-    transform::{self, Worker},
+    source::OpenedSource,
+    transform::{self, Worker, mint_stream_grant},
 };
 use crate::{
     api::conversions::proto_ts_to_offset,
     registry::{OptionalFeature, PluginRegistry},
+    relay::GrantAudience,
     state::CoreState,
-    store::playback_pg::PlaybackId,
 };
 use facts::Facts;
 use std::time::Duration;
@@ -44,16 +46,16 @@ pub(super) struct Inspection<'a> {
 impl Inspection<'_> {
     pub async fn refine(
         &self,
-        id: PlaybackId,
+        pending: &mut PendingPlayback,
         chosen: &mut RankedCandidate,
-        source: &mut MediaStreamDescriptor,
-    ) -> Result<Option<Worker>, ()> {
-        if !source.supports_byte_range || !live(source) {
-            return Ok(None);
+        source: &mut OpenedSource,
+    ) -> Result<(Option<Worker>, Option<MediaStreamDescriptor>), ()> {
+        if !source.descriptor.supports_byte_range || !live(&source.descriptor) {
+            return Ok((None, None));
         }
         let workers = self.state.plugins.by_category("playback_transform");
         if workers.is_empty() {
-            return Ok(None);
+            return Ok((None, None));
         }
         let grants = async {
             for entry in workers {
@@ -70,22 +72,34 @@ impl Inspection<'_> {
             .await
             .ok()
             .flatten();
-        if live(source) {
+        let mut worker_input = None;
+        if live(&source.descriptor) {
             let key = cache::key(
                 self.state,
-                id.user,
-                id.profile,
+                pending.id.user,
+                pending.id.profile,
                 self.refs,
                 self.candidates,
                 &chosen.candidate,
             );
+            let probe_plugin = worker
+                .as_ref()
+                .filter(|w| w.probe)
+                .map(|w| w.snapshot.plugin_id.as_str());
+            if probe_plugin.is_some()
+                && let Ok(relayed) =
+                    mint_stream_grant(self.state, pending, source, GrantAudience::Internal).await
+            {
+                worker_input = Some(relayed);
+            }
             let probe = Probe {
                 state: self.state,
-                source,
-                plugin: worker
-                    .as_ref()
-                    .filter(|w| w.probe)
-                    .map(|w| w.snapshot.plugin_id.as_str()),
+                source: worker_input.as_ref().unwrap_or(&source.descriptor),
+                plugin: if worker_input.is_some() {
+                    probe_plugin
+                } else {
+                    None
+                },
             };
             let ttl = self.policy.ranking.discovery_cache_ttl_seconds;
             if let Ok(Some(facts)) = timeout(INSPECTION_BUDGET, probe.cached(key, ttl)).await {
@@ -101,10 +115,10 @@ impl Inspection<'_> {
                     &self.policy.delivery,
                 );
                 *chosen = ranked.into_iter().next().ok_or(())?;
-                facts.describe(source);
+                facts.describe(&mut source.descriptor);
             }
         }
-        Ok(worker)
+        Ok((worker, worker_input))
     }
 }
 

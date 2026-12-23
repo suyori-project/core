@@ -27,7 +27,7 @@ use super::selection::{Selection, Target};
 use crate::auth_ctx::{require_caller, require_owned_profile};
 use crate::state::CoreState;
 use crate::store::playback_pg::PlaybackContext;
-use failover::{Attempt, Opened, Rejection, select_candidate_index};
+use failover::{Attempt, Opened, Rejection, candidate_order, select_candidate_index};
 
 struct Trace<'a> {
     state: &'a CoreState,
@@ -83,6 +83,11 @@ pub(super) async fn resolve_playback_impl(
 ) -> ServiceResult<ResolvePlaybackResponse> {
     let caller = require_caller(state, &ctx).await?;
     let profile = require_owned_profile(state, &caller, &req.profile_id).await?;
+    if state.effective_config.config.media_relay.is_none() || state.relay_signer.is_none() {
+        return Err(ConnectError::failed_precondition(
+            "media_relay must be configured for server-mediated playback delivery",
+        ));
+    }
     let excluded = recovery::validate(&req.exclude_option_ids, req.preferred_option_id.as_deref())?;
     if (req.acquire_uncached || req.acquisition_session_id.is_some())
         && req.client.as_option().is_none()
@@ -238,10 +243,15 @@ impl Session {
                     "preferred_option",
                     "try the viewer's preferred option first",
                 )
-            } else {
+            } else if !worker {
                 (
                     "direct_play_preference",
                     "try a directly playable option before an unavailable transform",
+                )
+            } else {
+                (
+                    "alternative_candidate",
+                    "prefer compatible alternative release over last-resort video transcode",
                 )
             };
             decisions.push(FallbackDecisionRecord {
@@ -259,13 +269,51 @@ impl Session {
             capabilities,
             client: &client,
         };
+        let order = candidate_order(&ranked, first, preferred.is_some());
+        let max_attempts = policy.delivery.max_failover_attempts.max(1) as usize;
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(policy.delivery.resolution_deadline_ms.max(100));
+        let mut attempts_used = 0usize;
+        let mut deadline_exceeded = false;
+        let mut budget_exceeded = false;
+        let mut deferred_video_transcode: Vec<usize> = Vec::new();
         let mut withheld = BTreeSet::new();
         let mut last = Rejection::Source;
         let mut last_source = String::new();
-        for index in std::iter::once(first).chain((0..ranked.len()).filter(|&i| i != first)) {
+
+        for (pos, &index) in order.iter().enumerate() {
+            if attempts_used >= max_attempts {
+                budget_exceeded = true;
+                decisions.push(FallbackDecisionRecord {
+                    step: "failover_budget".into(),
+                    candidate_id: ranked[index].candidate.candidate_id.clone(),
+                    outcome: "rejected".into(),
+                    reason: format!("reached max_failover_attempts ({max_attempts})"),
+                });
+                break;
+            }
+            if tokio::time::Instant::now() >= deadline {
+                deadline_exceeded = true;
+                decisions.push(FallbackDecisionRecord {
+                    step: "resolution_deadline".into(),
+                    candidate_id: ranked[index].candidate.candidate_id.clone(),
+                    outcome: "rejected".into(),
+                    reason: format!(
+                        "exceeded resolution_deadline_ms ({})",
+                        policy.delivery.resolution_deadline_ms
+                    ),
+                });
+                break;
+            }
+            let remaining_higher_fidelity = order[pos + 1..]
+                .iter()
+                .any(|&i| ranked[i].predicted_mode != DeliveryMode::VideoTranscode);
+            let is_explicit_pref = preferred.is_some() && pos == 0;
+            let allow_video_transcode = is_explicit_pref || !remaining_higher_fidelity;
+
             let chosen = &mut ranked[index];
             last_source.clone_from(&chosen.candidate.source_plugin_id);
-            if first != index {
+            if pos > 0 {
                 decisions.push(FallbackDecisionRecord {
                     step: "failover".into(),
                     candidate_id: chosen.candidate.candidate_id.clone(),
@@ -273,10 +321,29 @@ impl Session {
                     reason: format!("trying next ranked option from {last_source}"),
                 });
             }
+            attempts_used += 1;
             let mut pending = PendingPlayback::new(state, profile.user_id, profile.profile_id);
-            let opened = match attempt.open(chosen, &mut pending, &mut decisions).await {
-                Ok(opened) => opened,
-                Err(rejection) => {
+            let open_res = tokio::time::timeout_at(
+                deadline,
+                attempt.open(chosen, &mut pending, &mut decisions, allow_video_transcode),
+            )
+            .await;
+            let opened = match open_res {
+                Ok(Ok(opened)) => opened,
+                Ok(Err(Rejection::DeferredVideoTranscode)) => {
+                    decisions.push(FallbackDecisionRecord {
+                        step: "alternative_candidate".into(),
+                        candidate_id: chosen.candidate.candidate_id.clone(),
+                        outcome: "deferred".into(),
+                        reason:
+                            "deferring last-resort video transcode until compatible alternatives are tried"
+                                .into(),
+                    });
+                    deferred_video_transcode.push(index);
+                    last = Rejection::Delivery;
+                    continue;
+                }
+                Ok(Err(rejection)) => {
                     self.excluded.insert(chosen.candidate.candidate_id.clone());
                     if rejection == Rejection::Guardrail {
                         withheld.insert(index);
@@ -287,10 +354,22 @@ impl Session {
                     }
                     continue;
                 }
+                Err(_) => {
+                    let _ = pending.rollback().await;
+                    deadline_exceeded = true;
+                    decisions.push(FallbackDecisionRecord {
+                        step: "resolution_deadline".into(),
+                        candidate_id: chosen.candidate.candidate_id.clone(),
+                        outcome: "rejected".into(),
+                        reason: format!(
+                            "candidate attempt exceeded resolution_deadline_ms ({})",
+                            policy.delivery.resolution_deadline_ms
+                        ),
+                    });
+                    break;
+                }
             };
             let chosen = &ranked[index];
-            // Measurements may change scores or reveal a previously unknown
-            // hard exclusion. Never offer that file again as a fallback.
             let mut eligible: Vec<_> = ranked
                 .iter()
                 .enumerate()
@@ -305,13 +384,104 @@ impl Session {
             pending.register(prepared.expires).await?;
             return Ok(prepared.response);
         }
-        let error = match last {
-            Rejection::Source if recovering => recovery::exhausted(),
-            Rejection::Guardrail | Rejection::Delivery => {
-                ConnectError::failed_precondition("no compatible delivery path for ranked options")
+
+        // Tier 6 pass: retry any candidates that were deferred for Tier 5 alternatives if budget remains.
+        if !deadline_exceeded && !budget_exceeded && last != Rejection::Cleanup {
+            for index in deferred_video_transcode {
+                if attempts_used >= max_attempts {
+                    decisions.push(FallbackDecisionRecord {
+                        step: "failover_budget".into(),
+                        candidate_id: ranked[index].candidate.candidate_id.clone(),
+                        outcome: "rejected".into(),
+                        reason: format!("reached max_failover_attempts ({max_attempts})"),
+                    });
+                    break;
+                }
+                if tokio::time::Instant::now() >= deadline {
+                    deadline_exceeded = true;
+                    decisions.push(FallbackDecisionRecord {
+                        step: "resolution_deadline".into(),
+                        candidate_id: ranked[index].candidate.candidate_id.clone(),
+                        outcome: "rejected".into(),
+                        reason: format!(
+                            "exceeded resolution_deadline_ms ({})",
+                            policy.delivery.resolution_deadline_ms
+                        ),
+                    });
+                    break;
+                }
+                let chosen = &mut ranked[index];
+                last_source.clone_from(&chosen.candidate.source_plugin_id);
+                decisions.push(FallbackDecisionRecord {
+                    step: "failover".into(),
+                    candidate_id: chosen.candidate.candidate_id.clone(),
+                    outcome: "attempted".into(),
+                    reason: "retrying deferred option with last-resort video transcode".into(),
+                });
+                attempts_used += 1;
+                let mut pending = PendingPlayback::new(state, profile.user_id, profile.profile_id);
+                let open_res = tokio::time::timeout_at(
+                    deadline,
+                    attempt.open(chosen, &mut pending, &mut decisions, true),
+                )
+                .await;
+                let opened = match open_res {
+                    Ok(Ok(opened)) => opened,
+                    Ok(Err(rejection)) => {
+                        self.excluded.insert(chosen.candidate.candidate_id.clone());
+                        last = rejection;
+                        if last == Rejection::Cleanup {
+                            break;
+                        }
+                        continue;
+                    }
+                    Err(_) => {
+                        let _ = pending.rollback().await;
+                        deadline_exceeded = true;
+                        decisions.push(FallbackDecisionRecord {
+                            step: "resolution_deadline".into(),
+                            candidate_id: chosen.candidate.candidate_id.clone(),
+                            outcome: "rejected".into(),
+                            reason: format!(
+                                "deferred attempt exceeded resolution_deadline_ms ({})",
+                                policy.delivery.resolution_deadline_ms
+                            ),
+                        });
+                        break;
+                    }
+                };
+                let chosen = &ranked[index];
+                let mut eligible: Vec<_> = ranked
+                    .iter()
+                    .enumerate()
+                    .filter_map(|(i, item)| (!withheld.contains(&i)).then_some(item))
+                    .collect();
+                eligible.sort_by(|a, b| a.preference_order(b));
+                let prepared = attempt
+                    .prepare(opened, &mut pending, profile, &eligible, chosen)
+                    .await;
+                trace_store.save(prepared.trace).await?;
+                pending.resources.context = Some(self.context(&chosen.candidate.candidate_id));
+                pending.register(prepared.expires).await?;
+                return Ok(prepared.response);
             }
-            Rejection::Source => ConnectError::unavailable("sources failed to deliver a stream"),
-            Rejection::Cleanup => ConnectError::unavailable("upstream session release pending"),
+        }
+
+        let error = if deadline_exceeded {
+            ConnectError::deadline_exceeded("playback resolution deadline exceeded")
+        } else {
+            match last {
+                Rejection::Source if recovering => recovery::exhausted(),
+                Rejection::Guardrail | Rejection::Delivery | Rejection::DeferredVideoTranscode => {
+                    ConnectError::failed_precondition(
+                        "no compatible delivery path for ranked options",
+                    )
+                }
+                Rejection::Source => {
+                    ConnectError::unavailable("sources failed to deliver a stream")
+                }
+                Rejection::Cleanup => ConnectError::unavailable("upstream session release pending"),
+            }
         };
         trace_store
             .failure(decisions, &last_source, "no candidate delivered", error)

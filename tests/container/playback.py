@@ -42,34 +42,15 @@ def media(stack):
         sub.chmod(0o644)
 
 
-def check_decode(stack, url, caption, *, fragmented=False):
-    status, prefix = get(url, Range="bytes=0-11999")
-    assert status == 206 and len(prefix) == 12_000
-    assert prefix[4:8] == b"ftyp"
-    if fragmented:
-        assert prefix.index(b"moof") < prefix.index(b"mdat")
-    else:
-        # A player can seek across the whole clip with just the first range.
-        index = run(
-            "ffprobe",
-            "-v",
-            "quiet",
-            "-f",
-            "mov",
-            "-select_streams",
-            "v:0",
-            "-show_entries",
-            "stream=duration,nb_frames",
-            "-of",
-            "json",
-            "pipe:0",
-            stdin=prefix,
-        )
-        video = json.loads(index)["streams"][0]
-        assert int(video["nb_frames"]) == 4 * 12
-        assert abs(float(video["duration"]) - 4) < 0.1
+def check_decode(stack, url, caption, *, fragmented=True):
+    assert url.startswith(f"http://{stack.media_relay}/media/streams/v1.")
     status, data = get(url)
-    assert status == 200 and data.startswith(prefix) and len(data) > len(prefix)
+    assert status == 200 and len(data) > 12_000
+    assert data[4:8] == b"ftyp"
+    if fragmented:
+        assert b"moov" in data[:12_000] and data.index(b"moof") < data.index(b"mdat")
+    status, prefix = get(url, Range="bytes=0-11999")
+    assert status == 206 and len(prefix) == 12_000 and data.startswith(prefix)
     status, chunk = get(url, Range="bytes=500-999")
     assert status == 206 and chunk == data[500:1000]
     target = stack.root / "video.mp4"

@@ -158,6 +158,7 @@ fn negotiation_failure_trace_preserves_prior_decisions_and_mismatch_without_urls
         max_h264_bit_depth: 0,
         max_audio_channels: 0,
         supports_direct_redirect: true,
+        ..Default::default()
     };
     let mut decisions = vec![FallbackDecisionRecord {
         step: "ranking".into(),
