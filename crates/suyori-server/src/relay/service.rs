@@ -295,8 +295,19 @@ impl RelayControlService for RelayControlServiceImpl {
                         }
                     }
                     _ = ticker.tick() => {
-                        if let Ok(head) = state.store.relay_revocation_head().await {
-                            last_seq = last_seq.max(head);
+                        if let Ok(head) = state.store.relay_revocation_head().await
+                            && head > last_seq
+                            && catch_up_revocations(
+                                &state,
+                                &tx,
+                                &mut last_seq,
+                                replay_buffer_size,
+                                "heartbeat_catchup",
+                            )
+                            .await
+                            .is_err()
+                        {
+                            break;
                         }
                         if tx.send(Ok(wrap_event(heartbeat_event(last_seq)))).await.is_err() {
                             break;
@@ -316,35 +327,17 @@ impl RelayControlService for RelayControlServiceImpl {
                             }
                             Ok(_) => {}
                             Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                                match state.store.relay_revocations_since(last_seq, replay_buffer_size).await {
-                                    Ok(ReplayOutcome::Events { events, head_sequence }) => {
-                                        for record in events {
-                                            if record.sequence > last_seq {
-                                                last_seq = record.sequence;
-                                                if tx.send(Ok(wrap_event(record_to_proto(&record)))).await.is_err() {
-                                                    return;
-                                                }
-                                            }
-                                        }
-                                        last_seq = last_seq.max(head_sequence);
-                                    }
-                                    Ok(ReplayOutcome::FullClear { head_sequence }) => {
-                                        last_seq = last_seq.max(head_sequence);
-                                        let clear = RevocationEvent {
-                                            sequence: last_seq,
-                                            kind: EnumValue::from(RevocationEventKind::REVOCATION_EVENT_KIND_FULL_CLEAR),
-                                            reason: "stream_lagged".into(),
-                                            emitted_at: MessageField::some(chrono_to_proto_ts(OffsetDateTime::now_utc())),
-                                            ..Default::default()
-                                        };
-                                        if tx.send(Ok(wrap_event(clear))).await.is_err() {
-                                            return;
-                                        }
-                                    }
-                                    Err(_) => {
-                                        let _ = tx.send(Err(ConnectError::unavailable("revocation catch-up failed"))).await;
-                                        break;
-                                    }
+                                if catch_up_revocations(
+                                    &state,
+                                    &tx,
+                                    &mut last_seq,
+                                    replay_buffer_size,
+                                    "stream_lagged",
+                                )
+                                .await
+                                .is_err()
+                                {
+                                    break;
                                 }
                             }
                             Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
@@ -633,6 +626,60 @@ async fn refresh_upstream(
             let expires = stream.expires_at.as_option().and_then(proto_ts_to_offset);
             let headers = stream.required_headers.into_iter().collect();
             Ok((stream.stream_url, headers, expires, session_handle))
+        }
+    }
+}
+
+async fn catch_up_revocations(
+    state: &CoreState,
+    tx: &mpsc::Sender<Result<WatchRevocationsResponse, ConnectError>>,
+    last_seq: &mut u64,
+    replay_buffer_size: usize,
+    reason: &str,
+) -> Result<(), ()> {
+    match state
+        .store
+        .relay_revocations_since(*last_seq, replay_buffer_size)
+        .await
+    {
+        Ok(ReplayOutcome::Events {
+            events,
+            head_sequence,
+        }) => {
+            for record in events {
+                if record.sequence > *last_seq {
+                    *last_seq = record.sequence;
+                    if tx
+                        .send(Ok(wrap_event(record_to_proto(&record))))
+                        .await
+                        .is_err()
+                    {
+                        return Err(());
+                    }
+                }
+            }
+            *last_seq = (*last_seq).max(head_sequence);
+            Ok(())
+        }
+        Ok(ReplayOutcome::FullClear { head_sequence }) => {
+            *last_seq = (*last_seq).max(head_sequence);
+            let clear = RevocationEvent {
+                sequence: *last_seq,
+                kind: EnumValue::from(RevocationEventKind::REVOCATION_EVENT_KIND_FULL_CLEAR),
+                reason: reason.to_owned(),
+                emitted_at: MessageField::some(chrono_to_proto_ts(OffsetDateTime::now_utc())),
+                ..Default::default()
+            };
+            if tx.send(Ok(wrap_event(clear))).await.is_err() {
+                return Err(());
+            }
+            Ok(())
+        }
+        Err(_) => {
+            let _ = tx
+                .send(Err(ConnectError::unavailable("revocation catch-up failed")))
+                .await;
+            Err(())
         }
     }
 }

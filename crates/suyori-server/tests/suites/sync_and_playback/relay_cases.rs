@@ -663,21 +663,46 @@ async fn relay_control_service_auth_resolve_renew_and_active_revocation_end_to_e
     assert_eq!(stop_ev.session_id, replacement.session_id);
     assert_eq!(stop_ev.reason, "session_stopped");
 
-    // Fresh replica connecting with after_sequence=0 jumps straight to head with immediate HEARTBEAT.
-    let mut fresh = relay
+    // Replica connecting or reconnecting with after_sequence=0 must replay retained
+    // revocations before sending the immediate HEARTBEAT at head so a reconnect from
+    // sequence 0 after a Core restart can never skip an active revocation.
+    let mut from_zero = relay
         .watch_revocations(WatchRevocationsRequest {
             relay_instance_id: "relay-fresh".into(),
             after_sequence: 0,
             ..Default::default()
         })
         .await
-        .expect("fresh watch opens");
-    let f1 = fresh.message().await.unwrap().unwrap().to_owned_message();
+        .expect("from_zero watch opens");
+    let z1 = from_zero
+        .message()
+        .await
+        .unwrap()
+        .unwrap()
+        .to_owned_message();
+    let z2 = from_zero
+        .message()
+        .await
+        .unwrap()
+        .unwrap()
+        .to_owned_message();
+    let z3 = from_zero
+        .message()
+        .await
+        .unwrap()
+        .unwrap()
+        .to_owned_message();
+    assert_eq!(z1.event.as_option().unwrap().sequence, 1);
+    assert_eq!(z2.event.as_option().unwrap().sequence, 2);
     assert_eq!(
-        f1.event.as_option().unwrap().kind,
+        z2.event.as_option().unwrap().kind,
+        EnumValue::from(RevocationEventKind::REVOCATION_EVENT_KIND_SESSION_REVOKED)
+    );
+    assert_eq!(
+        z3.event.as_option().unwrap().kind,
         EnumValue::from(RevocationEventKind::REVOCATION_EVENT_KIND_HEARTBEAT)
     );
-    assert_eq!(f1.event.as_option().unwrap().sequence, 2);
+    assert_eq!(z3.event.as_option().unwrap().sequence, 2);
 
     // Reconnecting replica passing after_sequence=1 replays missed revocation #2 + immediate HEARTBEAT.
     let mut replay = relay
