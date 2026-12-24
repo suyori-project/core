@@ -220,20 +220,18 @@ def main():
             )
             gate.reject_first = False
 
-            # Transient upstream 503 + Retry-After: 1 must recover cleanly on retry without
-            # bumping relay_grants.revision. Pinned media-relay images prior to 503 passthrough
-            # surface 502 on the initial attempt; accept 502 or 503 here until the pin advances.
+            # Transient upstream 503 + Retry-After: 1 must pass through cleanly as 503 with an
+            # empty no-store body and recover on retry without bumping relay_grants.revision.
             gate.transient_503 = True
             try:
                 get(stream["streamUrl"], Range="bytes=0-1023")
             except HTTPError as exc:
-                assert exc.code in (502, 503), f"expected 502/503 on transient 503, got {exc.code}"
-                if exc.code == 503:
-                    assert exc.headers.get("Retry-After") == "1"
-                    assert exc.headers.get("Cache-Control") == "no-store"
-                    assert exc.read() == b""
+                assert exc.code == 503, f"expected 503 on transient 503, got {exc.code}"
+                assert exc.headers.get("Retry-After") == "1"
+                assert exc.headers.get("Cache-Control") == "no-store"
+                assert exc.read() == b""
             else:
-                raise AssertionError("expected transient 503/502 response before retry")
+                raise AssertionError("expected transient 503 response before retry")
             assert gate.sent_503 == 1
             gate.transient_503 = False
             status, retry_chunk = get(stream["streamUrl"], Range="bytes=0-1023")
