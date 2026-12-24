@@ -21,11 +21,11 @@ RUNNER = os.environ.get(
 )
 WORKER = os.environ.get(
     "WORKER_IMAGE",
-    "ghcr.io/suyori-project/worker-ffmpeg@sha256:4e5f4a183e41bf02b98b45b1b5a668df98a149792de98af38dbe6c93c3fba8e1",
+    "ghcr.io/suyori-project/worker-ffmpeg@sha256:a65ed15a5fe472244cceec7ef1fb4f53f336fe482bc26d3e0133e39211d4d274",
 )
 RELAY = os.environ.get(
     "RELAY_IMAGE",
-    "ghcr.io/suyori-project/media-relay@sha256:3846aef90d56b88549737f457e8447338db6b83dffe7ac8ff59bfe1a94f24219",
+    "ghcr.io/suyori-project/media-relay@sha256:4d858e8af85469e02eaef6e7cbc81042140a6961a35a0484e94180c1009cacce",
 )
 ORIGIN = "https://player.example.org"
 

@@ -138,11 +138,22 @@ def direct(stack):
     for key in ("a", "b"):
         run(ENGINE, "restart", "-t", "3", stack.containers[key])
         wait_for(lambda key=key: get(f"http://{getattr(stack, key)}/readyz")[0] == 200)
+    wait_for(lambda: get(f"http://{stack.media_relay}/readyz")[0] == 200)
     enriched(stack.pick())
     assert not stack.pick(actor=1).get("audioLanguages")
     assert stack.counts() == (1, 2, 0)
     stack.call(stack.session(first), "StopPlaybackSession", actor=1, error="permission_denied")
     stack.stop(first)
+    # Wait for media-relay to finish reconnecting WatchRevocations after the Core restarts
+    # above, then assert every URL is strictly rejected with 403/404/410.
+    def _all_revoked():
+        try:
+            revoked(urls)
+        except AssertionError:
+            return False
+        return True
+
+    wait_for(_all_revoked, timeout=15)
     revoked(urls)
     assert sheet_urls(stack, second) == peers and active(stack) == 1
     print("Two replicas shared one probe. Independent direct sheets, captions, restart and ownership passed")
