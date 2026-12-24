@@ -52,6 +52,16 @@ pub(crate) enum GrantAudience {
     Internal,
 }
 
+/// Upstream origin profile governing `RelayDestinationPolicy.upstream_timeout_ms`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub(crate) enum UpstreamTimeoutProfile {
+    /// Ordinary direct source or storage origin (tight default timeout).
+    #[default]
+    Direct,
+    /// Progressive transform stream or worker-served subtitle/asset origin.
+    ProgressiveTransform,
+}
+
 /// Specification for issuing one opaque `/media/` stream or asset grant.
 pub(crate) struct GrantRequest {
     pub session_id: Uuid,
@@ -65,6 +75,7 @@ pub(crate) struct GrantRequest {
     pub upstream_expires_at: Option<OffsetDateTime>,
     pub session_expires_at: Option<OffsetDateTime>,
     pub allow_private_upstream: bool,
+    pub timeout_profile: UpstreamTimeoutProfile,
     pub renewal: Option<RenewalRecipe>,
 }
 
@@ -173,8 +184,15 @@ pub(crate) async fn issue_grant(
     }
 
     let grant_id = format!("rg_{}", Uuid::now_v7().simple());
-    let destination_policy =
-        derive_destination_policy(&req.upstream_url, req.allow_private_upstream);
+    let upstream_timeout_ms = match req.timeout_profile {
+        UpstreamTimeoutProfile::Direct => relay_cfg.upstream_timeout_ms,
+        UpstreamTimeoutProfile::ProgressiveTransform => relay_cfg.transform_upstream_timeout_ms,
+    };
+    let destination_policy = derive_destination_policy(
+        &req.upstream_url,
+        req.allow_private_upstream,
+        upstream_timeout_ms,
+    );
     let payload = StoredRelayGrant {
         upstream_url: req.upstream_url,
         upstream_headers: req.upstream_headers,
@@ -289,6 +307,7 @@ async fn publish_revocation(state: &CoreState, record: store::RevocationRecord) 
 fn derive_destination_policy(
     upstream_url: &str,
     allow_private_upstream: bool,
+    upstream_timeout_ms: u32,
 ) -> StoredDestinationPolicy {
     let parsed = reqwest::Url::parse(upstream_url).ok();
     let is_https = parsed
@@ -304,7 +323,7 @@ fn derive_destination_policy(
         max_redirects: if allow_private_upstream { 0 } else { 5 },
         allow_cross_host_redirects: !allow_private_upstream,
         require_tls: is_https && !allow_private_upstream,
-        upstream_timeout_ms: 15_000,
+        upstream_timeout_ms,
     }
 }
 

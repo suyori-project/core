@@ -106,6 +106,13 @@ pub struct MediaRelayConfig {
     /// Mounted `file://` key used by Core to sign `/media/` tickets and by `media-relay` to
     /// validate them locally.
     pub ticket_signing_key_file: String,
+    /// Upstream connect/header timeout in milliseconds for direct source and storage grants.
+    #[serde(default = "default_upstream_timeout_ms")]
+    pub upstream_timeout_ms: u32,
+    /// Upstream connect/header timeout in milliseconds for progressive transform stream and
+    /// worker-served subtitle/font/trickplay asset grants. Must exceed worker progressive wait limits.
+    #[serde(default = "default_transform_upstream_timeout_ms")]
+    pub transform_upstream_timeout_ms: u32,
     /// Active cross-replica revocation stream configuration.
     #[serde(default)]
     pub revocation: RelayRevocationConfig,
@@ -268,6 +275,12 @@ const fn default_max_concurrency() -> usize {
 }
 const fn default_ticket_ttl_seconds() -> u64 {
     900
+}
+const fn default_upstream_timeout_ms() -> u32 {
+    15_000
+}
+const fn default_transform_upstream_timeout_ms() -> u32 {
+    30_000
 }
 const fn default_relay_heartbeat_seconds() -> u64 {
     15

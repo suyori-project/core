@@ -371,8 +371,21 @@ delivery_policies:
     let eff = ServerConfig::from_yaml_str(&with_relay).expect("valid media_relay config");
     let relay = eff.config.media_relay.as_ref().expect("media_relay parsed");
     assert_eq!(relay.ticket_ttl_seconds, 600);
+    assert_eq!(relay.upstream_timeout_ms, 15_000);
+    assert_eq!(relay.transform_upstream_timeout_ms, 30_000);
     assert_eq!(relay.revocation.heartbeat_seconds, 10);
     assert_eq!(relay.revocation.replay_buffer_size, 2048);
+
+    // Explicit upstream timeout overrides parse and serialize cleanly.
+    let custom_timeouts = with_relay.replace(
+        "  ticket_ttl_seconds: 600\n",
+        "  ticket_ttl_seconds: 600\n  upstream_timeout_ms: 12000\n  transform_upstream_timeout_ms: 45000\n",
+    );
+    let custom_eff =
+        ServerConfig::from_yaml_str(&custom_timeouts).expect("valid timeout overrides");
+    let custom_relay = custom_eff.config.media_relay.as_ref().unwrap();
+    assert_eq!(custom_relay.upstream_timeout_ms, 12_000);
+    assert_eq!(custom_relay.transform_upstream_timeout_ms, 45_000);
     assert_eq!(
         eff.config.delivery_policies["bounded"].max_failover_attempts,
         4
@@ -403,6 +416,22 @@ delivery_policies:
         format!("{SAMPLE_CONFIG}\ndelivery_policies:\n  bad:\n    resolution_deadline_ms: 50"),
         format!("{SAMPLE_CONFIG}\ndelivery_policies:\n  bad:\n    resolution_deadline_ms: 120001"),
         with_relay.replace("file:///run/secrets/relay/signing-key", "inline-secret"),
+        with_relay.replace(
+            "  ticket_ttl_seconds: 600\n",
+            "  ticket_ttl_seconds: 600\n  upstream_timeout_ms: 500\n",
+        ),
+        with_relay.replace(
+            "  ticket_ttl_seconds: 600\n",
+            "  ticket_ttl_seconds: 600\n  upstream_timeout_ms: 120001\n",
+        ),
+        with_relay.replace(
+            "  ticket_ttl_seconds: 600\n",
+            "  ticket_ttl_seconds: 600\n  transform_upstream_timeout_ms: 500\n",
+        ),
+        with_relay.replace(
+            "  ticket_ttl_seconds: 600\n",
+            "  ticket_ttl_seconds: 600\n  transform_upstream_timeout_ms: 300001\n",
+        ),
     ] {
         assert!(
             ServerConfig::from_yaml_str(&bad).is_err(),

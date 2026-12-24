@@ -156,6 +156,20 @@
           "$ref": "#/$defs/secretFileUri",
           "description": "Mounted file:// key used by Core to sign /media/ tickets and by media-relay to validate them locally."
         },
+        "upstream_timeout_ms": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 120000,
+          "default": 15000,
+          "description": "Upstream connect and response-header timeout in milliseconds for direct source and storage relay grants."
+        },
+        "transform_upstream_timeout_ms": {
+          "type": "integer",
+          "minimum": 1000,
+          "maximum": 300000,
+          "default": 30000,
+          "description": "Upstream connect and response-header timeout in milliseconds for progressive transform stream and worker-served asset relay grants. Should strictly exceed worker progressive wait limits."
+        },
         "revocation": {
           "type": "object",
           "additionalProperties": false,

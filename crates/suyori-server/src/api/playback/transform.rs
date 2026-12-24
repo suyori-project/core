@@ -21,7 +21,7 @@ pub(super) use worker::{Worker, capabilities};
 
 use crate::api::conversions::proto_ts_to_offset;
 use crate::registry::chrono_to_proto_ts;
-use crate::relay::{GrantAudience, GrantRequest, TicketKind, issue_grant};
+use crate::relay::{GrantAudience, GrantRequest, TicketKind, UpstreamTimeoutProfile, issue_grant};
 use crate::state::CoreState;
 
 use super::cleanup::PendingPlayback;
@@ -72,6 +72,7 @@ pub(super) async fn mint_stream_grant(
                 .and_then(proto_ts_to_offset),
             session_expires_at: None,
             allow_private_upstream: source.allow_private_upstream,
+            timeout_profile: UpstreamTimeoutProfile::Direct,
             renewal: source.renewal.clone(),
         },
     )
@@ -297,6 +298,7 @@ impl Delivery<'_> {
                     upstream_expires_at: worker_expires,
                     session_expires_at: None,
                     allow_private_upstream: true,
+                    timeout_profile: UpstreamTimeoutProfile::ProgressiveTransform,
                     renewal: None,
                 },
             )

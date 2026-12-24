@@ -32,6 +32,14 @@ class UpstreamGate(BaseHTTPRequestHandler):
             self.send_header("Content-Length", "0")
             self.end_headers()
             return
+        if gate.transient_503 and gate.sent_503 == 0:
+            gate.sent_503 += 1
+            self.send_response(503)
+            self.send_header("Retry-After", "1")
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("Content-Length", "0")
+            self.end_headers()
+            return
 
         conn = http.client.HTTPConnection(gate.runner_addr, timeout=15)
         try:
@@ -98,6 +106,26 @@ class RelayStack(Stack):
         super().start(key, *args)
 
 
+def resolve_grant_timeout_ms(stack, url, expected_kind):
+    segment = "streams" if expected_kind == "RELAY_GRANT_KIND_STREAM" else "assets"
+    prefix = f"http://{stack.media_relay}/media/{segment}/"
+    assert url.startswith(prefix), f"expected {prefix} prefix on {url}"
+    ticket = url[len(prefix) :]
+    auth_token = (stack.root / "core" / "relay-auth").read_text().strip()
+    grant = rpc(
+        stack.control_a,
+        "RelayControlService/ResolveRelayGrant",
+        {
+            "ticket": ticket,
+            "expectedKind": expected_kind,
+            "relayInstanceId": "relay-test-check",
+        },
+        auth_token,
+        namespace="relay",
+    )["grant"]
+    return int(grant["destinationPolicy"]["upstreamTimeoutMs"])
+
+
 def main():
     providers = ThreadingHTTPServer(("127.0.0.1", 0), Providers)
     threading.Thread(target=providers.serve_forever, daemon=True).start()
@@ -106,6 +134,8 @@ def main():
     gate.reject_first = False
     gate.reject_once_path = None
     gate.rejected_403 = 0
+    gate.transient_503 = False
+    gate.sent_503 = 0
     gate.served_ok = 0
     gate.trickle = False
     gate.trickle_started = threading.Event()
@@ -165,6 +195,13 @@ def main():
             assert not stream.get("requiredHeaders")
             sidecar = next(t for t in resolved["subtitles"] if t["format"] == "vtt")
             assert sidecar["url"].startswith(relay_prefix + "assets/v1.")
+            assert (
+                resolve_grant_timeout_ms(stack, stream["streamUrl"], "RELAY_GRANT_KIND_STREAM")
+                == 15000
+            )
+            assert (
+                resolve_grant_timeout_ms(stack, sidecar["url"], "RELAY_GRANT_KIND_ASSET") == 15000
+            )
             status, caption = get(sidecar["url"])
             assert status == 200 and b"Relayed sidecar caption" in caption
 
@@ -182,6 +219,31 @@ def main():
                 == "2"
             )
             gate.reject_first = False
+
+            # Transient upstream 503 + Retry-After: 1 must recover cleanly on retry without
+            # bumping relay_grants.revision. Pinned media-relay images prior to 503 passthrough
+            # surface 502 on the initial attempt; accept 502 or 503 here until the pin advances.
+            gate.transient_503 = True
+            try:
+                get(stream["streamUrl"], Range="bytes=0-1023")
+            except HTTPError as exc:
+                assert exc.code in (502, 503), f"expected 502/503 on transient 503, got {exc.code}"
+                if exc.code == 503:
+                    assert exc.headers.get("Retry-After") == "1"
+                    assert exc.headers.get("Cache-Control") == "no-store"
+                    assert exc.read() == b""
+            else:
+                raise AssertionError("expected transient 503/502 response before retry")
+            assert gate.sent_503 == 1
+            gate.transient_503 = False
+            status, retry_chunk = get(stream["streamUrl"], Range="bytes=0-1023")
+            assert status == 206 and retry_chunk == mp4_bytes[:1024]
+            assert (
+                stack.sql(
+                    f"SELECT MAX(revision) FROM relay_grants WHERE session_id='{sid}' AND kind='stream'"
+                )
+                == "2"
+            ), "transient 503 must not trigger a spurious RenewRelayGrant revision bump"
 
             # Verify ReportPlaybackProgress actually extends playback_sessions.expires_at on PostgreSQL.
             stack.sql(
@@ -289,6 +351,15 @@ def main():
             assert stack.runner not in remux_json and gate_addr not in remux_json and stack.worker not in remux_json
             urls = inspect_assets(stack, font, remuxed)
             assert all(u.startswith(relay_prefix) for u in urls)
+            remux_stream_url = remuxed["primaryStream"]["streamUrl"]
+            assert (
+                resolve_grant_timeout_ms(stack, remux_stream_url, "RELAY_GRANT_KIND_STREAM")
+                == 30000
+            )
+            for asset_url in urls:
+                if asset_url == remux_stream_url:
+                    continue
+                assert resolve_grant_timeout_ms(stack, asset_url, "RELAY_GRANT_KIND_ASSET") == 30000
             remux_sid = remuxed["primaryStream"]["sessionId"]
             assert rpc(
                 stack.b,
