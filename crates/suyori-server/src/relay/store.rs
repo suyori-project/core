@@ -592,7 +592,7 @@ impl DataStore {
                 let min_seq: Option<i64> = stats.try_get("min_seq").unwrap_or(None);
                 let max_seq: Option<i64> = stats.try_get("max_seq").unwrap_or(None);
                 let head = max_seq.and_then(|v| u64::try_from(v).ok()).unwrap_or(0);
-                if after_sequence == 0 || head <= after_sequence {
+                if head <= after_sequence {
                     return Ok(ReplayOutcome::Events {
                         events: Vec::new(),
                         head_sequence: head,
@@ -635,7 +635,7 @@ impl DataStore {
             Self::Memory(lock) => {
                 let guard = lock.read().await;
                 let head = guard.relay_revocation_seq;
-                if after_sequence == 0 || head <= after_sequence {
+                if head <= after_sequence {
                     return Ok(ReplayOutcome::Events {
                         events: Vec::new(),
                         head_sequence: head,
