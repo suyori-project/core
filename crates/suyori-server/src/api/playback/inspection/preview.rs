@@ -8,7 +8,7 @@ use super::{Worker, live};
 use crate::{
     api::conversions::proto_ts_to_offset,
     registry::{OptionalFeature, PluginRegistry, chrono_to_proto_ts},
-    relay::{GrantAudience, GrantRequest, TicketKind, issue_grant},
+    relay::{GrantAudience, GrantRequest, TicketKind, UpstreamTimeoutProfile, issue_grant},
     state::CoreState,
     store::playback_pg::Handle,
 };
@@ -117,6 +117,7 @@ pub(in crate::api::playback) async fn generate(
             upstream_expires_at: Some(expires),
             session_expires_at: None,
             allow_private_upstream: true,
+            timeout_profile: UpstreamTimeoutProfile::ProgressiveTransform,
             renewal: None,
         },
     )
@@ -141,6 +142,7 @@ pub(in crate::api::playback) async fn generate(
                 upstream_expires_at: Some(expires),
                 session_expires_at: None,
                 allow_private_upstream: true,
+                timeout_profile: UpstreamTimeoutProfile::ProgressiveTransform,
                 renewal: None,
             },
         )

@@ -90,6 +90,7 @@ pub(super) async fn enrich(
                             .and_then(crate::api::conversions::proto_ts_to_offset),
                         session_expires_at: None,
                         allow_private_upstream: true,
+                        timeout_profile: crate::relay::UpstreamTimeoutProfile::Direct,
                         renewal: Some(crate::relay::RenewalRecipe::Storage {
                             plugin: item.plugin.clone(),
                             item_id: item.id.clone(),

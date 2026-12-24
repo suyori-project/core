@@ -481,6 +481,14 @@ async fn relay_control_service_auth_resolve_renew_and_active_revocation_end_to_e
         .unwrap();
     assert_eq!(grant.revision, 1);
     assert!(grant.renewable);
+    assert_eq!(
+        grant
+            .destination_policy
+            .as_option()
+            .unwrap()
+            .upstream_timeout_ms,
+        15_000
+    );
     assert!(grant.upstream_url.contains("private-token-1"));
     assert_eq!(
         grant
@@ -1047,6 +1055,7 @@ async fn relay_policy_allows_in_cluster_plugin_origin_and_preserves_non_renewabl
             upstream_expires_at: Some(two_hours),
             session_expires_at: None,
             allow_private_upstream: same_origin,
+            timeout_profile: crate::relay::UpstreamTimeoutProfile::Direct,
             renewal: None,
         },
     )
@@ -1104,6 +1113,7 @@ async fn relay_policy_allows_in_cluster_plugin_origin_and_preserves_non_renewabl
             upstream_expires_at: Some(two_hours),
             session_expires_at: None,
             allow_private_upstream: external_origin,
+            timeout_profile: crate::relay::UpstreamTimeoutProfile::Direct,
             renewal: None,
         },
     )
@@ -1412,6 +1422,7 @@ async fn renew_relay_grant_scrubs_indexer_payload_uri_and_fails_closed_on_materi
             upstream_expires_at: Some(OffsetDateTime::now_utc() + time::Duration::seconds(300)),
             session_expires_at: None,
             allow_private_upstream: false,
+            timeout_profile: crate::relay::UpstreamTimeoutProfile::Direct,
             renewal: fail_recipe,
         },
     )
@@ -1437,6 +1448,439 @@ async fn renew_relay_grant_scrubs_indexer_payload_uri_and_fails_closed_on_materi
     assert_eq!(acq_err.code, ErrorCode::Unavailable);
     // Source plugin MUST NOT have been called with the un-scrubbed payload_uri!
     assert_eq!(source.seen_payload_uris.lock().await.len(), 2);
+
+    let _ = tx.send(());
+    let _ = task.await;
+}
+
+#[tokio::test]
+async fn progressive_transform_and_worker_asset_grants_use_raised_upstream_timeout() {
+    use suyori_contracts::suyori::plugin::v1::{SubtitleTrack, TrickplaySheet};
+
+    const WORKER_PROGRESSIVE_WAIT_CEILING_MS: u32 = 8_000;
+
+    struct AssetEmittingWorker {
+        last_source_url: Mutex<Option<String>>,
+    }
+
+    impl PlaybackTransformPluginService for AssetEmittingWorker {
+        async fn get_transform_capabilities<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _req: ServiceRequest<'_, GetTransformCapabilitiesRequest>,
+        ) -> ServiceResult<impl Encodable<GetTransformCapabilitiesResponse> + Send + use<'a>>
+        {
+            Ok(Response::new(GetTransformCapabilitiesResponse {
+                capabilities: MessageField::some(TransformCapabilities {
+                    supported_modes: vec![EnumValue::from(
+                        ProtoDeliveryMode::DELIVERY_MODE_LOSSLESS_REMUX,
+                    )],
+                    hardware_accel: vec![EnumValue::from(
+                        suyori_contracts::suyori::common::v1::HardwareAccelKind::HARDWARE_ACCEL_KIND_NONE,
+                    )],
+                    preserves_ass_subtitles: true,
+                    preserves_embedded_fonts: true,
+                    preserves_chapters: true,
+                    preserves_hdr_metadata: true,
+                    max_concurrent_sessions: 4,
+                    active_sessions: 0,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        }
+
+        async fn start_transform_session<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            req: ServiceRequest<'_, StartTransformSessionRequest>,
+        ) -> ServiceResult<impl Encodable<StartTransformSessionResponse> + Send + use<'a>> {
+            let source_url = req
+                .to_owned_message()
+                .source_stream
+                .into_option()
+                .map(|s| s.stream_url);
+            *self.last_source_url.lock().await = source_url;
+
+            let exp = MessageField::some(Timestamp {
+                seconds: OffsetDateTime::now_utc().unix_timestamp() + 3600,
+                nanos: 0,
+                ..Default::default()
+            });
+            let stream_url = "http://worker.internal:8085/sessions/tx-1/output.mp4".to_owned();
+            let output = MediaStreamDescriptor {
+                session_id: "tx-1".into(),
+                delivery_mode: EnumValue::from(ProtoDeliveryMode::DELIVERY_MODE_LOSSLESS_REMUX),
+                stream_url: stream_url.clone(),
+                container: "mp4".into(),
+                video_codec: "h264".into(),
+                audio_codec: "aac".into(),
+                hdr_profile: EnumValue::from(HdrProfile::HDR_PROFILE_SDR),
+                width: 1920,
+                height: 1080,
+                supports_byte_range: true,
+                expires_at: exp,
+                ..Default::default()
+            };
+            Ok(Response::new(StartTransformSessionResponse {
+                transform_session_id: "tx-1".into(),
+                active_mode: EnumValue::from(ProtoDeliveryMode::DELIVERY_MODE_LOSSLESS_REMUX),
+                playlist_or_stream_url: stream_url,
+                output_stream: MessageField::some(output),
+                embedded_subtitles: vec![SubtitleTrack {
+                    label: "English ASS".into(),
+                    language: "eng".into(),
+                    format: "ass".into(),
+                    url: Some("http://worker.internal:8085/sessions/tx-1/subs/0.ass".into()),
+                    font_urls: vec!["http://worker.internal:8085/sessions/tx-1/fonts/0.ttf".into()],
+                    ..Default::default()
+                }],
+                trickplay: MessageField::some(TrickplaySheet {
+                    interval_seconds: 10,
+                    tile_width: 160,
+                    tile_height: 90,
+                    columns: 5,
+                    rows: 5,
+                    vtt_url: Some("http://worker.internal:8085/sessions/tx-1/trickplay.vtt".into()),
+                    sprite_urls: vec![
+                        "http://worker.internal:8085/sessions/tx-1/sprite-0.jpg".into(),
+                    ],
+                    ..Default::default()
+                }),
+                ..Default::default()
+            }))
+        }
+
+        async fn stop_transform_session<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _req: ServiceRequest<'_, StopTransformSessionRequest>,
+        ) -> ServiceResult<impl Encodable<StopTransformSessionResponse> + Send + use<'a>> {
+            Ok(Response::new(StopTransformSessionResponse::default()))
+        }
+
+        async fn probe_media<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _req: ServiceRequest<'_, ProbeMediaRequest>,
+        ) -> ServiceResult<impl Encodable<ProbeMediaResponse> + Send + use<'a>> {
+            Err::<Response<ProbeMediaResponse>, _>(ConnectError::unimplemented("unused"))
+        }
+
+        async fn generate_trickplay<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _req: ServiceRequest<'_, GenerateTrickplayRequest>,
+        ) -> ServiceResult<impl Encodable<GenerateTrickplayResponse> + Send + use<'a>> {
+            Err::<Response<GenerateTrickplayResponse>, _>(ConnectError::unimplemented("unused"))
+        }
+
+        async fn plan_transform<'a>(
+            &'a self,
+            _ctx: RequestContext,
+            _req: ServiceRequest<'_, PlanTransformRequest>,
+        ) -> ServiceResult<impl Encodable<PlanTransformResponse> + Send + use<'a>> {
+            Err::<Response<PlanTransformResponse>, _>(ConnectError::unimplemented("unused"))
+        }
+    }
+
+    let indexer = Arc::new(MockIndexerPlugin {
+        candidates: vec![ReleaseCandidate {
+            candidate_id: "cand-mkv".into(),
+            title: "[Group] Show - 01 [1080p][H264][AAC].mkv".into(),
+            protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
+            indexer_name: "mock_indexer".into(),
+            size_bytes: 900_000_000,
+            ..Default::default()
+        }],
+    });
+    let source = Arc::new(ConfigurableSource {
+        calls: AtomicUsize::new(0),
+        fail_all: false,
+        delay_ms: 0,
+        emit_headers: false,
+        resolved: Mutex::new(Vec::new()),
+        released: Mutex::new(Vec::new()),
+    });
+    let worker = Arc::new(AssetEmittingWorker {
+        last_source_url: Mutex::new(None),
+    });
+    let router = PluginServiceExt::register(Arc::new(MockAuthPlugin), Router::new());
+    let router = IdentityPluginServiceExt::register(Arc::new(MockAuthPlugin), router);
+    let router = IndexerPluginServiceExt::register(indexer, router);
+    let router = SourcePluginServiceExt::register(source, router);
+    let router = PlaybackTransformPluginServiceExt::register(worker.clone(), router);
+    let (addr, tx, task) = spawn_router(router).await;
+
+    let plugins_yaml = format!(
+        r#"  - id: mock_identity
+    endpoint: "http://{addr}"
+    categories: ["identity"]
+  - id: indexer_mock
+    endpoint: "http://{addr}"
+    categories: ["indexer"]
+  - id: source_mock
+    endpoint: "http://{addr}"
+    categories: ["source"]
+  - id: worker_mock
+    endpoint: "http://{addr}"
+    categories: ["playback_transform"]"#
+    );
+
+    for (override_timeouts, expected_direct_ms, expected_transform_ms) in [
+        (false, 15_000_u32, 30_000_u32),
+        (true, 11_000_u32, 42_000_u32),
+    ] {
+        let cfg = if override_timeouts {
+            let yaml = format!(
+                r#"
+apiVersion: suyori.io/v1
+kind: ServerConfig
+server:
+  public_listen: "127.0.0.1:0"
+  ops_listen: "127.0.0.1:0"
+  ha_mode: false
+  cookie_secure: false
+database:
+  postgres:
+    dsn_file: "file:///run/secrets/pg-dsn"
+security:
+  token_encryption_key_file: "file:///run/secrets/token-kek"
+  session_signing_key_file: "file:///run/secrets/session-key"
+infrastructure:
+  event_bus: {{ backend: in_memory }}
+  client_transport: {{ backend: websocket }}
+  distributed_cache: {{ backend: in_memory }}
+  presence_store: {{ backend: in_memory }}
+  outbox_queue: {{ backend: postgres }}
+  lease_coordinator: {{ backend: in_memory }}
+identity:
+  default_provider_plugin_id: mock_identity
+  rbac:
+    roles:
+      owner:
+        ops_read: true
+        multi_profile: true
+        max_profiles: 4
+    group_mappings:
+      owners: [owner]
+media_relay:
+  public_base_url: "https://watch.example.test/media"
+  internal_base_url: "http://127.0.0.1:8082/media"
+  control_endpoint: "http://127.0.0.1:9091"
+  ticket_signing_key_file: "file:///run/secrets/relay-key"
+  control_auth_token_file: "file:///run/secrets/relay-auth"
+  ticket_ttl_seconds: 900
+  upstream_timeout_ms: {expected_direct_ms}
+  transform_upstream_timeout_ms: {expected_transform_ms}
+  revocation:
+    heartbeat_seconds: 15
+    replay_buffer_size: 64
+plugins:
+{plugins_yaml}
+"#
+            );
+            ServerConfig::from_yaml_str(&yaml).expect("valid timeout override ServerConfig")
+        } else {
+            build_relay_test_config(&plugins_yaml, "", true)
+        };
+        let state =
+            CoreState::new_in_memory(cfg, LoadedPresentation::default(), CoreSecrets::default())
+                .unwrap();
+        let media_id = Uuid::now_v7();
+        state
+            .upsert_canonical_media(seed_media(media_id), Vec::new())
+            .await
+            .unwrap();
+        let pub_t =
+            ServiceTransport::new(ConnectRpcService::new(build_public_router(state.clone())));
+        let relay_t = ServiceTransport::new(ConnectRpcService::new(build_relay_control_router(
+            state.clone(),
+        )));
+        let base_uri: Uri = "http://localhost".parse().unwrap();
+        let (owner_cfg, profile_id) = login_owner(&pub_t, &base_uri).await;
+        let resolved = PlaybackServiceClient::new(pub_t, owner_cfg)
+            .resolve_playback(ResolvePlaybackRequest {
+                profile_id: profile_id.to_string(),
+                canonical_media_id: media_id.to_string(),
+                client: MessageField::some(ClientCapabilities {
+                    direct_containers: vec!["mp4".into()],
+                    video_codecs: vec!["h264".into()],
+                    audio_codecs: vec!["aac".into()],
+                    max_height: 1080,
+                    supports_embedded_fonts: true,
+                    ..Default::default()
+                }),
+                ..Default::default()
+            })
+            .await
+            .expect("ResolvePlayback remux succeeds")
+            .into_view()
+            .to_owned_message();
+
+        let relay = RelayControlServiceClient::new(
+            relay_t,
+            ClientConfig::new(base_uri.clone()).with_protocol(Protocol::Connect),
+        );
+        let resolve_timeout = |url: &str, segment: &str, kind: RelayGrantKind| {
+            let relay = &relay;
+            let url = url.to_owned();
+            let segment = segment.to_owned();
+            async move {
+                let prefix = format!("https://watch.example.test/media/{segment}/");
+                let ticket = url
+                    .strip_prefix(&prefix)
+                    .unwrap_or_else(|| panic!("expected {prefix} prefix on {url}"))
+                    .to_owned();
+                relay
+                    .resolve_relay_grant(ResolveRelayGrantRequest {
+                        ticket,
+                        expected_kind: EnumValue::from(kind),
+                        relay_instance_id: "relay-1".into(),
+                        ..Default::default()
+                    })
+                    .await
+                    .expect("ResolveRelayGrant succeeds")
+                    .into_view()
+                    .to_owned_message()
+                    .grant
+                    .into_option()
+                    .unwrap()
+                    .destination_policy
+                    .into_option()
+                    .unwrap()
+                    .upstream_timeout_ms
+            }
+        };
+
+        // Internal worker-input grant uses the tight direct source timeout.
+        let internal_url = worker.last_source_url.lock().await.clone().unwrap();
+        let internal_ticket = internal_url
+            .strip_prefix("http://127.0.0.1:8082/media/streams/")
+            .expect("internal stream ticket prefix")
+            .to_owned();
+        let internal_timeout = relay
+            .resolve_relay_grant(ResolveRelayGrantRequest {
+                ticket: internal_ticket,
+                expected_kind: EnumValue::from(RelayGrantKind::RELAY_GRANT_KIND_STREAM),
+                relay_instance_id: "relay-1".into(),
+                ..Default::default()
+            })
+            .await
+            .expect("internal ResolveRelayGrant succeeds")
+            .into_view()
+            .to_owned_message()
+            .grant
+            .into_option()
+            .unwrap()
+            .destination_policy
+            .into_option()
+            .unwrap()
+            .upstream_timeout_ms;
+        assert_eq!(internal_timeout, expected_direct_ms);
+
+        // Progressive transform output stream & all worker-served assets use the raised timeout.
+        let primary = resolved.primary_stream.into_option().unwrap();
+        let transform_timeout = resolve_timeout(
+            &primary.stream_url,
+            "streams",
+            RelayGrantKind::RELAY_GRANT_KIND_STREAM,
+        )
+        .await;
+        assert_eq!(transform_timeout, expected_transform_ms);
+        assert!(transform_timeout > WORKER_PROGRESSIVE_WAIT_CEILING_MS);
+
+        assert_eq!(resolved.subtitles.len(), 1);
+        let sub_url = resolved.subtitles[0].url.as_deref().unwrap();
+        assert_eq!(
+            resolve_timeout(sub_url, "assets", RelayGrantKind::RELAY_GRANT_KIND_ASSET).await,
+            expected_transform_ms
+        );
+        for font_url in &resolved.font_urls {
+            assert_eq!(
+                resolve_timeout(font_url, "assets", RelayGrantKind::RELAY_GRANT_KIND_ASSET).await,
+                expected_transform_ms
+            );
+        }
+        let trickplay = resolved.trickplay.into_option().unwrap();
+        assert_eq!(
+            resolve_timeout(
+                trickplay.vtt_url.as_deref().unwrap(),
+                "assets",
+                RelayGrantKind::RELAY_GRANT_KIND_ASSET,
+            )
+            .await,
+            expected_transform_ms
+        );
+        for sprite_url in &trickplay.sprite_urls {
+            assert_eq!(
+                resolve_timeout(sprite_url, "assets", RelayGrantKind::RELAY_GRANT_KIND_ASSET).await,
+                expected_transform_ms
+            );
+        }
+
+        // Direct storage-origin sidecar asset grants stay on the tight direct timeout.
+        let sidecar = crate::relay::issue_grant(
+            &state,
+            crate::relay::GrantRequest {
+                session_id: Uuid::now_v7(),
+                kind: crate::relay::TicketKind::Asset,
+                audience: crate::relay::GrantAudience::Public,
+                upstream_url: "http://storage.internal:8081/sidecar.en.vtt".into(),
+                upstream_headers: Default::default(),
+                content_type: Some("text/vtt; charset=utf-8".into()),
+                content_length: None,
+                supports_byte_range: true,
+                upstream_expires_at: Some(OffsetDateTime::now_utc() + time::Duration::minutes(30)),
+                session_expires_at: None,
+                allow_private_upstream: true,
+                timeout_profile: crate::relay::UpstreamTimeoutProfile::Direct,
+                renewal: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolve_timeout(
+                &sidecar.url,
+                "assets",
+                RelayGrantKind::RELAY_GRANT_KIND_ASSET,
+            )
+            .await,
+            expected_direct_ms
+        );
+
+        // Standalone worker trickplay preview assets use the raised progressive transform timeout.
+        let preview_asset = crate::relay::issue_grant(
+            &state,
+            crate::relay::GrantRequest {
+                session_id: Uuid::now_v7(),
+                kind: crate::relay::TicketKind::Asset,
+                audience: crate::relay::GrantAudience::Public,
+                upstream_url: "http://worker.internal:8085/previews/p1/trickplay.vtt".into(),
+                upstream_headers: Default::default(),
+                content_type: Some("text/vtt; charset=utf-8".into()),
+                content_length: None,
+                supports_byte_range: true,
+                upstream_expires_at: Some(OffsetDateTime::now_utc() + time::Duration::minutes(30)),
+                session_expires_at: None,
+                allow_private_upstream: true,
+                timeout_profile: crate::relay::UpstreamTimeoutProfile::ProgressiveTransform,
+                renewal: None,
+            },
+        )
+        .await
+        .unwrap();
+        assert_eq!(
+            resolve_timeout(
+                &preview_asset.url,
+                "assets",
+                RelayGrantKind::RELAY_GRANT_KIND_ASSET,
+            )
+            .await,
+            expected_transform_ms
+        );
+    }
 
     let _ = tx.send(());
     let _ = task.await;

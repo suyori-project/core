@@ -8,7 +8,7 @@ use suyori_contracts::suyori::api::v1::ResolvePlaybackResponse;
 use suyori_contracts::suyori::plugin::v1::StartTransformSessionResponse;
 use time::OffsetDateTime;
 
-use crate::relay::{GrantAudience, GrantRequest, TicketKind, issue_grant};
+use crate::relay::{GrantAudience, GrantRequest, TicketKind, UpstreamTimeoutProfile, issue_grant};
 use crate::state::CoreState;
 
 use super::super::cleanup::PendingPlayback;
@@ -164,6 +164,7 @@ async fn mint_worker_asset(
             upstream_expires_at,
             session_expires_at: None,
             allow_private_upstream: true,
+            timeout_profile: UpstreamTimeoutProfile::ProgressiveTransform,
             renewal: None,
         },
     )
