@@ -141,36 +141,57 @@ fn compatible_output(output: &MediaStreamDescriptor, client: &ClientCapabilities
                 .iter()
                 .any(|name| canonical_codec(name) == canonical_codec(codec))
     };
+    let matches_any = |native: &[String], supplemental: &[String], codec: &str| {
+        matches(native, codec) || matches(supplemental, codec)
+    };
     let hdr = output.hdr_profile.as_known().map(hdr_name);
     let hdr_ok = if client.hdr_profiles.is_empty() {
-        hdr == Some("sdr")
+        hdr == Some("sdr") || (client.supports_tone_mapping && hdr.is_some())
     } else {
         hdr.is_some()
-            && client
+            && (client
                 .hdr_profiles
                 .iter()
                 .any(|p| p.as_known().map(hdr_name) == hdr)
+                || client.supports_tone_mapping)
     };
     !output.container.is_empty()
         && client
             .direct_containers
             .iter()
             .any(|c| normalize_container(c) == normalize_container(&output.container))
-        && matches(&client.video_codecs, &output.video_codec)
-        && matches(&client.audio_codecs, &output.audio_codec)
+        && matches_any(
+            &client.video_codecs,
+            &client.supplemental_video_codecs,
+            &output.video_codec,
+        )
+        && matches_any(
+            &client.audio_codecs,
+            &client.supplemental_audio_codecs,
+            &output.audio_codec,
+        )
         && (client.max_height == 0 || output.height <= client.max_height)
         && hdr_ok
 }
 
 pub(in crate::api::playback) fn canonical_codec(name: &str) -> String {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "h265" | "hev1" | "hvc1" | "x265" => "hevc".into(),
-        "avc" | "avc1" | "x264" => "h264".into(),
-        "av01" => "av1".into(),
-        "vp09" => "vp9".into(),
-        "ec-3" | "e-ac-3" => "eac3".into(),
-        "ac-3" => "ac3".into(),
-        other => other.to_owned(),
+    let normalized = name.trim().to_ascii_lowercase();
+    match normalized.as_str() {
+        "mp4a.a5" => return "ac3".into(),
+        "mp4a.a6" => return "eac3".into(),
+        _ => {}
+    }
+    let base = normalized.split('.').next().unwrap_or(&normalized);
+    match base {
+        "h265" | "hev1" | "hvc1" | "x265" | "hevc" => "hevc".into(),
+        "avc" | "avc1" | "avc3" | "x264" | "h264" => "h264".into(),
+        "av01" | "av1" => "av1".into(),
+        "vp09" | "vp9" => "vp9".into(),
+        "mp4a" | "aac" => "aac".into(),
+        "opus" => "opus".into(),
+        "ec-3" | "e-ac-3" | "eac3" => "eac3".into(),
+        "ac-3" | "ac3" => "ac3".into(),
+        _ => normalized,
     }
 }
 

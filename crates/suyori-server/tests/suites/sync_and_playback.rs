@@ -212,3 +212,6 @@ mod transform_cases;
 
 #[path = "sync_and_playback/tier6_deferral_cases.rs"]
 mod tier6_deferral_cases;
+
+#[path = "sync_and_playback/hls_preemption_breaker_cases.rs"]
+mod hls_preemption_breaker_cases;

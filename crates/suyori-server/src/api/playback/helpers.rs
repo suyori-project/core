@@ -51,9 +51,10 @@ pub(super) fn file_extension(path: &str) -> Option<&str> {
 }
 
 pub(super) fn normalize_container(raw: &str) -> String {
-    match raw.to_ascii_lowercase().as_str() {
+    match raw.trim().to_ascii_lowercase().as_str() {
         "matroska" | "x-matroska" => "mkv".into(),
         "fmp4" => "mp4".into(),
+        "m3u8" | "hls-fmp4" | "hls-ts" | "application/vnd.apple.mpegurl" => "hls".into(),
         other => other.to_owned(),
     }
 }

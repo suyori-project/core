@@ -157,21 +157,26 @@ pub(super) async fn resolve(
     plugin: &str,
     request: ResolveStreamRequest,
 ) -> Result<Option<ResolveStreamResponse>, ()> {
-    state
+    match state
         .plugins
-        .execute_guarded(plugin, |cfg| async move {
-            let client =
-                SourcePluginServiceClient::new(PluginRegistry::http_client_for(&cfg)?, cfg);
-            match client.resolve_stream(request).await {
-                Ok(r) => Ok(Some(r.into_view().to_owned_message())),
-                Err(err) if err.code == suyori_contracts::connectrpc::ErrorCode::NotFound => {
-                    Ok(None)
-                }
-                Err(_) => Err("source ResolveStream failed".to_owned()),
-            }
+        .execute_connect_guarded(plugin, |cfg| async move {
+            let http = PluginRegistry::http_client_for(&cfg).map_err(|_| {
+                suyori_contracts::connectrpc::ConnectError::internal(
+                    "source HTTP client initialization failed",
+                )
+            })?;
+            let client = SourcePluginServiceClient::new(http, cfg);
+            client
+                .resolve_stream(request)
+                .await
+                .map(|r| r.into_view().to_owned_message())
         })
         .await
-        .map_err(|_| ())
+    {
+        Ok(Ok(response)) => Ok(Some(response)),
+        Ok(Err(err)) if err.code == suyori_contracts::connectrpc::ErrorCode::NotFound => Ok(None),
+        Ok(Err(_)) | Err(_) => Err(()),
+    }
 }
 
 pub(super) fn accept(

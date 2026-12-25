@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::{DataStore, SecretCipher};
 
-#[derive(Clone, Serialize, Deserialize)]
+#[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub(crate) struct Handle {
     pub plugin: String,
     pub id: String,
@@ -413,6 +413,37 @@ impl DataStore {
             #[cfg(test)]
             Self::Memory(lock)=>lock.read().await.playback_sessions.iter()
                 .filter_map(|(&id,row)|(row.profile==profile).then_some(id)).collect(),
+        };
+        Ok(ids
+            .into_iter()
+            .map(|id| PlaybackId { id, user, profile })
+            .collect())
+    }
+
+    pub(crate) async fn live_owned_playbacks(
+        &self,
+        user: Uuid,
+        profile: Uuid,
+    ) -> Result<Vec<PlaybackId>, String> {
+        let ids = match self {
+            Self::Postgres(pool) => sqlx::query_scalar::<_, Uuid>(
+                "SELECT s.session_id FROM playback_sessions s JOIN profiles p ON p.profile_id=s.profile_id
+                 WHERE p.user_id=$1 AND p.profile_id=$2 AND s.expires_at>NOW()
+                   AND s.stopping_until IS NULL AND NOT s.acquiring",
+            )
+            .bind(user)
+            .bind(profile)
+            .fetch_all(pool)
+            .await
+            .map_err(|_| "live playback lookup failed")?,
+            #[cfg(test)]
+            Self::Memory(lock) => lock
+                .read()
+                .await
+                .playback_sessions
+                .iter()
+                .filter_map(|(&id, row)| (row.profile == profile && row.is_live()).then_some(id))
+                .collect(),
         };
         Ok(ids
             .into_iter()

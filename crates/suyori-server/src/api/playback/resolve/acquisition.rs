@@ -296,6 +296,13 @@ impl Session {
         candidates
             .releases
             .insert(op.input.candidate_id.clone(), route);
+        let start_position_seconds = super::prepare::saved_resume_position(
+            &self.state,
+            self.profile.profile_id,
+            self.target.media.canonical_id,
+            self.target.episode.as_ref().map(|e| e.canonical_episode_id),
+        )
+        .await;
         let attempt = Attempt {
             state: &self.state,
             candidates: &candidates,
@@ -303,6 +310,7 @@ impl Session {
             policy: &self.policy,
             capabilities: &self.capabilities,
             client: &client,
+            start_position_seconds,
         };
         self.observe(slot, response, &attempt, chosen, &mut decisions)
             .await

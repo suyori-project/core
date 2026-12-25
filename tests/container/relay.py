@@ -263,7 +263,7 @@ def main():
             )
             assert (
                 stack.sql(
-                    f"SELECT expires_at > NOW() + INTERVAL '3 hours' FROM playback_sessions WHERE session_id='{sid}'"
+                    f"SELECT expires_at > NOW() + INTERVAL '25 minutes' AND expires_at <= NOW() + INTERVAL '35 minutes' FROM playback_sessions WHERE session_id='{sid}'"
                 )
                 == "t"
             ), "ReportPlaybackProgress failed to extend playback_sessions.expires_at on PostgreSQL"

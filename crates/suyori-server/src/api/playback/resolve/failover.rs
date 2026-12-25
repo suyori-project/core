@@ -23,6 +23,7 @@ pub(super) struct Attempt<'a> {
     pub policy: &'a PlaybackPolicy,
     pub capabilities: &'a ClientCapabilities,
     pub client: &'a ClientProfile,
+    pub start_position_seconds: f64,
 }
 
 pub(super) struct Opened {
@@ -170,6 +171,7 @@ impl Attempt<'_> {
                     policy: &self.policy.delivery,
                     plugin: &plugin,
                     release: &chosen.parsed,
+                    start_position_seconds: self.start_position_seconds,
                 };
                 match delivery
                     .deliver(

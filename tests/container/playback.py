@@ -155,7 +155,14 @@ def playback(stack):
         assert result["segments"][0]["endSeconds"] == 1.2
         assert active() == 1 and int(overview()["activePlaybackSessions"]) == 1
         if n == 0:
-            resolve(n, "failed_precondition")  # policy capacity, worker still has free slots
+            # Another profile must still hit policy capacity and never preempt `profile`.
+            rpc(
+                stack.a,
+                "PlaybackService/ResolvePlayback",
+                {**request(n), "profileId": other},
+                other_access,
+                "failed_precondition",
+            )
             assert active() == 1
             run(ENGINE, "restart", stack.containers["a"])
             wait_for(lambda: get(f"http://{stack.a}/readyz")[0] == 200)

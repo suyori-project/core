@@ -1,6 +1,7 @@
 //! Track provider handles from the moment a stream opens through teardown.
 
 use std::sync::Arc;
+use std::time::Duration;
 
 use suyori_contracts::connectrpc::{ConnectError, RequestContext, Response, ServiceResult};
 use suyori_contracts::suyori::api::v1::{StopPlaybackSessionRequest, StopPlaybackSessionResponse};
@@ -56,54 +57,27 @@ impl PendingPlayback {
         let mut lease = Self::new(&self.state, self.id.user, self.id.profile);
         let plugin = plugin.to_owned();
         let (mut lease, response) = tokio::spawn(async move {
-            let captured = Arc::new(std::sync::Mutex::new(None::<TransformRejection>));
-            let captured_inner = captured.clone();
             let result = lease
                 .state
                 .plugins
-                .execute_guarded(&plugin, |cfg| async move {
+                .execute_connect_guarded(&plugin, |cfg| async move {
                     let http = PluginRegistry::http_client_for(&cfg).map_err(|_| {
-                        let rejection = TransformRejection::new(
-                            "internal",
-                            "transform HTTP client initialization failed",
-                        );
-                        if let Ok(mut slot) = captured_inner.lock() {
-                            *slot = Some(rejection.clone());
-                        }
-                        rejection.format_reason()
+                        ConnectError::internal("transform HTTP client initialization failed")
                     })?;
                     let client = PlaybackTransformPluginServiceClient::new(http, cfg);
-                    match client.start_transform_session(request).await {
-                        Ok(response) => Ok(Ok(response.into_view().to_owned_message())),
-                        // A live worker enforcing policy limits (`FailedPrecondition`) is healthy;
-                        // do not trip its circuit breaker and block a Tier-6 retry or other streams.
-                        Err(err)
-                            if err.code
-                                == suyori_contracts::connectrpc::ErrorCode::FailedPrecondition =>
-                        {
-                            Ok(Err(TransformRejection::from_connect_error(&err)))
-                        }
-                        Err(err) => {
-                            let rejection = TransformRejection::from_connect_error(&err);
-                            let summary = rejection.format_reason();
-                            if let Ok(mut slot) = captured_inner.lock() {
-                                *slot = Some(rejection);
-                            }
-                            Err(summary)
-                        }
-                    }
+                    client
+                        .start_transform_session(request)
+                        .await
+                        .map(|response| response.into_view().to_owned_message())
                 })
                 .await;
             let response = match result {
                 Ok(Ok(response)) => response,
-                Ok(Err(rejection)) => return Err(rejection),
+                Ok(Err(connect_err)) => {
+                    return Err(TransformRejection::from_connect_error(&connect_err));
+                }
                 Err(plugin_err) => {
-                    let rejection = captured
-                        .lock()
-                        .ok()
-                        .and_then(|mut slot| slot.take())
-                        .unwrap_or_else(|| TransformRejection::from_plugin_error(&plugin_err));
-                    return Err(rejection);
+                    return Err(TransformRejection::from_plugin_error(&plugin_err));
                 }
             };
             if !response.transform_session_id.trim().is_empty() {
@@ -225,6 +199,86 @@ pub(crate) async fn expire(state: &CoreState, id: PlaybackId) -> Result<bool, Co
     close(state, id, Access::Expire).await
 }
 
+const PREEMPT_SESSION_TIMEOUT: Duration = Duration::from_secs(5);
+
+/// Best-effort self-preemption of any prior live transform sessions owned by the same
+/// `(user, profile)` before opening a new transform, releasing relay grants, transform
+/// worker slots, and distinct source sessions within a bounded timeout.
+pub(super) async fn preempt_profile_transforms(
+    state: &CoreState,
+    user: Uuid,
+    profile: Uuid,
+    skip_source: Option<&Handle>,
+) -> usize {
+    let Ok(sessions) = state.store.live_owned_playbacks(user, profile).await else {
+        tracing::warn!(profile_id = %profile, "failed listing live sessions for self-preemption");
+        return 0;
+    };
+    let mut preempted = 0usize;
+    for id in sessions {
+        let Ok(Some(peek)) = state
+            .store
+            .playback_resources(id, &state.secrets.cipher, Access::Read)
+            .await
+        else {
+            continue;
+        };
+        if peek.transform.is_none() {
+            continue;
+        }
+        match tokio::time::timeout(PREEMPT_SESSION_TIMEOUT, preempt_one(state, id, skip_source))
+            .await
+        {
+            Ok(Ok(true)) => {
+                preempted += 1;
+                tracing::info!(
+                    profile_id = %profile,
+                    preempted_session_id = %id.id,
+                    "preempted prior profile transform session"
+                );
+            }
+            Ok(Ok(false)) => {}
+            Ok(Err(err)) => {
+                tracing::warn!(
+                    profile_id = %profile,
+                    preempted_session_id = %id.id,
+                    error = %err,
+                    "best-effort profile transform self-preemption failed"
+                );
+            }
+            Err(_) => {
+                tracing::warn!(
+                    profile_id = %profile,
+                    preempted_session_id = %id.id,
+                    "best-effort profile transform self-preemption timed out"
+                );
+            }
+        }
+    }
+    preempted
+}
+
+async fn preempt_one(
+    state: &CoreState,
+    id: PlaybackId,
+    skip_source: Option<&Handle>,
+) -> Result<bool, ConnectError> {
+    let Some(mut handles) = state
+        .store
+        .playback_resources(id, &state.secrets.cipher, Access::Stop)
+        .await
+        .map_err(|_| ConnectError::internal("failed to claim playback session"))?
+    else {
+        return Ok(false);
+    };
+    if let Some(keep) = skip_source
+        && handles.source.as_ref() == Some(keep)
+    {
+        handles.source = None;
+    }
+    finish_claimed(state, id, handles, "session_preempted").await
+}
+
 async fn close(state: &CoreState, id: PlaybackId, access: Access) -> Result<bool, ConnectError> {
     let cipher = &state.secrets.cipher;
     let Some(handles) = state
@@ -294,7 +348,7 @@ async fn release_one(state: &CoreState, handle: &Handle, transform: bool) -> boo
     let id = handle.id.clone();
     let result = state
         .plugins
-        .execute_guarded(&handle.plugin, |config| async move {
+        .execute_teardown(&handle.plugin, |config| async move {
             let http = PluginRegistry::http_client_for(&config)?;
             let released = if transform {
                 PlaybackTransformPluginServiceClient::new(http, config)

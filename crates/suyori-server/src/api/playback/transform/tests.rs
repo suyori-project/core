@@ -234,3 +234,73 @@ fn transform_rejection_distinguishes_video_transcode_disallowed_from_unplayable(
         );
     }
 }
+
+#[test]
+fn compatible_output_accepts_hls_supplemental_codecs_rfc6381_and_tone_mapping() {
+    let (mut response, mut limits, mut source, mut client) = sample();
+    let mut output = response.output_stream.clone().into_option().unwrap();
+    output.container = "hls".into();
+    output.stream_url = "https://worker.example.org/sessions/s1/index.m3u8".into();
+    output.video_codec = "hvc1.1.6.L120.90".into();
+    output.audio_codec = "mp4a.40.2".into();
+    output.hdr_profile = HdrProfile::HDR_PROFILE_HDR10.into();
+    response.playlist_or_stream_url = output.stream_url.clone();
+    response.output_stream = Some(output.clone()).into();
+
+    // Client advertises HLS + supplemental HEVC + mp4a/AAC + client-side tone mapping.
+    client.direct_containers = vec!["hls".into()];
+    client.video_codecs = vec!["avc1.640028".into()];
+    client.supplemental_video_codecs = vec!["hevc".into()];
+    client.audio_codecs = vec!["opus".into()];
+    client.supplemental_audio_codecs = vec!["aac".into()];
+    client.hdr_profiles = vec![HdrProfile::HDR_PROFILE_SDR.into()];
+    client.supports_tone_mapping = true;
+    assert!(validated(&response, &limits, &source, &client).is_some());
+
+    // Without tone mapping and without HDR10 in client.hdr_profiles, HDR10 output is rejected.
+    client.supports_tone_mapping = false;
+    assert!(validated(&response, &limits, &source, &client).is_none());
+
+    // Tone-mapped SDR output from HDR10 source is accepted when preserve_hdr_metadata=false.
+    source.hdr_profile = HdrProfile::HDR_PROFILE_HDR10.into();
+    limits.preserve_hdr_metadata = false;
+    output.hdr_profile = HdrProfile::HDR_PROFILE_SDR.into();
+    output.video_codec = "av01.0.08M.08".into();
+    output.audio_codec = "opus".into();
+    output.container = "hls-fmp4".into();
+    client.supplemental_video_codecs = vec!["av1".into()];
+    response.output_stream = Some(output).into();
+    assert!(validated(&response, &limits, &source, &client).is_some());
+}
+
+#[test]
+fn hls_helpers_extract_playlist_basename_mime_and_lease_default() {
+    assert_eq!(
+        relay::container_content_type("hls").as_deref(),
+        Some("application/vnd.apple.mpegurl")
+    );
+    assert_eq!(
+        relay::container_content_type("HLS-FMP4").as_deref(),
+        Some("application/vnd.apple.mpegurl")
+    );
+    assert_eq!(
+        relay::hls_playlist_basename("hls", "http://worker:9090/sessions/tx-1/index.m3u8")
+            .as_deref(),
+        Some("index.m3u8")
+    );
+    assert_eq!(
+        relay::hls_playlist_basename("hls", "http://worker:9090/sessions/tx-1/master.m3u8?x=1")
+            .as_deref(),
+        Some("master.m3u8")
+    );
+    assert_eq!(
+        relay::hls_playlist_basename("", "http://worker:9090/sessions/tx-1/playlist.m3u8")
+            .as_deref(),
+        Some("playlist.m3u8")
+    );
+    assert_eq!(
+        relay::hls_playlist_basename("mp4", "http://worker:9090/sessions/tx-1/stream.mp4"),
+        None
+    );
+    assert_eq!(crate::relay::DEFAULT_PLAYBACK_SESSION_LEASE_SECS, 1800);
+}
