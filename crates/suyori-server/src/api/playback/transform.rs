@@ -229,11 +229,23 @@ impl Delivery<'_> {
                     continue;
                 }
             };
+            let client_supports_hls = self
+                .client
+                .direct_containers
+                .iter()
+                .any(|c| super::helpers::normalize_container(c) == "hls");
             let request = StartTransformSessionRequest {
                 source_stream: Some(internal_source.clone()).into(),
                 client: Some(self.client.clone()).into(),
                 limits: Some(limits.clone()).into(),
-                start_position_seconds: self.start_position_seconds,
+                // Only pass saved resume position as a warm-start hint when the client
+                // supports HLS (0-based VOD timeline); progressive single-file transforms
+                // must start at 0.0 so clients never double-seek or lose earlier segments.
+                start_position_seconds: if client_supports_hls {
+                    self.start_position_seconds
+                } else {
+                    0.0
+                },
                 ..Default::default()
             };
             let response = match pending.start_transform(plugin, request).await {

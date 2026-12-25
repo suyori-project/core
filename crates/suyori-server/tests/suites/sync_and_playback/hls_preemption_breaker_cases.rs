@@ -615,6 +615,28 @@ async fn hls_transform_emits_prefix_relay_url_concurrency_8_and_propagates_resum
         &[420.5]
     );
 
+    // Non-HLS progressive transform must keep 0.0 start_position_seconds so single-file
+    // outputs remain 0-based even when saved resume progress exists.
+    let _ = playback
+        .resolve_playback(ResolvePlaybackRequest {
+            profile_id: profile_id.to_string(),
+            canonical_media_id: media_id.to_string(),
+            canonical_episode_id: Some(episode_id.to_string()),
+            client: MessageField::some(ClientCapabilities {
+                direct_containers: vec!["mp4".into()],
+                video_codecs: vec!["h264".into()],
+                audio_codecs: vec!["aac".into()],
+                max_height: 1080,
+                ..Default::default()
+            }),
+            ..Default::default()
+        })
+        .await;
+    assert_eq!(
+        worker.seen_start_positions.lock().await.as_slice(),
+        &[420.5, 0.0]
+    );
+
     // Non-HLS direct stream must keep `/media/streams/{ticket}` (no trailing segment) and concurrency 4.
     let direct = playback
         .resolve_playback(ResolvePlaybackRequest {
@@ -692,7 +714,7 @@ async fn hls_transform_emits_prefix_relay_url_concurrency_8_and_propagates_resum
         .expect("rewatch resolve succeeds");
     assert_eq!(
         worker.seen_start_positions.lock().await.as_slice(),
-        &[420.5, 0.0]
+        &[420.5, 0.0, 0.0]
     );
 
     let _ = tx.send(());
