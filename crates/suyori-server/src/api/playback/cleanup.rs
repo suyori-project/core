@@ -16,6 +16,8 @@ use crate::registry::PluginRegistry;
 use crate::state::CoreState;
 use crate::store::playback_pg::{Access, Handle, PlaybackId, Resources};
 
+use super::transform::TransformRejection;
+
 pub(super) struct PendingPlayback {
     state: Arc<CoreState>,
     pub id: PlaybackId,
@@ -44,41 +46,71 @@ impl PendingPlayback {
         &mut self,
         plugin: &str,
         request: StartTransformSessionRequest,
-    ) -> Option<StartTransformSessionResponse> {
+    ) -> Result<StartTransformSessionResponse, TransformRejection> {
         if self.resources.transform.is_some() {
-            return None;
+            return Err(TransformRejection::new(
+                "already_exists",
+                "transform session already open for this playback",
+            ));
         }
         let mut lease = Self::new(&self.state, self.id.user, self.id.profile);
         let plugin = plugin.to_owned();
         let (mut lease, response) = tokio::spawn(async move {
-            let response = lease
+            let captured = Arc::new(std::sync::Mutex::new(None::<TransformRejection>));
+            let captured_inner = captured.clone();
+            let result = lease
                 .state
                 .plugins
                 .execute_guarded(&plugin, |cfg| async move {
-                    let client = PlaybackTransformPluginServiceClient::new(
-                        PluginRegistry::http_client_for(&cfg)?,
-                        cfg,
-                    );
-                    let response = client
-                        .start_transform_session(request)
-                        .await
-                        .map_err(|_| "transform start failed".to_string())?;
+                    let http = PluginRegistry::http_client_for(&cfg).map_err(|_| {
+                        let rejection = TransformRejection::new(
+                            "internal",
+                            "transform HTTP client initialization failed",
+                        );
+                        if let Ok(mut slot) = captured_inner.lock() {
+                            *slot = Some(rejection.clone());
+                        }
+                        rejection.format_reason()
+                    })?;
+                    let client = PlaybackTransformPluginServiceClient::new(http, cfg);
+                    let response =
+                        client
+                            .start_transform_session(request)
+                            .await
+                            .map_err(|err| {
+                                let rejection = TransformRejection::from_connect_error(&err);
+                                let summary = rejection.format_reason();
+                                if let Ok(mut slot) = captured_inner.lock() {
+                                    *slot = Some(rejection);
+                                }
+                                summary
+                            })?;
                     Ok(response.into_view().to_owned_message())
                 })
-                .await
-                .ok()?;
+                .await;
+            let response = match result {
+                Ok(response) => response,
+                Err(plugin_err) => {
+                    let rejection = captured
+                        .lock()
+                        .ok()
+                        .and_then(|mut slot| slot.take())
+                        .unwrap_or_else(|| TransformRejection::from_plugin_error(&plugin_err));
+                    return Err(rejection);
+                }
+            };
             if !response.transform_session_id.trim().is_empty() {
                 lease.resources.transform = Some(Handle {
                     plugin,
                     id: response.transform_session_id.clone(),
                 });
             }
-            Some((lease, response))
+            Ok((lease, response))
         })
         .await
-        .ok()??;
+        .map_err(|_| TransformRejection::new("internal", "transform startup task aborted"))??;
         self.resources.transform = lease.resources.transform.take();
-        Some(response)
+        Ok(response)
     }
 
     pub async fn register(&mut self, expires: OffsetDateTime) -> Result<(), ConnectError> {
