@@ -73,23 +73,30 @@ impl PendingPlayback {
                         rejection.format_reason()
                     })?;
                     let client = PlaybackTransformPluginServiceClient::new(http, cfg);
-                    let response =
-                        client
-                            .start_transform_session(request)
-                            .await
-                            .map_err(|err| {
-                                let rejection = TransformRejection::from_connect_error(&err);
-                                let summary = rejection.format_reason();
-                                if let Ok(mut slot) = captured_inner.lock() {
-                                    *slot = Some(rejection);
-                                }
-                                summary
-                            })?;
-                    Ok(response.into_view().to_owned_message())
+                    match client.start_transform_session(request).await {
+                        Ok(response) => Ok(Ok(response.into_view().to_owned_message())),
+                        // A live worker enforcing policy limits (`FailedPrecondition`) is healthy;
+                        // do not trip its circuit breaker and block a Tier-6 retry or other streams.
+                        Err(err)
+                            if err.code
+                                == suyori_contracts::connectrpc::ErrorCode::FailedPrecondition =>
+                        {
+                            Ok(Err(TransformRejection::from_connect_error(&err)))
+                        }
+                        Err(err) => {
+                            let rejection = TransformRejection::from_connect_error(&err);
+                            let summary = rejection.format_reason();
+                            if let Ok(mut slot) = captured_inner.lock() {
+                                *slot = Some(rejection);
+                            }
+                            Err(summary)
+                        }
+                    }
                 })
                 .await;
             let response = match result {
-                Ok(response) => response,
+                Ok(Ok(response)) => response,
+                Ok(Err(rejection)) => return Err(rejection),
                 Err(plugin_err) => {
                     let rejection = captured
                         .lock()

@@ -402,3 +402,57 @@ fn delivery_policy_rejection_reports_exact_incompatibility() {
     supp_client.supplemental_video_codecs.push("hevc".into());
     assert!(delivery_policy_rejection(&ten_bit_hevc, &supp_client, &direct_only).is_none());
 }
+
+#[test]
+fn worker_can_video_transcode_respects_policy_capacity_modes_and_fidelity() {
+    use suyori_domain::playback::worker_can_video_transcode;
+
+    let base_worker = TransformWorkerSnapshot {
+        plugin_id: "worker_ffmpeg".into(),
+        supported_modes: vec![
+            DeliveryMode::LosslessRemux,
+            DeliveryMode::AudioTranscode,
+            DeliveryMode::VideoTranscode,
+        ],
+        hardware_accel: vec!["none".into()],
+        preserves_ass_subtitles: true,
+        preserves_embedded_fonts: true,
+        preserves_chapters: true,
+        preserves_hdr_metadata: false,
+        max_concurrent_sessions: 2,
+        active_sessions: 0,
+    };
+    let mut policy = DeliveryPolicyConfig {
+        allow_video_transcode: true,
+        preserve_ass_subtitles: true,
+        preserve_embedded_fonts: true,
+        preserve_chapters: true,
+        preserve_hdr_metadata: true,
+        max_concurrent_transforms: 2,
+        ..Default::default()
+    };
+
+    assert!(worker_can_video_transcode(&base_worker, &policy));
+
+    policy.allow_video_transcode = false;
+    assert!(!worker_can_video_transcode(&base_worker, &policy));
+    policy.allow_video_transcode = true;
+
+    let mut remux_only = base_worker.clone();
+    remux_only.supported_modes = vec![DeliveryMode::LosslessRemux, DeliveryMode::AudioTranscode];
+    assert!(!worker_can_video_transcode(&remux_only, &policy));
+
+    let mut full = base_worker.clone();
+    full.active_sessions = 2;
+    assert!(!worker_can_video_transcode(&full, &policy));
+
+    let mut policy_capped = policy.clone();
+    policy_capped.max_concurrent_transforms = 1;
+    let mut one_active = base_worker.clone();
+    one_active.active_sessions = 1;
+    assert!(!worker_can_video_transcode(&one_active, &policy_capped));
+
+    let mut drops_ass = base_worker;
+    drops_ass.preserves_ass_subtitles = false;
+    assert!(!worker_can_video_transcode(&drops_ass, &policy));
+}

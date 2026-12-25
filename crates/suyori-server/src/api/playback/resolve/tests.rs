@@ -220,3 +220,84 @@ fn season_sizing_ignores_other_seasons_and_nonregular_episodes() {
     let gapped = EpisodeContext::new(&media, Some(&episodes[1]), &episodes[1..]);
     assert_eq!(gapped.regular_count, None);
 }
+
+#[test]
+fn allow_video_transcode_for_attempt_preserves_tier5_alternatives_and_rank_order() {
+    let ranked = vec![
+        sample_ranked("cand-0", 500, DeliveryMode::LosslessRemux),
+        sample_ranked("cand-1", 450, DeliveryMode::LosslessRemux),
+        sample_ranked("cand-2", 400, DeliveryMode::VideoTranscode),
+    ];
+    let order = candidate_order(&ranked, 0, false);
+    assert_eq!(order, vec![0, 1, 2]);
+
+    // Position 0 defers when candidate 1 might avoid video transcoding and budget remains.
+    assert!(!allow_video_transcode_for_attempt(
+        &order,
+        0,
+        &ranked,
+        false,
+        0,
+        3,
+        &[]
+    ));
+    // Explicit user preference always permits video transcode on position 0.
+    assert!(allow_video_transcode_for_attempt(
+        &order,
+        0,
+        &ranked,
+        true,
+        0,
+        3,
+        &[]
+    ));
+    // Position 1 defers when higher-ranked candidate 0 is already deferred and Tier-6 budget remains.
+    assert!(!allow_video_transcode_for_attempt(
+        &order,
+        1,
+        &ranked,
+        false,
+        1,
+        3,
+        &[0]
+    ));
+    // On the final attempt allowed by max_failover_attempts, never waste the slot on deferral.
+    assert!(allow_video_transcode_for_attempt(
+        &order,
+        1,
+        &ranked,
+        false,
+        1,
+        2,
+        &[0]
+    ));
+    // Position 1 allows video transcode when no later higher-fidelity or higher-ranked deferred exists.
+    assert!(allow_video_transcode_for_attempt(
+        &order,
+        1,
+        &ranked,
+        false,
+        1,
+        3,
+        &[]
+    ));
+
+    // When a higher-ranked candidate was predicted VideoTranscode (placed after non-VideoTranscode),
+    // it runs immediately without being blocked by lower-ranked deferred candidates.
+    let reordered_ranked = vec![
+        sample_ranked("cand-top-vt", 600, DeliveryMode::VideoTranscode),
+        sample_ranked("cand-mid-remux", 500, DeliveryMode::LosslessRemux),
+        sample_ranked("cand-low-direct", 400, DeliveryMode::DirectStream),
+    ];
+    let reordered = candidate_order(&reordered_ranked, 1, false);
+    assert_eq!(reordered, vec![1, 2, 0]);
+    assert!(allow_video_transcode_for_attempt(
+        &reordered,
+        2,
+        &reordered_ranked,
+        false,
+        2,
+        4,
+        &[1]
+    ));
+}
