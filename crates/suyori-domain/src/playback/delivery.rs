@@ -295,9 +295,7 @@ pub fn negotiate_delivery_with_options(
 
     // Tier 6 (after caller checks Tier 5 alternative release candidates):
     // Last-resort progressive server-side video transcode.
-    let video_transcode_possible = policy.allow_video_transcode
-        && w.supported_modes.contains(&DeliveryMode::VideoTranscode)
-        && worker_preserves_fidelity(w, policy, true);
+    let video_transcode_possible = worker_can_video_transcode(w, policy);
     if video_transcode_possible && !allow_video_transcode_this_pass {
         prior_decisions.push(FallbackDecisionRecord {
             step: "video_transcode".into(),
@@ -333,6 +331,23 @@ pub fn negotiate_delivery_with_options(
     Err(DomainError::PlaybackUnavailable(
         "no direct-play or policy-permitted transform path available for client".into(),
     ))
+}
+
+/// Whether `worker` has available capacity and satisfies `policy` fidelity constraints
+/// to perform last-resort Tier-6 video transcoding.
+pub fn worker_can_video_transcode(
+    worker: &TransformWorkerSnapshot,
+    policy: &DeliveryPolicyConfig,
+) -> bool {
+    let capacity_limit = worker
+        .max_concurrent_sessions
+        .min(policy.max_concurrent_transforms);
+    policy.allow_video_transcode
+        && worker.active_sessions < capacity_limit
+        && worker
+            .supported_modes
+            .contains(&DeliveryMode::VideoTranscode)
+        && worker_preserves_fidelity(worker, policy, true)
 }
 
 fn worker_preserves_fidelity(

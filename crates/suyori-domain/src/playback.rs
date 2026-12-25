@@ -8,6 +8,7 @@ mod rank;
 
 pub use delivery::{
     delivery_policy_rejection, negotiate_delivery, negotiate_delivery_with_options,
+    worker_can_video_transcode,
 };
 pub use parse::{
     DolbyVision, EpisodeContext, ParsedRelease, normalize_language, parse_release_title,

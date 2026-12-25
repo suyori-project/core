@@ -1,6 +1,6 @@
 //! Bounded, sanitized rejection details from transform worker startup RPCs.
 
-use suyori_contracts::connectrpc::ConnectError;
+use suyori_contracts::connectrpc::{ConnectError, ErrorCode};
 
 use crate::registry::PluginCallError;
 
@@ -96,6 +96,17 @@ impl TransformRejection {
         } else {
             format!("transform start rejected ({}): {}", self.code, self.detail)
         }
+    }
+
+    /// Whether this `FailedPrecondition` rejection indicates the worker refused
+    /// the candidate because video transcoding was disallowed on this pass.
+    pub(in crate::api::playback) fn is_video_transcode_disallowed(&self) -> bool {
+        if self.code != ErrorCode::FailedPrecondition.as_str() {
+            return false;
+        }
+        let lower = self.detail.to_ascii_lowercase();
+        lower.contains("allow_video_transcode=false")
+            || lower.contains("no policy-permitted client codec and container combination")
     }
 }
 

@@ -296,6 +296,35 @@ pub(super) fn candidate_order(
     order
 }
 
+/// Whether video transcoding may be used during the Tier-5 pass for `order[pos]`.
+///
+/// Withholds video transcoding while failover budget remains and either a later
+/// candidate may play without video transcoding or a higher-ranked candidate is
+/// already deferred for Tier 6, so higher-fidelity and higher-ranked options win.
+pub(super) fn allow_video_transcode_for_attempt(
+    order: &[usize],
+    pos: usize,
+    ranked: &[RankedCandidate],
+    preferred_first: bool,
+    attempts_used: usize,
+    max_attempts: usize,
+    deferred: &[usize],
+) -> bool {
+    let Some(&index) = order.get(pos) else {
+        return false;
+    };
+    let is_explicit_pref = preferred_first && pos == 0;
+    let has_more_budget = attempts_used + 1 < max_attempts;
+    let remaining_higher_fidelity = has_more_budget
+        && order
+            .get(pos + 1..)
+            .unwrap_or_default()
+            .iter()
+            .any(|&i| ranked[i].predicted_mode != DeliveryMode::VideoTranscode);
+    let has_higher_ranked_deferred = has_more_budget && deferred.iter().any(|&d| d < index);
+    is_explicit_pref || (!remaining_higher_fidelity && !has_higher_ranked_deferred)
+}
+
 pub(super) fn record_negotiation_failure(
     spec: &StreamSpec,
     client: &ClientProfile,

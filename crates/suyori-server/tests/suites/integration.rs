@@ -53,6 +53,8 @@ mod accounts;
 mod identity;
 #[path = "integration/persistence.rs"]
 mod persistence;
+#[path = "integration/playback_deferral.rs"]
+mod playback_deferral;
 #[path = "integration/synthetic_providers.rs"]
 mod synthetic_providers;
 use identity::MockIdentityPlugin;

@@ -209,3 +209,6 @@ mod relay_cases;
 
 #[path = "sync_and_playback/transform_cases.rs"]
 mod transform_cases;
+
+#[path = "sync_and_playback/tier6_deferral_cases.rs"]
+mod tier6_deferral_cases;

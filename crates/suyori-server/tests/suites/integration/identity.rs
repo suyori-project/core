@@ -114,6 +114,12 @@ impl IdentityPluginService for MockIdentityPlugin {
                 "Synthetic Owner",
                 vec!["owners".to_string()],
             ),
+            "code-deferral" => (
+                "sub-deferral",
+                "deferral",
+                "Deferral Owner",
+                vec!["owners".to_string()],
+            ),
             _ => return Err(ConnectError::unauthenticated("unknown auth code")),
         };
         Ok(Response::new(CompleteAuthorizationResponse {
