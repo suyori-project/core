@@ -88,7 +88,10 @@ impl Attempt<'_> {
             .expires_at
             .as_option()
             .and_then(proto_ts_to_offset)
-            .unwrap_or_else(|| OffsetDateTime::now_utc() + time::Duration::hours(4));
+            .unwrap_or_else(|| {
+                OffsetDateTime::now_utc()
+                    + time::Duration::seconds(crate::relay::DEFAULT_PLAYBACK_SESSION_LEASE_SECS)
+            });
         stream.session_id = pending.id.id.to_string();
         response.primary_stream = Some(stream).into();
         response
@@ -221,6 +224,45 @@ pub(super) fn record_initial_selection(
         outcome: "selected".into(),
         reason: reason.into(),
     });
+}
+
+const COMPLETED_RESUME_RATIO: f64 = 0.85;
+
+/// Load the profile's saved resume position in seconds for the target media/episode
+/// as a warm-start hint for `StartTransformSessionRequest`, returning `0.0` when no
+/// applicable in-progress position exists or the episode/title is already completed.
+pub(super) async fn saved_resume_position(
+    state: &CoreState,
+    profile_id: Uuid,
+    media_id: Uuid,
+    episode_id: Option<Uuid>,
+) -> f64 {
+    let Ok(progress) = state.store.load_entry_progress(profile_id, media_id).await else {
+        return 0.0;
+    };
+    if let Some(ep_id) = episode_id
+        && progress.watched_episode_ids.contains(&ep_id)
+    {
+        return 0.0;
+    }
+    let Some(record) = progress
+        .episode_progress
+        .iter()
+        .find(|rec| rec.canonical_episode_id == episode_id)
+    else {
+        return 0.0;
+    };
+    if !record.position_seconds.is_finite() || record.position_seconds <= 0.0 {
+        return 0.0;
+    }
+    if record.duration_seconds.is_finite()
+        && record.duration_seconds > 0.0
+        && (record.position_seconds >= record.duration_seconds
+            || (record.position_seconds / record.duration_seconds) >= COMPLETED_RESUME_RATIO)
+    {
+        return 0.0;
+    }
+    record.position_seconds
 }
 
 pub(super) fn terminal_error(

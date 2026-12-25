@@ -567,13 +567,13 @@ async fn relay_control_service_auth_resolve_renew_and_active_revocation_end_to_e
         );
     }
 
-    // Verify Finding #1: signed ticket spans full 4h session lease (> 3h) while renewable
+    // Verify Finding #1: signed ticket spans full 30m session lease (> 15m) while renewable
     // RelayGrant.expires_at stays clamped to ticket_ttl_seconds/upstream expiry (<= 900s).
     let now_unix = OffsetDateTime::now_utc().unix_timestamp();
     let stream_exp = stream.expires_at.as_option().unwrap().seconds;
     assert!(
-        stream_exp > now_unix + 3 * 3600,
-        "client ticket/session lease must outlive 15m renewal window, got {}s",
+        stream_exp > now_unix + 1500 && stream_exp <= now_unix + 1805,
+        "client ticket/session lease must span 30m (1800s) sliding window, got {}s",
         stream_exp - now_unix
     );
     let grant_exp = renewed2.expires_at.as_option().unwrap().seconds;
@@ -1082,13 +1082,16 @@ async fn relay_policy_allows_in_cluster_plugin_origin_and_preserves_non_renewabl
             allow_private_upstream: same_origin,
             timeout_profile: crate::relay::UpstreamTimeoutProfile::Direct,
             renewal: None,
+            path_suffix: None,
+            max_concurrent_streams: None,
         },
     )
     .await
     .expect("non-renewable grant issues");
     assert!(
-        minted.expires_at >= now + time::Duration::minutes(115),
-        "non-renewable grant must preserve 2h upstream lease instead of 900s clamp"
+        minted.expires_at >= now + time::Duration::minutes(25)
+            && minted.expires_at <= now + time::Duration::minutes(31),
+        "non-renewable grant must preserve 30m session lease instead of 900s clamp"
     );
 
     let ticket = minted
@@ -1121,7 +1124,7 @@ async fn relay_policy_allows_in_cluster_plugin_origin_and_preserves_non_renewabl
     let dest = grant.destination_policy.as_option().unwrap();
     assert!(dest.allow_private_networks);
     assert_eq!(dest.max_redirects, 0);
-    assert!(grant.expires_at.as_option().unwrap().seconds >= now.unix_timestamp() + 7000);
+    assert!(grant.expires_at.as_option().unwrap().seconds >= now.unix_timestamp() + 1500);
 
     // External origin stays strict: allow_private_networks=false, require_tls=true.
     let ext_minted = crate::relay::issue_grant(
@@ -1140,6 +1143,8 @@ async fn relay_policy_allows_in_cluster_plugin_origin_and_preserves_non_renewabl
             allow_private_upstream: external_origin,
             timeout_profile: crate::relay::UpstreamTimeoutProfile::Direct,
             renewal: None,
+            path_suffix: None,
+            max_concurrent_streams: None,
         },
     )
     .await
@@ -1449,6 +1454,8 @@ async fn renew_relay_grant_scrubs_indexer_payload_uri_and_fails_closed_on_materi
             allow_private_upstream: false,
             timeout_profile: crate::relay::UpstreamTimeoutProfile::Direct,
             renewal: fail_recipe,
+            path_suffix: None,
+            max_concurrent_streams: None,
         },
     )
     .await
@@ -1861,6 +1868,8 @@ plugins:
                 allow_private_upstream: true,
                 timeout_profile: crate::relay::UpstreamTimeoutProfile::Direct,
                 renewal: None,
+                path_suffix: None,
+                max_concurrent_streams: None,
             },
         )
         .await
@@ -1892,6 +1901,8 @@ plugins:
                 allow_private_upstream: true,
                 timeout_profile: crate::relay::UpstreamTimeoutProfile::ProgressiveTransform,
                 renewal: None,
+                path_suffix: None,
+                max_concurrent_streams: None,
             },
         )
         .await

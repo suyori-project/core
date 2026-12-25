@@ -29,10 +29,10 @@ pub(crate) use store::{
 pub use ticket::{TicketClaims, TicketError, TicketKind, TicketSigner};
 
 pub(crate) const RELAY_REVOCATION_TOPIC: &str = "relay:revocations";
-/// Default sliding playback session lease duration (4 hours, extended on progress).
-pub(crate) const DEFAULT_PLAYBACK_SESSION_LEASE_SECS: i64 = 4 * 3600;
+/// Default sliding playback session lease duration (30 minutes, extended on progress).
+pub(crate) const DEFAULT_PLAYBACK_SESSION_LEASE_SECS: i64 = 1800;
 /// Hard ceiling for immutable signed renewable `/media/` tickets (24 hours) so
-/// progress-extended watch sessions >4h do not fail local `claims.exp` verification
+/// progress-extended watch sessions >30m do not fail local `claims.exp` verification
 /// while active revocation and `is_playback_session_live` still govern liveness.
 pub(crate) const MAX_RENEWABLE_TICKET_LEASE_SECS: i64 = 24 * 3600;
 
@@ -77,6 +77,11 @@ pub(crate) struct GrantRequest {
     pub allow_private_upstream: bool,
     pub timeout_profile: UpstreamTimeoutProfile,
     pub renewal: Option<RenewalRecipe>,
+    /// Optional safe trailing path segment appended after `{ticket}` (e.g. `"index.m3u8"`
+    /// for prefix-scoped HLS playlists so RFC 3986 relative URLs resolve under `{ticket}/`).
+    pub path_suffix: Option<String>,
+    /// Optional explicit per-grant concurrent stream cap (defaults to 4 for streams, 8 for assets).
+    pub max_concurrent_streams: Option<u32>,
 }
 
 /// Return `true` when `upstream_url` shares the same HTTP(S) origin or host as the
@@ -158,7 +163,7 @@ pub(crate) async fn issue_grant(
 
     // Decouple signed ticket lifetime, sliding session lease, and upstream renewal cadence:
     // - Renewable grants carry a 24h hard ceiling on `TicketClaims.exp` so progress-extended
-    //   sessions >4h never hit local 401 before `RenewRelayGrant`, return the 4h sliding
+    //   sessions >30m never hit local 401 before `RenewRelayGrant`, return the 30m sliding
     //   `session_exp` on `MintedGrant.expires_at` for `playback_sessions.expires_at`, and
     //   clamp `RelayGrant.expires_at` to `ticket_ttl_seconds` (or upstream expiry if sooner).
     // - Non-renewable grants (e.g. `worker-ffmpeg` outputs/assets/previews) honor the
@@ -201,7 +206,10 @@ pub(crate) async fn issue_grant(
         supports_byte_range: req.supports_byte_range,
         renewable: req.renewal.is_some(),
         limits: StoredGrantLimits {
-            max_concurrent_streams: if req.kind == TicketKind::Stream { 4 } else { 8 },
+            max_concurrent_streams: req
+                .max_concurrent_streams
+                .filter(|&n| n > 0)
+                .unwrap_or(if req.kind == TicketKind::Stream { 4 } else { 8 }),
             max_response_bytes: None,
             max_bytes_per_second: None,
         },
@@ -241,7 +249,15 @@ pub(crate) async fn issue_grant(
             .unwrap_or(relay_cfg.public_base_url.as_str()),
     };
     let trimmed_base = base.trim_end_matches('/');
-    let url = format!("{trimmed_base}/{}/{ticket}", req.kind.path_segment());
+    let suffix = req
+        .path_suffix
+        .as_deref()
+        .map(|s| s.trim_start_matches('/'))
+        .filter(|s| !s.is_empty());
+    let url = match suffix {
+        Some(tail) => format!("{trimmed_base}/{}/{ticket}/{tail}", req.kind.path_segment()),
+        None => format!("{trimmed_base}/{}/{ticket}", req.kind.path_segment()),
+    };
     Ok(MintedGrant {
         url,
         expires_at: minted_expires_at,

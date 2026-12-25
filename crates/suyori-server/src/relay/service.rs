@@ -461,7 +461,7 @@ pub(super) async fn release_source_session(state: &CoreState, handle: &SourceSes
     let session_id = handle.session_id.clone();
     let result = state
         .plugins
-        .execute_guarded(&handle.plugin, |cfg| async move {
+        .execute_teardown(&handle.plugin, |cfg| async move {
             let client =
                 SourcePluginServiceClient::new(PluginRegistry::http_client_for(&cfg)?, cfg);
             match client

@@ -56,6 +56,7 @@ pub(in crate::api) async fn file_inventory(
             policy: &policy.delivery,
             plugin: &chosen.candidate.source_plugin_id,
             release: &chosen.parsed,
+            start_position_seconds: 0.0,
         };
         // The first playback negotiation has no worker. Only direct modes
         // leave the observed container and byte length intact.

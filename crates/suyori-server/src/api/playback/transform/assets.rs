@@ -166,6 +166,8 @@ async fn mint_worker_asset(
             allow_private_upstream: true,
             timeout_profile: UpstreamTimeoutProfile::ProgressiveTransform,
             renewal: None,
+            path_suffix: None,
+            max_concurrent_streams: None,
         },
     )
     .await

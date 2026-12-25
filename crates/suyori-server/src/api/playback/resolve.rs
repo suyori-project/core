@@ -34,7 +34,9 @@ use failover::{
     Attempt, Opened, Rejection, allow_video_transcode_for_attempt, candidate_order,
     select_candidate_index,
 };
-use prepare::{FailoverBudget, Trace, record_initial_selection, terminal_error};
+use prepare::{
+    FailoverBudget, Trace, record_initial_selection, saved_resume_position, terminal_error,
+};
 
 pub(super) async fn resolve_playback_impl(
     state: &Arc<CoreState>,
@@ -230,6 +232,13 @@ impl Session {
                 &mut decisions,
             );
         }
+        let start_position_seconds = saved_resume_position(
+            state,
+            profile.profile_id,
+            target.media.canonical_id,
+            target.episode.as_ref().map(|e| e.canonical_episode_id),
+        )
+        .await;
         let attempt = Attempt {
             state,
             candidates: &candidates,
@@ -237,6 +246,7 @@ impl Session {
             policy,
             capabilities,
             client: &client,
+            start_position_seconds,
         };
         let order = candidate_order(&ranked, first, preferred.is_some());
         let mut budget = FailoverBudget::new(

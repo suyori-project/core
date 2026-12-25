@@ -95,6 +95,8 @@ pub(super) async fn enrich(
                             plugin: item.plugin.clone(),
                             item_id: item.id.clone(),
                         }),
+                        path_suffix: None,
+                        max_concurrent_streams: None,
                     },
                 )
                 .await

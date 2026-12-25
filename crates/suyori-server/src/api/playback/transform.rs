@@ -7,8 +7,8 @@ mod validate;
 mod worker;
 use assets::{assets, relay_assets};
 pub(super) use rejection::TransformRejection;
-use relay::container_content_type;
 pub(super) use relay::mint_stream_grant;
+use relay::mint_transform_stream_grant;
 use suyori_config::DeliveryPolicyConfig;
 use suyori_contracts::suyori::api::v1::ResolvePlaybackResponse;
 use suyori_contracts::suyori::common::v1::ClientCapabilities;
@@ -27,13 +27,10 @@ use validate::{WorkerLimitDecision, mode, resolve_worker_limits, stream_spec, va
 pub(super) use validate::{canonical_codec, hdr_name};
 pub(super) use worker::{Worker, capabilities};
 
-use crate::api::conversions::proto_ts_to_offset;
-use crate::registry::chrono_to_proto_ts;
-use crate::relay::{GrantAudience, GrantRequest, TicketKind, UpstreamTimeoutProfile, issue_grant};
+use crate::relay::GrantAudience;
 use crate::state::CoreState;
 
 use super::cleanup::PendingPlayback;
-use super::helpers::normalize_container;
 use super::source::OpenedSource;
 
 /// Reason a candidate could not be delivered during the current pass.
@@ -51,6 +48,7 @@ pub(super) struct Delivery<'a> {
     pub policy: &'a DeliveryPolicyConfig,
     pub plugin: &'a str,
     pub release: &'a suyori_domain::playback::ParsedRelease,
+    pub start_position_seconds: f64,
 }
 
 impl Delivery<'_> {
@@ -118,6 +116,25 @@ impl Delivery<'_> {
                 reason: policy_reason.clone(),
             });
             return Err(DeliverError::Failed(policy_reason));
+        }
+
+        // Proactively release any prior live transform session owned by the SAME profile
+        // before querying worker concurrency slots or calling StartTransformSession so an
+        // abandoned tab or episode switch never locks out the user.
+        let preempted = super::cleanup::preempt_profile_transforms(
+            self.state,
+            pending.id.user,
+            pending.id.profile,
+            pending.resources.source.as_ref(),
+        )
+        .await;
+        if preempted > 0 {
+            decisions.push(FallbackDecisionRecord {
+                step: "profile_self_preemption".into(),
+                candidate_id: self.plugin.to_owned(),
+                outcome: "released".into(),
+                reason: format!("released {preempted} prior transform session(s) for profile"),
+            });
         }
 
         // Workers fetch exclusively through an authorized internal `/media/` ticket.
@@ -212,10 +229,23 @@ impl Delivery<'_> {
                     continue;
                 }
             };
+            let client_supports_hls = self
+                .client
+                .direct_containers
+                .iter()
+                .any(|c| super::helpers::normalize_container(c) == "hls");
             let request = StartTransformSessionRequest {
                 source_stream: Some(internal_source.clone()).into(),
                 client: Some(self.client.clone()).into(),
                 limits: Some(limits.clone()).into(),
+                // Only pass saved resume position as a warm-start hint when the client
+                // supports HLS (0-based VOD timeline); progressive single-file transforms
+                // must start at 0.0 so clients never double-seek or lose earlier segments.
+                start_position_seconds: if client_supports_hls {
+                    self.start_position_seconds
+                } else {
+                    0.0
+                },
                 ..Default::default()
             };
             let response = match pending.start_transform(plugin, request).await {
@@ -270,10 +300,6 @@ impl Delivery<'_> {
                 reason: format!("worker opened {mode:?} output"),
             });
             let raw_stream_url = raw_stream.stream_url.clone();
-            let worker_expires = raw_stream
-                .expires_at
-                .as_option()
-                .and_then(proto_ts_to_offset);
             let Some(validated_assets) = assets(
                 response,
                 plugin,
@@ -285,43 +311,15 @@ impl Delivery<'_> {
                     "worker returned invalid media assets".into(),
                 ));
             };
-            let minted = issue_grant(
-                self.state,
-                GrantRequest {
-                    session_id: pending.id.id,
-                    kind: TicketKind::Stream,
-                    audience: GrantAudience::Public,
-                    upstream_url: raw_stream_url,
-                    upstream_headers: raw_stream
-                        .required_headers
-                        .iter()
-                        .map(|(k, v)| (k.clone(), v.clone()))
-                        .collect(),
-                    content_type: container_content_type(&raw_stream.container),
-                    content_length: (raw_stream.size_bytes > 0).then_some(raw_stream.size_bytes),
-                    // Progressive transform outputs accept bounded Range requests while writing
-                    // and full byte-range seeks once finalized; forward Range through media-relay.
-                    supports_byte_range: raw_stream.supports_byte_range
-                        || !normalize_container(&raw_stream.container).eq_ignore_ascii_case("hls"),
-                    upstream_expires_at: worker_expires,
-                    session_expires_at: None,
-                    allow_private_upstream: true,
-                    timeout_profile: UpstreamTimeoutProfile::ProgressiveTransform,
-                    renewal: None,
-                },
-            )
-            .await
-            .map_err(DeliverError::Failed)?;
-            pending.has_relay_grants = true;
-            let mut relayed_stream = raw_stream;
-            relayed_stream.stream_url = minted.url;
-            relayed_stream.required_headers.clear();
-            relayed_stream.expires_at = Some(chrono_to_proto_ts(minted.expires_at)).into();
+            let (relayed_stream, stream_expires_at) =
+                mint_transform_stream_grant(self.state, pending, raw_stream)
+                    .await
+                    .map_err(DeliverError::Failed)?;
             let Some(relayed_assets) = relay_assets(
                 self.state,
                 pending,
                 validated_assets,
-                Some(minted.expires_at),
+                Some(stream_expires_at),
             )
             .await
             else {
