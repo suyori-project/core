@@ -1,8 +1,10 @@
 //! Choose direct `/media/` relay delivery or open a real transform on a compatible worker.
 
 mod assets;
+mod rejection;
 mod worker;
 use assets::{assets, relay_assets};
+pub(super) use rejection::TransformRejection;
 use suyori_config::DeliveryPolicyConfig;
 use suyori_contracts::suyori::api::v1::ResolvePlaybackResponse;
 use suyori_contracts::suyori::common::v1::{
@@ -14,7 +16,7 @@ use suyori_contracts::suyori::plugin::v1::{
 };
 use suyori_domain::playback::{
     ClientProfile, DeliveryMode, FallbackDecisionRecord, FallbackTraceRecord, StreamSpec,
-    TransformWorkerSnapshot, negotiate_delivery_with_options,
+    TransformWorkerSnapshot, delivery_policy_rejection, negotiate_delivery_with_options,
 };
 use time::OffsetDateTime;
 pub(super) use worker::{Worker, capabilities};
@@ -159,6 +161,23 @@ impl Delivery<'_> {
             return Err(DeliverError::Failed(err.to_string()));
         }
 
+        // Short-circuit immediately when verified/known stream facts violate policy so
+        // no worker capability RPC, relay grant, or StartTransformSession slot is wasted.
+        if let Some(policy_reason) = delivery_policy_rejection(&spec, self.profile, self.policy) {
+            tracing::info!(
+                source_plugin = %self.plugin,
+                reason = %policy_reason,
+                "short-circuiting policy-incompatible candidate before transform RPC"
+            );
+            decisions.push(FallbackDecisionRecord {
+                step: "transform_policy".into(),
+                candidate_id: self.plugin.to_owned(),
+                outcome: "rejected".into(),
+                reason: policy_reason.clone(),
+            });
+            return Err(DeliverError::Failed(policy_reason));
+        }
+
         // Workers fetch exclusively through an authorized internal `/media/` ticket.
         let owned_worker_input;
         let internal_source = match worker_input {
@@ -173,6 +192,7 @@ impl Delivery<'_> {
         };
 
         let mut saw_deferred_video_transcode = false;
+        let mut last_worker_rejection: Option<String> = None;
         for entry in workers {
             let plugin = &entry.config.id;
             let reject = |reason: &str| FallbackDecisionRecord {
@@ -230,15 +250,43 @@ impl Delivery<'_> {
             if spec.exceeds_channels(self.profile) {
                 limits.allow_lossless_remux = false;
             }
+            if !limits.allow_lossless_remux
+                && !limits.allow_audio_transcode
+                && !limits.allow_video_transcode
+            {
+                let reason = delivery_policy_rejection(&spec, self.profile, self.policy)
+                    .unwrap_or_else(|| "no transform mode permitted by policy limits".into());
+                tracing::info!(
+                    transform_worker = %plugin,
+                    source_plugin = %self.plugin,
+                    reason = %reason,
+                    "skipping transform worker before StartTransformSession"
+                );
+                decisions.push(reject(&reason));
+                last_worker_rejection = Some(reason);
+                continue;
+            }
             let request = StartTransformSessionRequest {
                 source_stream: Some(internal_source.clone()).into(),
                 client: Some(self.client.clone()).into(),
                 limits: Some(limits.clone()).into(),
                 ..Default::default()
             };
-            let Some(response) = pending.start_transform(plugin, request).await else {
-                decisions.push(reject("transform startup failed"));
-                continue;
+            let response = match pending.start_transform(plugin, request).await {
+                Ok(response) => response,
+                Err(rejection) => {
+                    let reason = rejection.format_reason();
+                    tracing::warn!(
+                        transform_worker = %plugin,
+                        source_plugin = %self.plugin,
+                        error_code = %rejection.code,
+                        error_detail = %rejection.detail,
+                        "transform session startup rejected"
+                    );
+                    decisions.push(reject(&reason));
+                    last_worker_rejection = Some(reason);
+                    continue;
+                }
             };
             let Some((raw_stream, mode)) =
                 validated(&response, &limits, internal_source, self.client)
@@ -327,9 +375,15 @@ impl Delivery<'_> {
         if saw_deferred_video_transcode {
             return Err(DeliverError::DeferredVideoTranscode);
         }
-        Err(DeliverError::Failed(
-            "no configured worker could deliver this stream under the current policy".into(),
-        ))
+        let message = match last_worker_rejection {
+            Some(reason) => format!(
+                "no configured worker could deliver this stream under the current policy: {reason}"
+            ),
+            None => {
+                "no configured worker could deliver this stream under the current policy".into()
+            }
+        };
+        Err(DeliverError::Failed(message))
     }
 }
 

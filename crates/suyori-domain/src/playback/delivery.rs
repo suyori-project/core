@@ -1,3 +1,6 @@
+mod policy;
+pub use policy::delivery_policy_rejection;
+
 use suyori_config::DeliveryPolicyConfig;
 use time::OffsetDateTime;
 use uuid::Uuid;
@@ -69,7 +72,7 @@ pub(super) fn predict_delivery_mode(
     }
 }
 
-fn hdr_compatible(client: &ClientProfile, hdr_profile: &str) -> bool {
+pub(super) fn hdr_compatible(client: &ClientProfile, hdr_profile: &str) -> bool {
     matches_capability(&client.hdr_profiles, hdr_profile)
         || (client.supports_tone_mapping && !hdr_profile.is_empty() && hdr_profile != "unknown")
 }
@@ -364,7 +367,7 @@ fn select_hw_accel(preferred: &[String], available: &[String]) -> String {
         .unwrap_or_else(|| "none".to_string())
 }
 
-fn matches_capability(supported: &[String], required: &str) -> bool {
+pub(super) fn matches_capability(supported: &[String], required: &str) -> bool {
     if required.is_empty() || supported.is_empty() {
         return false;
     }

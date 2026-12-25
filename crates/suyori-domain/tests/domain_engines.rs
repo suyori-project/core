@@ -15,7 +15,8 @@ use suyori_domain::media::{
 };
 use suyori_domain::playback::{
     CandidateAvailabilityState, CandidateInput, ClientProfile, DeliveryMode, IntelSignal,
-    StreamSpec, TransformWorkerSnapshot, negotiate_delivery, parse_release_title, rank_candidates,
+    StreamSpec, TransformWorkerSnapshot, delivery_policy_rejection, negotiate_delivery,
+    parse_release_title, rank_candidates,
 };
 use suyori_domain::smart_view::{
     InMemoryDataset, compile_smart_view_sql, evaluate_layout, evaluate_smart_view_in_memory,

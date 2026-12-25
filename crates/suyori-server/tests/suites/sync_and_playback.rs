@@ -206,3 +206,6 @@ mod playback_cases;
 
 #[path = "sync_and_playback/relay_cases.rs"]
 mod relay_cases;
+
+#[path = "sync_and_playback/transform_cases.rs"]
+mod transform_cases;

@@ -6,7 +6,9 @@ mod parse;
 mod policy;
 mod rank;
 
-pub use delivery::{negotiate_delivery, negotiate_delivery_with_options};
+pub use delivery::{
+    delivery_policy_rejection, negotiate_delivery, negotiate_delivery_with_options,
+};
 pub use parse::{
     DolbyVision, EpisodeContext, ParsedRelease, normalize_language, parse_release_title,
 };

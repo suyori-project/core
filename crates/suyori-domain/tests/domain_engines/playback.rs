@@ -300,3 +300,105 @@ fn six_tier_webgpu_supplemental_and_video_transcode_deferral() {
     .expect("last-resort video transcode succeeds when alternatives exhausted");
     assert_eq!(tier6.selected_mode, DeliveryMode::VideoTranscode);
 }
+
+#[test]
+fn delivery_policy_rejection_reports_exact_incompatibility() {
+    let base_client = ClientProfile {
+        direct_containers: vec!["mp4".into()],
+        video_codecs: vec!["h264".into()],
+        audio_codecs: vec!["aac".into()],
+        hdr_profiles: vec!["sdr".into()],
+        max_height: 1080,
+        max_bit_depth: 0,
+        max_h264_bit_depth: 8,
+        max_audio_channels: 2,
+        ..Default::default()
+    };
+    let no_video = DeliveryPolicyConfig {
+        allow_lossless_remux: true,
+        allow_audio_transcode: true,
+        allow_video_transcode: false,
+        ..Default::default()
+    };
+    let direct_only = DeliveryPolicyConfig {
+        allow_lossless_remux: false,
+        allow_audio_transcode: false,
+        allow_video_transcode: false,
+        ..Default::default()
+    };
+    let allow_video = DeliveryPolicyConfig {
+        allow_lossless_remux: true,
+        allow_audio_transcode: true,
+        allow_video_transcode: true,
+        ..Default::default()
+    };
+    let base_stream = StreamSpec {
+        source_plugin_id: "src".into(),
+        container: "mp4".into(),
+        video_codec: "h264".into(),
+        audio_codec: "aac".into(),
+        hdr_profile: "sdr".into(),
+        height: 1080,
+        bit_depth: Some(8),
+        audio_channels: Some(2),
+        supports_direct_redirect: false,
+    };
+
+    // Compatible direct stream passes.
+    assert!(delivery_policy_rejection(&base_stream, &base_client, &direct_only).is_none());
+
+    // 10-bit H.264 on 8-bit html5-video client with allow_video_transcode=false short-circuits.
+    let mut ten_bit_h264 = base_stream.clone();
+    ten_bit_h264.bit_depth = Some(10);
+    let reason = delivery_policy_rejection(&ten_bit_h264, &base_client, &no_video)
+        .expect("10-bit h264 must reject");
+    assert!(reason.contains("video bit depth 10 exceeds client h264 limit 8"));
+    assert!(reason.contains("allow_video_transcode=false"));
+    assert!(delivery_policy_rejection(&ten_bit_h264, &base_client, &allow_video).is_none());
+
+    // Generic max_bit_depth limit for non-H.264 codec.
+    let mut hevc_client = base_client.clone();
+    hevc_client.video_codecs.push("hevc".into());
+    hevc_client.max_bit_depth = 8;
+    let mut ten_bit_hevc = base_stream.clone();
+    ten_bit_hevc.video_codec = "hevc".into();
+    ten_bit_hevc.bit_depth = Some(10);
+    let reason = delivery_policy_rejection(&ten_bit_hevc, &hevc_client, &no_video)
+        .expect("10-bit hevc must reject");
+    assert!(reason.contains("video bit depth 10 exceeds client limit 8"));
+
+    // Unsupported HDR + codec + height report all incompatibilities.
+    let mut incompatible_video = base_stream.clone();
+    incompatible_video.video_codec = "av1".into();
+    incompatible_video.hdr_profile = "hdr10".into();
+    incompatible_video.height = 2160;
+    let reason = delivery_policy_rejection(&incompatible_video, &base_client, &no_video)
+        .expect("incompatible video must reject");
+    assert!(reason.contains("video codec av1 unsupported"));
+    assert!(reason.contains("HDR profile hdr10 unsupported"));
+    assert!(reason.contains("video height 2160 exceeds client max_height 1080"));
+
+    // Audio channels & codec incompatibility when audio/video transcode disabled.
+    let mut surround = base_stream.clone();
+    surround.audio_codec = "flac".into();
+    surround.audio_channels = Some(6);
+    assert!(delivery_policy_rejection(&surround, &base_client, &no_video).is_none());
+    let reason = delivery_policy_rejection(&surround, &base_client, &direct_only)
+        .expect("surround flac must reject without audio transcode");
+    assert!(reason.contains("audio channels 6 exceed client max_audio_channels 2"));
+    assert!(reason.contains("audio codec flac unsupported"));
+
+    // Container-only mismatch when all transform modes are disabled.
+    let mut mkv = base_stream;
+    mkv.container = "mkv".into();
+    assert!(delivery_policy_rejection(&mkv, &base_client, &no_video).is_none());
+    let reason = delivery_policy_rejection(&mkv, &base_client, &direct_only)
+        .expect("mkv must reject when remux disabled");
+    assert!(reason.contains("container mkv unsupported"));
+    assert!(reason.contains("allow_lossless_remux=false"));
+
+    // Supplemental decoder compatibility skips short-circuit.
+    let mut supp_client = base_client;
+    supp_client.supplemental_video_codecs.push("hevc".into());
+    assert!(delivery_policy_rejection(&ten_bit_hevc, &supp_client, &direct_only).is_none());
+}
