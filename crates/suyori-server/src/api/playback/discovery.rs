@@ -5,6 +5,7 @@ mod matcher;
 mod merge;
 mod remote;
 mod storage;
+pub(crate) use cache::DiscoveryCoalescer;
 pub(super) use remote::{remote, valid_progress};
 use serde::{Deserialize, Serialize};
 use std::collections::{HashMap, HashSet};
@@ -72,6 +73,7 @@ impl Refs {
     }
 }
 
+#[derive(Clone)]
 pub(super) struct StorageMatch {
     pub video: StorageItem,
     pub episode_id: Option<uuid::Uuid>,
@@ -82,7 +84,7 @@ pub(super) struct StorageMatch {
 
 /// The payload handle is scoped to the returning indexer, even if another
 /// indexer uses the same local release ID.
-#[derive(Serialize, Deserialize)]
+#[derive(Clone, Serialize, Deserialize)]
 pub(crate) struct ReleaseRoute {
     pub source: String,
     pub indexer: String,
@@ -91,7 +93,7 @@ pub(crate) struct ReleaseRoute {
     pub matched_file: Option<crate::store::acquisition_pg::MatchedFile>,
 }
 
-#[derive(Default, Serialize, Deserialize)]
+#[derive(Clone, Default, Serialize, Deserialize)]
 pub(super) struct Candidates {
     #[serde(skip)]
     pub progress: HashMap<String, CacheProgress>,

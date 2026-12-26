@@ -95,6 +95,7 @@ pub struct CoreState {
     /// HTTP client used for fetching sidecar subtitles cleanly.
     pub http_client: reqwest::Client,
     pub(crate) prewarm_slots: Arc<tokio::sync::Semaphore>,
+    pub(crate) discovery_coalescer: crate::api::playback::discovery::DiscoveryCoalescer,
 }
 
 impl CoreState {
@@ -250,6 +251,7 @@ impl CoreState {
             shutdown_tx: tokio::sync::watch::channel(false).0,
             http_client,
             prewarm_slots: Arc::new(tokio::sync::Semaphore::new(16)),
+            discovery_coalescer: crate::api::playback::discovery::DiscoveryCoalescer::default(),
         }))
     }
 
@@ -261,6 +263,11 @@ impl CoreState {
     /// Subscribe to server graceful shutdown notifications.
     pub(crate) fn subscribe_shutdown(&self) -> tokio::sync::watch::Receiver<bool> {
         self.shutdown_tx.subscribe()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn discovery_inflight_followers(&self) -> usize {
+        self.discovery_coalescer.total_followers()
     }
 
     pub(crate) async fn prune_local_backends(&self) {
