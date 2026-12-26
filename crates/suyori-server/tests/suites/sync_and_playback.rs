@@ -218,3 +218,6 @@ mod hls_preemption_breaker_cases;
 
 #[path = "sync_and_playback/m20_startup_and_scrobbling_cases.rs"]
 mod m20_startup_and_scrobbling_cases;
+
+#[path = "sync_and_playback/m21_discovery_singleflight_cases.rs"]
+mod m21_discovery_singleflight_cases;

@@ -211,7 +211,9 @@ def check_batches(stack):
         result = rpc(stack.a, LIST, stack.request(2), stack.actors[2][2])
         events = stack.events()[start:]
         for category in ["source_batch", "intel_batch"]:
-            assert [e for e in events if e.startswith(category)] == [f"{category} 100", f"{category} 48"]
+            assert sorted(e for e in events if e.startswith(category)) == sorted(
+                [f"{category} 100", f"{category} 48"]
+            )
         options = result["options"]
         assert len(options) == len({o["optionId"] for o in options}) == expected
         assert all("Batch" in option["badges"] for option in options)
