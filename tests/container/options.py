@@ -188,20 +188,20 @@ def check_discovery(stack):
     assert searches() == 3
     incompatible = stack.request(client={**CLIENT, "videoCodecs": ["vp9"]})
     other = rpc(stack.a, LIST, incompatible, access)["options"][0]
-    assert other["predictedMode"] != choice["predictedMode"] and searches() == 4
+    assert other["predictedMode"] != choice["predictedMode"] and searches() == 3
     rpc(stack.b, LIST, stack.request(episode=1), access)
-    assert searches() == 5
+    assert searches() == 4
     for actor in [1, 2]:
         rpc(stack.b, LIST, stack.request(actor), stack.actors[actor][2])
         rpc(stack.a, LIST, stack.request(actor), stack.actors[actor][2])
-        assert searches() == (6 if actor == 1 else 8)
+        assert searches() == (5 if actor == 1 else 7)
     wait_for(lambda: stack.sql("""SELECT count(*) FROM infra_cache
         WHERE cache_key LIKE 'playback:discovery:%' AND fresh_until > NOW()
           AND fresh_until < NOW()+interval '2 seconds'""") == "0")
     rpc(stack.a, LIST, stack.request(1), stack.actors[1][2])
-    assert searches() == 9
+    assert searches() == 8
     assert stack.sql("SELECT count(*) FROM playback_sessions") == "0"
-    print("Bypass, client, episode, profile, one-second expiry and disabled cache passed", flush=True)
+    print("Bypass, shared client, episode, profile, one-second expiry and disabled cache passed", flush=True)
 
 
 def check_batches(stack):

@@ -73,7 +73,6 @@ impl Target {
         let search = Search {
             profile,
             policy,
-            client: capabilities,
             bypass,
         };
         let mut candidates = search

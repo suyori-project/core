@@ -31,6 +31,7 @@ pub(super) struct Opened {
     pub stream: MediaStreamDescriptor,
     pub trace: FallbackTraceRecord,
     pub response: ResolvePlaybackResponse,
+    pub preview: Option<inspection::PendingPreview>,
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -183,30 +184,36 @@ impl Attempt<'_> {
                     )
                     .await
                 {
-                    Ok((stream, trace, mut response)) => {
-                        if matches!(
-                            trace.selected_mode,
-                            DeliveryMode::DirectStream | DeliveryMode::DirectRedirect
-                        ) && let Some(worker) = worker
-                        {
-                            response.trickplay = inspection::generate(
-                                self.state,
-                                worker,
-                                &source,
-                                worker_input.as_ref(),
-                                pending,
-                            )
-                            .await
-                            .into();
-                        }
+                    Ok((stream, trace, response)) => {
                         if !inspection::live(&stream) {
                             return Err(Rejection::Source);
                         }
+                        let preview = if matches!(
+                            trace.selected_mode,
+                            DeliveryMode::DirectStream | DeliveryMode::DirectRedirect
+                        ) {
+                            match worker {
+                                Some(worker) => {
+                                    inspection::start_preview(
+                                        self.state,
+                                        worker,
+                                        &source,
+                                        worker_input.as_ref(),
+                                        pending,
+                                    )
+                                    .await
+                                }
+                                None => None,
+                            }
+                        } else {
+                            None
+                        };
                         return Ok(Opened {
                             original_size: source.descriptor.size_bytes,
                             stream,
                             trace,
                             response,
+                            preview,
                         });
                     }
                     Err(DeliverError::DeferredVideoTranscode) => Rejection::DeferredVideoTranscode,

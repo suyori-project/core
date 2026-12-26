@@ -15,9 +15,7 @@ use crate::api::conversions::episode_to_proto;
 use crate::ops::to_proto_domain;
 use crate::state::CoreState;
 use suyori_contracts::buffa::EnumValue;
-use suyori_contracts::suyori::common::v1::{
-    CacheProgress, CanonicalRef, ClientCapabilities, EpisodeRef, ExternalId,
-};
+use suyori_contracts::suyori::common::v1::{CacheProgress, CanonicalRef, EpisodeRef, ExternalId};
 use suyori_contracts::suyori::plugin::v1::{ReleaseCandidate, StorageItem};
 use suyori_domain::media::{CanonicalEpisode, CanonicalMedia};
 use suyori_domain::playback::{
@@ -111,7 +109,6 @@ pub(super) struct Candidates {
 pub(super) struct Search<'a> {
     pub profile: &'a crate::store::ProfileRecord,
     pub policy: &'a suyori_domain::playback::PlaybackPolicy,
-    pub client: &'a ClientCapabilities,
     pub bypass: bool,
 }
 

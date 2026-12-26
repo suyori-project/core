@@ -215,3 +215,6 @@ mod tier6_deferral_cases;
 
 #[path = "sync_and_playback/hls_preemption_breaker_cases.rs"]
 mod hls_preemption_breaker_cases;
+
+#[path = "sync_and_playback/m20_startup_and_scrobbling_cases.rs"]
+mod m20_startup_and_scrobbling_cases;
