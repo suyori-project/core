@@ -10,7 +10,7 @@ use uuid::Uuid;
 
 use super::super::super::conversions::{proto_ts_to_offset, trace_to_proto};
 use super::super::cleanup::PendingPlayback;
-use super::super::enrichment::{SelectionHints, enrich};
+use super::super::enrichment::{self, SelectionHints};
 use super::super::options;
 use super::failover::{Attempt, Opened};
 use crate::state::CoreState;
@@ -83,6 +83,7 @@ impl Attempt<'_> {
             mut stream,
             trace,
             mut response,
+            preview,
         } = opened;
         let expires = stream
             .expires_at
@@ -105,19 +106,26 @@ impl Attempt<'_> {
             .cloned()
             .collect();
         response.trace = Some(trace_to_proto(&trace)).into();
-        enrich(
-            self.state,
-            profile,
-            SelectionHints {
-                refs: self.refs,
-                candidates: self.candidates,
-                chosen,
-                original_size,
+        let hints = SelectionHints {
+            refs: self.refs,
+            candidates: self.candidates,
+            chosen,
+            original_size,
+        };
+        enrichment::register_storage_sidecars(self.state, &hints, pending, &mut response).await;
+        let (remote_enrichment, ready_preview) = tokio::join!(
+            enrichment::fetch_remote(self.state, profile, &hints),
+            async {
+                match preview {
+                    Some(task) => task.wait().await,
+                    None => None,
+                }
             },
-            pending,
-            &mut response,
-        )
-        .await;
+        );
+        enrichment::apply_remote(remote_enrichment, pending, &mut response);
+        if let Some(ready) = ready_preview {
+            response.trickplay = ready.finalize(self.state, pending).await.into();
+        }
         Prepared {
             response,
             trace,

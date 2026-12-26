@@ -18,17 +18,28 @@ use suyori_contracts::suyori::plugin::v1::{
     TrickplaySheet,
 };
 use time::OffsetDateTime;
-use tokio::time::timeout;
+use tokio::time::{Instant, timeout_at};
 
-const START_BUDGET: Duration = Duration::from_millis(2500);
+const START_BUDGET: Duration = Duration::from_millis(1000);
 
-pub(in crate::api::playback) async fn generate(
+pub(in crate::api::playback) struct PendingPreview {
+    task: tokio::task::JoinHandle<Option<ReadyPreview>>,
+    deadline: Instant,
+}
+
+pub(in crate::api::playback) struct ReadyPreview {
+    lease: PendingPlayback,
+    sheet: TrickplaySheet,
+    expires: OffsetDateTime,
+}
+
+pub(in crate::api::playback) async fn start_preview(
     state: &Arc<CoreState>,
     worker: Worker,
     source: &OpenedSource,
     worker_input: Option<&MediaStreamDescriptor>,
     pending: &mut PendingPlayback,
-) -> Option<TrickplaySheet> {
+) -> Option<PendingPreview> {
     if !worker.preview
         || !live(&source.descriptor)
         || !source.descriptor.supports_byte_range
@@ -45,15 +56,15 @@ pub(in crate::api::playback) async fn generate(
     };
     original.session_id.clear();
     let limit = OffsetDateTime::now_utc() + time::Duration::hours(4);
-    let deadline = original
+    let expires_limit = original
         .expires_at
         .as_option()
         .and_then(proto_ts_to_offset)
         .map_or(limit, |v| v.min(limit));
-    if deadline - OffsetDateTime::now_utc() <= time::Duration::seconds(3) {
+    if expires_limit - OffsetDateTime::now_utc() <= time::Duration::seconds(3) {
         return None;
     }
-    original.expires_at = Some(chrono_to_proto_ts(deadline)).into();
+    original.expires_at = Some(chrono_to_proto_ts(expires_limit)).into();
     let plugin = worker.snapshot.plugin_id;
     let mut lease = PendingPlayback::new(state, pending.id.user, pending.id.profile);
     let task_state = Arc::clone(state);
@@ -92,53 +103,59 @@ pub(in crate::api::playback) async fn generate(
         lease.resources.transform = Some(Handle { plugin, id });
         let expires = proto_ts_to_offset(result.expires_at.as_option()?)?;
         let sheet = result.trickplay.into_option()?;
-        if expires <= OffsetDateTime::now_utc() || expires > deadline || !valid(&sheet, &source_url)
+        if expires <= OffsetDateTime::now_utc()
+            || expires > expires_limit
+            || !valid(&sheet, &source_url)
         {
             return None;
         }
-        Some((lease, sheet, expires))
+        Some(ReadyPreview {
+            lease,
+            sheet,
+            expires,
+        })
     });
-    let (mut lease, mut sheet, expires) = timeout(START_BUDGET, task).await.ok()?.ok()??;
-    pending.resources.transform = lease.resources.transform.take();
+    Some(PendingPreview {
+        task,
+        deadline: Instant::now() + START_BUDGET,
+    })
+}
 
-    // Wrap every worker trickplay URL in a public `/media/assets/` relay ticket.
-    let raw_vtt = sheet.vtt_url.take()?;
-    let minted_vtt = issue_grant(
-        state,
-        GrantRequest {
-            session_id: pending.id.id,
-            kind: TicketKind::Asset,
-            audience: GrantAudience::Public,
-            upstream_url: raw_vtt,
-            upstream_headers: BTreeMap::new(),
-            content_type: Some("text/vtt; charset=utf-8".to_owned()),
-            content_length: None,
-            supports_byte_range: true,
-            upstream_expires_at: Some(expires),
-            session_expires_at: None,
-            allow_private_upstream: true,
-            timeout_profile: UpstreamTimeoutProfile::ProgressiveTransform,
-            renewal: None,
-            path_suffix: None,
-            max_concurrent_streams: None,
-        },
-    )
-    .await
-    .ok()?;
-    pending.has_relay_grants = true;
-    sheet.vtt_url = Some(minted_vtt.url);
+impl PendingPreview {
+    pub(in crate::api::playback) async fn wait(self) -> Option<ReadyPreview> {
+        if self.task.is_finished() {
+            return self.task.await.ok().flatten();
+        }
+        timeout_at(self.deadline, self.task).await.ok()?.ok()?
+    }
+}
 
-    let mut relayed_sprites = Vec::with_capacity(sheet.sprite_urls.len());
-    for raw_sprite in &sheet.sprite_urls {
-        let minted = issue_grant(
+impl ReadyPreview {
+    pub(in crate::api::playback) async fn finalize(
+        self,
+        state: &Arc<CoreState>,
+        pending: &mut PendingPlayback,
+    ) -> Option<TrickplaySheet> {
+        let Self {
+            mut lease,
+            mut sheet,
+            expires,
+        } = self;
+        if pending.resources.transform.is_some() {
+            return None;
+        }
+
+        // Wrap every worker trickplay URL in a public `/media/assets/` relay ticket.
+        let raw_vtt = sheet.vtt_url.take()?;
+        let minted_vtt = issue_grant(
             state,
             GrantRequest {
                 session_id: pending.id.id,
                 kind: TicketKind::Asset,
                 audience: GrantAudience::Public,
-                upstream_url: raw_sprite.clone(),
+                upstream_url: raw_vtt,
                 upstream_headers: BTreeMap::new(),
-                content_type: Some("image/jpeg".to_owned()),
+                content_type: Some("text/vtt; charset=utf-8".to_owned()),
                 content_length: None,
                 supports_byte_range: true,
                 upstream_expires_at: Some(expires),
@@ -152,10 +169,39 @@ pub(in crate::api::playback) async fn generate(
         )
         .await
         .ok()?;
-        relayed_sprites.push(minted.url);
+        pending.has_relay_grants = true;
+        sheet.vtt_url = Some(minted_vtt.url);
+
+        let mut relayed_sprites = Vec::with_capacity(sheet.sprite_urls.len());
+        for raw_sprite in &sheet.sprite_urls {
+            let minted = issue_grant(
+                state,
+                GrantRequest {
+                    session_id: pending.id.id,
+                    kind: TicketKind::Asset,
+                    audience: GrantAudience::Public,
+                    upstream_url: raw_sprite.clone(),
+                    upstream_headers: BTreeMap::new(),
+                    content_type: Some("image/jpeg".to_owned()),
+                    content_length: None,
+                    supports_byte_range: true,
+                    upstream_expires_at: Some(expires),
+                    session_expires_at: None,
+                    allow_private_upstream: true,
+                    timeout_profile: UpstreamTimeoutProfile::ProgressiveTransform,
+                    renewal: None,
+                    path_suffix: None,
+                    max_concurrent_streams: None,
+                },
+            )
+            .await
+            .ok()?;
+            relayed_sprites.push(minted.url);
+        }
+        sheet.sprite_urls = relayed_sprites;
+        pending.resources.transform = lease.resources.transform.take();
+        Some(sheet)
     }
-    sheet.sprite_urls = relayed_sprites;
-    Some(sheet)
 }
 
 fn valid(sheet: &TrickplaySheet, source: &str) -> bool {

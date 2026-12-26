@@ -4,7 +4,7 @@ mod cache;
 mod facts;
 mod preview;
 pub(super) use cache::hydrate;
-pub(super) use preview::generate;
+pub(super) use preview::{PendingPreview, start_preview};
 
 use super::{
     cleanup::PendingPlayback,
