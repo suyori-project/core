@@ -318,7 +318,7 @@ async fn relay_control_service_auth_resolve_renew_and_active_revocation_end_to_e
         candidates: vec![
             ReleaseCandidate {
                 candidate_id: "cand-primary".into(),
-                title: "[Group] Show - 01 [1080p][H264][AAC].mp4".into(),
+                title: "[Group] Relay Verification Title - 01 [1080p][H264][AAC].mp4".into(),
                 protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
                 indexer_name: "mock_indexer".into(),
                 size_bytes: 900_000_000,
@@ -326,7 +326,7 @@ async fn relay_control_service_auth_resolve_renew_and_active_revocation_end_to_e
             },
             ReleaseCandidate {
                 candidate_id: "cand-backup".into(),
-                title: "[Group] Show - 01 [720p][H264][AAC].mp4".into(),
+                title: "[Group] Relay Verification Title - 01 [720p][H264][AAC].mp4".into(),
                 protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
                 indexer_name: "mock_indexer".into(),
                 size_bytes: 500_000_000,
@@ -746,7 +746,9 @@ async fn tier5_alternative_release_beats_tier6_video_transcode() {
         candidates: vec![
             ReleaseCandidate {
                 candidate_id: "cand-hevc-uhd".into(),
-                title: "[Group] Show - 01 [2160p][BluRay][Remux][HEVC][AAC].mkv".into(),
+                title:
+                    "[Group] Relay Verification Title - 01 [2160p][BluRay][Remux][HEVC][AAC].mkv"
+                        .into(),
                 protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
                 indexer_name: "mock_indexer".into(),
                 size_bytes: 8_000_000_000,
@@ -754,7 +756,7 @@ async fn tier5_alternative_release_beats_tier6_video_transcode() {
             },
             ReleaseCandidate {
                 candidate_id: "cand-h264-mp4".into(),
-                title: "[Group] Show - 01 [720p][H264][AAC].mp4".into(),
+                title: "[Group] Relay Verification Title - 01 [720p][H264][AAC].mp4".into(),
                 protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
                 indexer_name: "mock_indexer".into(),
                 size_bytes: 700_000_000,
@@ -854,7 +856,7 @@ async fn bounded_failover_enforces_max_attempts_and_resolution_deadline() {
     let candidates: Vec<ReleaseCandidate> = (1..=5)
         .map(|i| ReleaseCandidate {
             candidate_id: format!("cand-{i}"),
-            title: format!("[Group] Show - 01 [1080p][H264][AAC] v{i}.mp4"),
+            title: format!("[Group] Relay Verification Title - 01 [1080p][H264][AAC] v{i}.mp4"),
             protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
             indexer_name: "mock_indexer".into(),
             size_bytes: 500_000_000,
@@ -1303,7 +1305,7 @@ async fn renew_relay_grant_scrubs_indexer_payload_uri_and_fails_closed_on_materi
     let secret_payload_uri = "https://private-indexer.example.invalid/dl/42?apikey=SUPER_SECRET";
     let candidate = ReleaseCandidate {
         candidate_id: "cand-nzb-1".into(),
-        title: "[Group] Show - 01 [1080p][H264][AAC].mp4".into(),
+        title: "[Group] Relay Verification Title - 01 [1080p][H264][AAC].mp4".into(),
         protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_USENET_NZB),
         indexer_name: "nzb_indexer".into(),
         payload_uri: secret_payload_uri.into(),
@@ -1619,7 +1621,7 @@ async fn progressive_transform_and_worker_asset_grants_use_raised_upstream_timeo
     let indexer = Arc::new(MockIndexerPlugin {
         candidates: vec![ReleaseCandidate {
             candidate_id: "cand-mkv".into(),
-            title: "[Group] Show - 01 [1080p][H264][AAC].mkv".into(),
+            title: "[Group] Relay Verification Title - 01 [1080p][H264][AAC].mkv".into(),
             protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
             indexer_name: "mock_indexer".into(),
             size_bytes: 900_000_000,

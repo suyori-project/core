@@ -108,9 +108,15 @@ impl IndexerPluginService for Catalog {
         _: RequestContext,
         req: ServiceRequest<'_, SearchByIdsRequest>,
     ) -> ServiceResult<impl Encodable<SearchByIdsResponse> + Send + use<'a>> {
-        let n = req.to_owned_message().episode.episode_number.unwrap_or(0);
+        let msg = req.to_owned_message();
+        let n = msg.episode.episode_number.unwrap_or(0);
+        let title_prefix = if msg.search_title.trim().is_empty() {
+            "Test Pattern".to_owned()
+        } else {
+            msg.search_title
+        };
         if self.dir.join("parallel").exists() {
-            return Ok(Response::new(discovery::search(self).await));
+            return Ok(Response::new(discovery::search(self, n.max(1)).await));
         }
         if self.mode() == "subtitles" {
             return Ok(Response::new(self.subtitle_release()?));
@@ -129,7 +135,9 @@ impl IndexerPluginService for Catalog {
         let candidates = vec![
             ReleaseCandidate {
                 candidate_id: PRIMARY.into(),
-                title: format!("Primary E{n:02} 1080p {color} AAC 5.1 Dual Audio.mp4"),
+                title: format!(
+                    "{title_prefix} Primary E{n:02} 1080p {color} AAC 5.1 Dual Audio.mp4"
+                ),
                 indexer_name: "test_catalog".into(),
                 protocol: PROTOCOL.into(),
                 size_bytes: 1_000_000,
@@ -137,7 +145,7 @@ impl IndexerPluginService for Catalog {
             },
             ReleaseCandidate {
                 candidate_id: "fallback-reference".into(),
-                title: format!("Backup E{n:02} 240p H264 AAC.mp4"),
+                title: format!("{title_prefix} Backup E{n:02} 240p H264 AAC.mp4"),
                 indexer_name: "test_catalog".into(),
                 payload_uri: format!("{}/backup.mp4", self.origin),
                 protocol: PROTOCOL.into(),

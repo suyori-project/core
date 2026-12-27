@@ -61,8 +61,9 @@ impl IndexerPluginService for DeferralPlugins {
     async fn search_by_ids<'a>(
         &'a self,
         _ctx: RequestContext,
-        _req: ServiceRequest<'_, SearchByIdsRequest>,
+        req: ServiceRequest<'_, SearchByIdsRequest>,
     ) -> ServiceResult<impl Encodable<SearchByIdsResponse> + Send + use<'a>> {
+        let search_title = req.to_owned_message().search_title;
         let prefix = if self.supports_probe.load(Ordering::SeqCst) {
             "pg-probe"
         } else {
@@ -72,7 +73,9 @@ impl IndexerPluginService for DeferralPlugins {
             candidates: vec![
                 ReleaseCandidate {
                     candidate_id: format!("{prefix}-cand-1-10bit"),
-                    title: format!("[Group] Show {prefix} - 01 [1080p][BluRay][H264][AAC].mkv"),
+                    title: format!(
+                        "[Group] {search_title} {prefix} - 01 [1080p][BluRay][H264][AAC].mkv"
+                    ),
                     protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
                     indexer_name: "deferral_indexer".into(),
                     size_bytes: 2_000_000_000,
@@ -80,7 +83,7 @@ impl IndexerPluginService for DeferralPlugins {
                 },
                 ReleaseCandidate {
                     candidate_id: format!("{prefix}-cand-2-unavailable"),
-                    title: format!("[Group] Show {prefix} - 01 [720p][H264][AAC].mp4"),
+                    title: format!("[Group] {search_title} {prefix} - 01 [720p][H264][AAC].mp4"),
                     protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
                     indexer_name: "deferral_indexer".into(),
                     size_bytes: 700_000_000,

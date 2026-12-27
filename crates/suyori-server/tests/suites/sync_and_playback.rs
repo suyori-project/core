@@ -221,3 +221,6 @@ mod m20_startup_and_scrobbling_cases;
 
 #[path = "sync_and_playback/m21_discovery_singleflight_cases.rs"]
 mod m21_discovery_singleflight_cases;
+
+#[path = "sync_and_playback/m23_strict_release_matching_cases.rs"]
+mod m23_strict_release_matching_cases;

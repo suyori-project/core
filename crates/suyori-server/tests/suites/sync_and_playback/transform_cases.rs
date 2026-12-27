@@ -294,7 +294,7 @@ async fn worker_connect_error_reason_is_preserved_and_sanitized_in_fallback_trac
     let indexer = Arc::new(MockIndexerPlugin {
         candidates: vec![ReleaseCandidate {
             candidate_id: "cand-mkv".into(),
-            title: "[Group] Show - 01 [1080p][H264][AAC].mkv".into(),
+            title: "[Group] Transform Diagnostics Title - 01 [1080p][H264][AAC].mkv".into(),
             protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
             indexer_name: "indexer_mock".into(),
             size_bytes: 1_500_000_000,
@@ -420,7 +420,7 @@ async fn inspected_policy_incompatible_candidate_short_circuits_before_start_tra
     let indexer = Arc::new(MockIndexerPlugin {
         candidates: vec![ReleaseCandidate {
             candidate_id: "cand-hidden-10bit".into(),
-            title: "[Group] Show - 01 [1080p][H264][AAC].mp4".into(),
+            title: "[Group] Transform Diagnostics Title - 01 [1080p][H264][AAC].mp4".into(),
             protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
             indexer_name: "indexer_mock".into(),
             size_bytes: 1_500_000_000,
