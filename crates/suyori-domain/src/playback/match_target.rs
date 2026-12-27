@@ -750,6 +750,25 @@ fn title_variant_matches(
     target_compact.chars().count() >= 6 && release_compact.contains(&target_compact)
 }
 
+fn strip_parentheticals(text: &str) -> String {
+    let mut out = String::with_capacity(text.len());
+    let mut depth = 0usize;
+    for ch in text.chars() {
+        match ch {
+            '(' | '（' => depth += 1,
+            ')' | '）' => depth = depth.saturating_sub(1),
+            _ if depth == 0 => out.push(ch),
+            _ => {}
+        }
+    }
+    out
+}
+
+fn is_specific_variant(text: &str) -> bool {
+    let sig = significant_tokens(text);
+    sig.len() >= 2 || sig.first().is_some_and(|tok| tok.chars().count() >= 5)
+}
+
 fn release_matches_any_title(target_titles: &[String], release_title: &str) -> bool {
     let surface = normalized_release_surface(release_title);
     let release_tokens: BTreeSet<String> = raw_tokens(&surface).into_iter().collect();
@@ -762,16 +781,22 @@ fn release_matches_any_title(target_titles: &[String], release_title: &str) -> b
         if title_variant_matches(title, &release_tokens, &release_compact) {
             return true;
         }
-        // Many releases omit the long subtitle after ":" (e.g. "Main Title: Subtitle" -> "Main Title").
-        if let Some((prefix, _)) = title.split_once(':') {
-            let prefix_sig = significant_tokens(prefix);
-            let specific_enough = prefix_sig.len() >= 2
-                || prefix_sig
-                    .first()
-                    .is_some_and(|tok| tok.chars().count() >= 5);
-            if specific_enough && title_variant_matches(prefix, &release_tokens, &release_compact) {
+        // Many releases omit parenthetical qualifiers such as region/disambiguation tags
+        // (e.g. "Show Name (US)" -> "Show Name S01E01").
+        if title.contains(['(', '（']) {
+            let without_parens = strip_parentheticals(title);
+            if is_specific_variant(&without_parens)
+                && title_variant_matches(&without_parens, &release_tokens, &release_compact)
+            {
                 return true;
             }
+        }
+        // Many releases omit the long subtitle after ":" (e.g. "Main Title: Subtitle" -> "Main Title").
+        if let Some((prefix, _)) = title.split_once(':')
+            && is_specific_variant(prefix)
+            && title_variant_matches(prefix, &release_tokens, &release_compact)
+        {
+            return true;
         }
     }
     false

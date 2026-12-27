@@ -679,6 +679,28 @@ fn evaluate_release_match_enforces_season_episode_part_special_auxiliary_and_tit
     assert!(check(&p2_target, "[Orbit] Spy Family Part 1 - 01 [1080p]", false).is_err());
     assert!(check(&p2_target, "[Orbit] Spy Family S01 [01-12] [1080p]", false).is_err());
 
+    // Parenthetical disambiguation suffix on canonical title (e.g. "(US)" or "(Region)")
+    // must still match standard releases that omit the parenthetical qualifier.
+    let media_paren = synthetic_media("Harbor Signal (US)", MediaDomain::Show, None);
+    let ep1_show = synthetic_episode(
+        media_paren.canonical_id,
+        EpisodeKind::Regular,
+        Some(1),
+        1,
+        None,
+    );
+    let paren_target =
+        derive_playback_coordinates(&media_paren, Some(&ep1_show), &Numbering::default());
+    assert!(check(&paren_target, "Harbor Signal S01E01 VP9 Opus.webm", false).is_ok());
+    assert!(
+        check(
+            &paren_target,
+            "Unrelated Signal S01E01 VP9 Opus.webm",
+            false
+        )
+        .is_err()
+    );
+
     // Special target rejects regular S01E01, accepts S00E01, OVA 01, and multi-season pack.
     let ep_sp = synthetic_episode(media_s2.canonical_id, EpisodeKind::Special, None, 1, None);
     let sp_target = derive_playback_coordinates(&media_s2, Some(&ep_sp), &Numbering::default());
