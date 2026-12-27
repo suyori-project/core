@@ -9,7 +9,7 @@ use crate::store::ProfileRecord;
 use suyori_contracts::connectrpc::{ConnectError, RequestContext, Response, ServiceResult};
 use suyori_contracts::suyori::api::v1::{ListPlaybackOptionsRequest, ListPlaybackOptionsResponse};
 use suyori_contracts::suyori::common::v1::ClientCapabilities;
-use suyori_domain::media::{CanonicalEpisode, CanonicalMedia};
+use suyori_domain::media::{CanonicalEpisode, CanonicalMedia, numbering::Numbering};
 use suyori_domain::playback::{
     ClientProfile, DeliveryMode, FallbackDecisionRecord, FallbackTraceRecord, PlaybackPolicy,
     RankedCandidate, rank_candidates,
@@ -21,6 +21,7 @@ pub(super) struct Target {
     pub media: CanonicalMedia,
     pub episode: Option<CanonicalEpisode>,
     episodes: Vec<CanonicalEpisode>,
+    numbering: Numbering,
 }
 
 pub(super) struct Selection {
@@ -50,15 +51,22 @@ impl Target {
             .await
             .map_err(|_| ConnectError::internal("episode lookup failed"))?;
         let episode = resolve_target_episode(requested, &episodes)?;
+        let numbering = state.store.numbering(id).await.unwrap_or_default();
         Ok(Self {
             media,
             episode,
             episodes,
+            numbering,
         })
     }
 
     pub fn refs(&self) -> Refs {
-        Refs::new(&self.media, self.episode.as_ref(), &self.episodes)
+        Refs::new(
+            &self.media,
+            self.episode.as_ref(),
+            &self.episodes,
+            &self.numbering,
+        )
     }
 
     pub async fn select(

@@ -76,7 +76,8 @@ impl EpisodeOffset {
             && self.target_season.is_none_or(|s| s <= i32::MAX as u32)
     }
 
-    fn contains(&self, n: u32) -> bool {
+    /// Return `true` when source episode `n` falls within `[start, end]`.
+    pub fn contains(&self, n: u32) -> bool {
         n >= self.start && self.end.is_none_or(|end| n <= end)
     }
 

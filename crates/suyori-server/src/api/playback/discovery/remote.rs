@@ -13,11 +13,14 @@ use suyori_config::RankingProfileConfig;
 use suyori_contracts::suyori::common::v1::{CacheProgress, CacheState};
 use suyori_contracts::suyori::plugin::v1::{
     AnalyzeCandidatesRequest, AvailabilityState, CandidateAvailability, CandidateSignal,
-    CheckAvailabilityRequest, GetSourceCapabilitiesRequest, IndexerPluginServiceClient,
-    ReleaseCandidate, ReleaseIntelligencePluginServiceClient, SearchByIdsRequest,
-    SourceCapabilities, SourcePluginServiceClient,
+    CheckAvailabilityRequest, GetIndexerCapabilitiesRequest, GetSourceCapabilitiesRequest,
+    IndexerCapabilities, IndexerPluginServiceClient, ReleaseCandidate,
+    ReleaseIntelligencePluginServiceClient, SearchByIdsRequest, SourceCapabilities,
+    SourcePluginServiceClient,
 };
-use suyori_domain::playback::{CandidateAvailabilityState, CandidateInput, IntelSignal};
+use suyori_domain::playback::{
+    CandidateAvailabilityState, CandidateInput, IntelSignal, evaluate_release_match,
+};
 
 const FAN_OUT: usize = 8;
 const OBSERVE_CONCURRENCY: usize = 4;
@@ -46,24 +49,64 @@ pub(in crate::api::playback) async fn remote(
                 .indexer_budgets
                 .get(pid)
                 .map(|budget| budget.timeout_ms);
+            let cached_caps = plugins.cached_indexer_capabilities(pid).await;
+            let need_caps = cached_caps.is_none();
             let found = plugins
                 .search_guarded(pid, timeout, |cfg| async move {
-                    let http = PluginRegistry::http_client_for(&cfg)?;
-                    let client = IndexerPluginServiceClient::new(http, cfg);
-                    let resp = client
-                        .search_by_ids(SearchByIdsRequest {
-                            media: Some(refs.indexer.clone()).into(),
-                            search_title: refs.search_title.clone(),
-                            episode: refs.episode.clone().into(),
-                            include_season_packs: true,
-                            max_results: 50,
-                            ..Default::default()
-                        })
-                        .await
-                        .map_err(|_| "indexer search failed".to_string())?;
-                    Ok(resp.into_view().to_owned_message().candidates)
+                    let search_http = PluginRegistry::http_client_for(&cfg)?;
+                    let search_client = IndexerPluginServiceClient::new(search_http, cfg.clone());
+                    let search_req = SearchByIdsRequest {
+                        media: Some(refs.indexer.clone()).into(),
+                        search_title: refs.search_title.clone(),
+                        episode: refs.episode.clone().into(),
+                        include_season_packs: true,
+                        max_results: 100,
+                        ..Default::default()
+                    };
+                    if need_caps {
+                        let caps_http = PluginRegistry::http_client_for(&cfg).ok();
+                        let search_fut = async {
+                            search_client
+                                .search_by_ids(search_req)
+                                .await
+                                .map_err(|_| "indexer search failed".to_string())
+                                .map(|resp| resp.into_view().to_owned_message().candidates)
+                        };
+                        let caps_fut = async {
+                            let http = caps_http?;
+                            let caps_client = IndexerPluginServiceClient::new(http, cfg);
+                            tokio::time::timeout(
+                                std::time::Duration::from_millis(750),
+                                caps_client.get_indexer_capabilities(
+                                    GetIndexerCapabilitiesRequest::default(),
+                                ),
+                            )
+                            .await
+                            .ok()?
+                            .ok()
+                            .and_then(|resp| {
+                                resp.into_view()
+                                    .to_owned_message()
+                                    .capabilities
+                                    .into_option()
+                            })
+                        };
+                        let (candidates, fetched_caps) = tokio::join!(search_fut, caps_fut);
+                        Ok((candidates?, fetched_caps))
+                    } else {
+                        let resp = search_client
+                            .search_by_ids(search_req)
+                            .await
+                            .map_err(|_| "indexer search failed".to_string())?;
+                        Ok((resp.into_view().to_owned_message().candidates, cached_caps))
+                    }
                 })
                 .await;
+            if let Ok((_, Some(caps))) = &found
+                && need_caps
+            {
+                plugins.store_indexer_capabilities(pid, caps.clone()).await;
+            }
             (pid.clone(), found)
         })
         .buffer_unordered(FAN_OUT)
@@ -73,11 +116,28 @@ pub(in crate::api::playback) async fn remote(
     let mut found = Vec::new();
     for (id, items) in searches {
         match items {
-            Ok(items) => found.push((id, items)),
+            Ok((items, caps)) => {
+                let id_scoped = indexer_supports_media_id(caps.as_ref(), refs);
+                found.push((id, items, id_scoped));
+            }
             Err(_) => results.reject("indexer_search", &id, "indexer unavailable"),
         }
     }
     let mut releases = merge::merge(found, ranking, &mut results);
+    releases.retain(|release| {
+        match evaluate_release_match(
+            &refs.match_target,
+            &release.candidate.title,
+            &release.parsed,
+            release.id_scoped,
+        ) {
+            Ok(()) => true,
+            Err(reason) => {
+                results.reject("release_match", &release.option("indexer"), &reason);
+                false
+            }
+        }
+    });
     for release in &mut releases {
         release
             .parsed
@@ -113,6 +173,17 @@ pub(in crate::api::playback) async fn remote(
         results.merge_batch(batch_results);
     }
     results
+}
+
+fn indexer_supports_media_id(caps: Option<&IndexerCapabilities>, refs: &Refs) -> bool {
+    caps.is_some_and(|c| {
+        c.supported_id_providers.iter().any(|provider| {
+            refs.media
+                .external_ids
+                .iter()
+                .any(|ext| ext.provider.eq_ignore_ascii_case(provider))
+        })
+    })
 }
 
 fn plan_batches(
@@ -734,7 +805,12 @@ mod tests {
             aired_at: None,
             runtime_seconds: Some(1440),
         };
-        Refs::new(&media, Some(&ep), std::slice::from_ref(&ep))
+        Refs::new(
+            &media,
+            Some(&ep),
+            std::slice::from_ref(&ep),
+            &suyori_domain::media::numbering::Numbering::default(),
+        )
     }
 
     #[tokio::test]
@@ -772,7 +848,7 @@ mod tests {
                     }
                 })
                 .collect();
-            found_for_expected.push((pid.clone(), candidates.clone()));
+            found_for_expected.push((pid.clone(), candidates.clone(), false));
             let router = Arc::new(StaticIndexer { candidates }).register(Router::new());
             let (addr, tx, handle) = spawn_router(router).await;
             indexer_servers.push((tx, handle));
@@ -958,6 +1034,7 @@ plugins:
             vec![(
                 "idx".into(),
                 vec![small_a, oversized_b, small_c, small_d, oversized_e, small_f],
+                false,
             )],
             &ranking,
             &mut results,

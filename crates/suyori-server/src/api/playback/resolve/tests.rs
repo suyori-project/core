@@ -91,6 +91,45 @@ fn indexer_ref_skips_blank_primary_title() {
     assert!(cref.external_ids.is_empty());
 }
 
+#[test]
+fn indexer_ref_appends_romaji_and_english_localized_title_hints() {
+    let mut media = sample_media("Starlight Idol");
+    media.titles = vec![
+        suyori_domain::media::LocalizedText {
+            language: "ja-Latn".into(),
+            value: "Hikari no Idol".into(),
+        },
+        suyori_domain::media::LocalizedText {
+            language: "en".into(),
+            value: "Starlight Idol Official".into(),
+        },
+        suyori_domain::media::LocalizedText {
+            language: "ja".into(),
+            value: "星光アイドル".into(),
+        },
+    ];
+    let existing = vec![ExternalId {
+        provider: "catalog_a".into(),
+        domain: EnumValue::from(to_proto_domain(MediaDomain::Anime)),
+        value: "1001".into(),
+        confidence: 1.0,
+        ..Default::default()
+    }];
+
+    let cref = build_indexer_canonical_ref(&media, &existing);
+    let hint = |provider: &str| {
+        cref.external_ids
+            .iter()
+            .find(|e| e.provider == provider)
+            .map(|e| e.value.as_str())
+    };
+    assert_eq!(hint("catalog_a"), Some("1001"));
+    assert_eq!(hint("title"), Some("Starlight Idol"));
+    assert_eq!(hint("romaji"), Some("Hikari no Idol"));
+    assert_eq!(hint("english"), Some("Starlight Idol Official"));
+    assert_eq!(cref.external_ids.len(), 4);
+}
+
 fn sample_ranked(id: &str, score: i32, mode: DeliveryMode) -> RankedCandidate {
     RankedCandidate {
         candidate: CandidateInput {

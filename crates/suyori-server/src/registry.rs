@@ -18,7 +18,9 @@ use suyori_contracts::connectrpc::Protocol;
 use suyori_contracts::connectrpc::client::{ClientConfig, HttpClient};
 use suyori_contracts::suyori::common::v1::{CircuitBreakerState, HealthState};
 use suyori_contracts::suyori::ops::v1::PluginStatusRecord;
-use suyori_contracts::suyori::plugin::v1::{PluginCategory, PluginManifest, RateLimitBucket};
+use suyori_contracts::suyori::plugin::v1::{
+    IndexerCapabilities, PluginCategory, PluginManifest, RateLimitBucket,
+};
 use suyori_plugin_sdk::build_http_client;
 use thiserror::Error;
 use time::OffsetDateTime;
@@ -107,6 +109,7 @@ impl CircuitBreaker {
 #[derive(Debug)]
 struct PluginRuntimeState {
     manifest: Option<PluginManifest>,
+    indexer_capabilities: Option<IndexerCapabilities>,
     health: HealthState,
     breaker: CircuitBreaker,
     features: BTreeMap<OptionalFeature, CircuitBreaker>,
@@ -137,6 +140,7 @@ impl PluginEntry {
             bulkhead,
             runtime: RwLock::new(PluginRuntimeState {
                 manifest: None,
+                indexer_capabilities: None,
                 health: HealthState::HEALTH_STATE_UNSPECIFIED,
                 breaker,
                 features: BTreeMap::new(),
@@ -246,6 +250,26 @@ impl PluginRegistry {
             })
             .cloned()
             .collect()
+    }
+
+    /// Return cached `IndexerCapabilities` for a plugin if previously observed.
+    pub(crate) async fn cached_indexer_capabilities(
+        &self,
+        plugin_id: &str,
+    ) -> Option<IndexerCapabilities> {
+        let entry = self.entries.get(plugin_id)?;
+        entry.runtime.read().await.indexer_capabilities.clone()
+    }
+
+    /// Cache observed `IndexerCapabilities` for a plugin.
+    pub(crate) async fn store_indexer_capabilities(
+        &self,
+        plugin_id: &str,
+        caps: IndexerCapabilities,
+    ) {
+        if let Some(entry) = self.entries.get(plugin_id) {
+            entry.runtime.write().await.indexer_capabilities = Some(caps);
+        }
     }
 
     /// Return the human-readable display name from `PluginManifest.name`, falling back to `plugin_id`.

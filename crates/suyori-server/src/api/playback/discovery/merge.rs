@@ -13,6 +13,7 @@ pub(super) struct Release {
     pub candidate: ReleaseCandidate,
     pub parsed: ParsedRelease,
     pub key: String,
+    pub id_scoped: bool,
 }
 
 impl Release {
@@ -20,7 +21,8 @@ impl Release {
         option_id("source", source, &self.key)
     }
 
-    fn absorb(&mut self, indexer: &str, mut incoming: ReleaseCandidate) {
+    fn absorb(&mut self, indexer: &str, mut incoming: ReleaseCandidate, id_scoped: bool) {
+        self.id_scoped |= id_scoped;
         self.parsed.include(metadata::observations(&incoming));
         let best = &mut self.candidate;
         // A handle and its local identifier must travel together.
@@ -86,14 +88,14 @@ fn identity(candidate: &mut ReleaseCandidate) -> Option<String> {
 }
 
 pub(super) fn merge(
-    found: Vec<(String, Vec<ReleaseCandidate>)>,
+    found: Vec<(String, Vec<ReleaseCandidate>, bool)>,
     ranking: &RankingProfileConfig,
     results: &mut Candidates,
 ) -> Vec<Release> {
     let mut releases = BTreeMap::<String, Release>::new();
-    for (indexer, items) in found {
+    for (indexer, items, indexer_id_scoped) in found {
         let mut seen = HashSet::new();
-        for mut item in items.into_iter().take(50) {
+        for mut item in items.into_iter().take(100) {
             let local = option_id("indexer", &indexer, &item.candidate_id);
             if item.candidate_id.trim().is_empty()
                 || !allows(ranking, protocol_name(item.protocol))
@@ -106,11 +108,16 @@ pub(super) fn merge(
                 );
                 continue;
             }
+            let item_id_scoped = match item.attributes.get("match_scope").map(String::as_str) {
+                Some("exact_media_id") => true,
+                Some("title_fallback") => false,
+                _ => indexer_id_scoped,
+            };
             item.merged_indexer_ids = vec![indexer.clone()];
             item.content_identity = identity(&mut item);
             let key = item.content_identity.clone().unwrap_or(local);
             if let Some(best) = releases.get_mut(&key) {
-                best.absorb(&indexer, item);
+                best.absorb(&indexer, item, item_id_scoped);
             } else {
                 releases.insert(
                     key.clone(),
@@ -119,6 +126,7 @@ pub(super) fn merge(
                         parsed: metadata::observations(&item),
                         candidate: item,
                         key,
+                        id_scoped: item_id_scoped,
                     },
                 );
             }
@@ -181,7 +189,10 @@ mod tests {
 
     fn gather(a: ReleaseCandidate, b: ReleaseCandidate) -> Vec<Release> {
         merge(
-            vec![("first".into(), vec![a]), ("second".into(), vec![b])],
+            vec![
+                ("first".into(), vec![a], false),
+                ("second".into(), vec![b], false),
+            ],
             &RankingProfileConfig::default(),
             &mut Candidates::default(),
         )

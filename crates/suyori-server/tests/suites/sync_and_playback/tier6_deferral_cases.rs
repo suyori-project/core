@@ -363,12 +363,12 @@ async fn probe_depth_mismatch_defers_in_tier5_and_succeeds_in_tier6() {
         candidates: vec![
             candidate(
                 "cand-1-hidden-10bit",
-                "[Group] Show - 01 [1080p][BluRay][H264][AAC].mkv",
+                "[Group] Tier6 Deferral Title - 01 [1080p][BluRay][H264][AAC].mkv",
                 2_000_000_000,
             ),
             candidate(
                 "cand-2-fallback",
-                "[Group] Show - 01 [720p][H264][AAC].mp4",
+                "[Group] Tier6 Deferral Title - 01 [720p][H264][AAC].mp4",
                 700_000_000,
             ),
         ],
@@ -504,12 +504,12 @@ async fn worker_failed_precondition_defers_preserving_rank_without_tripping_brea
         candidates: vec![
             candidate(
                 "cand-1-top",
-                "[Group] Show - 01 [1080p][BluRay][H264][AAC].mkv",
+                "[Group] Tier6 Deferral Title - 01 [1080p][BluRay][H264][AAC].mkv",
                 2_000_000_000,
             ),
             candidate(
                 "cand-2-mid",
-                "[Group] Show - 01 [720p][H264][AAC].mkv",
+                "[Group] Tier6 Deferral Title - 01 [720p][H264][AAC].mkv",
                 900_000_000,
             ),
         ],
@@ -656,12 +656,12 @@ async fn negative_cases_skip_tier6_for_unrelated_errors_disabled_policy_and_tier
             candidates: vec![
                 candidate(
                     "cand-1-top",
-                    "[Group] Show - 01 [1080p][BluRay][H264][AAC].mkv",
+                    "[Group] Tier6 Deferral Title - 01 [1080p][BluRay][H264][AAC].mkv",
                     2_000_000_000,
                 ),
                 candidate(
                     "cand-2-direct",
-                    "[Group] Show - 01 [720p][H264][AAC].mp4",
+                    "[Group] Tier6 Deferral Title - 01 [720p][H264][AAC].mp4",
                     700_000_000,
                 ),
             ],

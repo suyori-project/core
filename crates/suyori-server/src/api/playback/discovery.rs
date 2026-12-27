@@ -18,9 +18,10 @@ use crate::state::CoreState;
 use suyori_contracts::buffa::EnumValue;
 use suyori_contracts::suyori::common::v1::{CacheProgress, CanonicalRef, EpisodeRef, ExternalId};
 use suyori_contracts::suyori::plugin::v1::{ReleaseCandidate, StorageItem};
-use suyori_domain::media::{CanonicalEpisode, CanonicalMedia};
+use suyori_domain::media::{CanonicalEpisode, CanonicalMedia, numbering::Numbering};
 use suyori_domain::playback::{
-    CandidateInput, EpisodeContext, FallbackDecisionRecord, IntelSignal,
+    CandidateInput, EpisodeContext, FallbackDecisionRecord, IntelSignal, MatchTarget,
+    derive_playback_coordinates,
 };
 
 pub(super) struct Refs {
@@ -29,6 +30,7 @@ pub(super) struct Refs {
     pub episode: Option<EpisodeRef>,
     indexer: CanonicalRef,
     pub search_title: String,
+    pub match_target: MatchTarget,
 }
 
 impl Refs {
@@ -36,6 +38,7 @@ impl Refs {
         media: &CanonicalMedia,
         episode: Option<&CanonicalEpisode>,
         episodes: &[CanonicalEpisode],
+        numbering: &Numbering,
     ) -> Self {
         let ext_ids_proto: Vec<ExternalId> = media
             .external_ids
@@ -56,19 +59,26 @@ impl Refs {
             ..Default::default()
         };
         let indexer_ref_proto = build_indexer_canonical_ref(media, &ext_ids_proto);
+        let match_target = derive_playback_coordinates(media, episode, numbering);
+        let episode_ref = episode
+            .filter(|e| e.canonical_media_id == media.canonical_id)
+            .and_then(|e| episode_to_proto(e).episode_ref.into_option())
+            .map(|mut ep| {
+                ep.external_ids
+                    .retain(|e| e.domain == to_proto_domain(media.domain));
+                if ep.season_number.is_none() {
+                    ep.season_number = match_target.expected_season;
+                }
+                ep.absolute_number = match_target.absolute_number;
+                ep
+            });
         Self {
             media: canonical_ref_proto,
             sizing: EpisodeContext::new(media, episode, episodes),
             indexer: indexer_ref_proto,
             search_title: media.primary_title.trim().to_owned(),
-            episode: episode
-                .filter(|e| e.canonical_media_id == media.canonical_id)
-                .and_then(|e| episode_to_proto(e).episode_ref.into_option())
-                .map(|mut ep| {
-                    ep.external_ids
-                        .retain(|e| e.domain == to_proto_domain(media.domain));
-                    ep
-                }),
+            episode: episode_ref,
+            match_target,
         }
     }
 }
@@ -157,19 +167,48 @@ pub(super) fn build_indexer_canonical_ref(
     ext_ids_proto: &[ExternalId],
 ) -> CanonicalRef {
     let mut external_ids = ext_ids_proto.to_vec();
-    if !media.primary_title.trim().is_empty() && !external_ids.iter().any(|e| e.provider == "title")
+    let domain = EnumValue::from(to_proto_domain(media.domain));
+    let mut push_title_hint = |provider: &str, raw: &str| {
+        let trimmed = raw.trim();
+        if !trimmed.is_empty()
+            && !external_ids
+                .iter()
+                .any(|e| e.provider.eq_ignore_ascii_case(provider))
+        {
+            external_ids.push(ExternalId {
+                provider: provider.into(),
+                domain,
+                value: trimmed.to_owned(),
+                confidence: 1.0,
+                ..Default::default()
+            });
+        }
+    };
+    push_title_hint("title", &media.primary_title);
+    if let Some(romaji) = media.titles.iter().find(|t| {
+        let lang = t.language.trim();
+        lang.eq_ignore_ascii_case("ja-latn") || lang.eq_ignore_ascii_case("romaji")
+    }) {
+        push_title_hint("romaji", &romaji.value);
+    }
+    if let Some(english) = media
+        .titles
+        .iter()
+        .find(|t| t.language.trim().eq_ignore_ascii_case("en"))
+        .or_else(|| {
+            media.titles.iter().find(|t| {
+                t.language
+                    .trim()
+                    .get(..3)
+                    .is_some_and(|prefix| prefix.eq_ignore_ascii_case("en-"))
+            })
+        })
     {
-        external_ids.push(ExternalId {
-            provider: "title".into(),
-            domain: EnumValue::from(to_proto_domain(media.domain)),
-            value: media.primary_title.clone(),
-            confidence: 1.0,
-            ..Default::default()
-        });
+        push_title_hint("english", &english.value);
     }
     CanonicalRef {
         canonical_id: media.canonical_id.to_string(),
-        domain: EnumValue::from(to_proto_domain(media.domain)),
+        domain,
         external_ids,
         ..Default::default()
     }

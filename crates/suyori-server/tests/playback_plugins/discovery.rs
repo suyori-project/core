@@ -6,7 +6,7 @@ fn hash() -> String {
     "ab".repeat(20)
 }
 
-pub(super) async fn search(peer: &Catalog) -> SearchByIdsResponse {
+pub(super) async fn search(peer: &Catalog, episode: u32) -> SearchByIdsResponse {
     let name = &peer.manifest.id;
     peer.log(&format!("search {name}"));
     if peer.mode() == "ranking" {
@@ -17,7 +17,9 @@ pub(super) async fn search(peer: &Catalog) -> SearchByIdsResponse {
             candidates: (0..50)
                 .map(|i| ReleaseCandidate {
                     candidate_id: format!("row-{i}"),
-                    title: format!("Example {name} {i} 240p H264 SDR AAC.mp4"),
+                    title: format!(
+                        "Test Pattern {name} E{episode:02} item{i} 240p H264 SDR AAC.mp4"
+                    ),
                     protocol: ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT.into(),
                     size_bytes: 200_000,
                     payload_uri: format!("{}/primary.mp4", peer.origin),
@@ -40,9 +42,9 @@ pub(super) async fn search(peer: &Catalog) -> SearchByIdsResponse {
         candidates: vec![ReleaseCandidate {
             candidate_id: format!("{name}-reference"),
             title: if first {
-                "Title".to_owned()
+                "Test Pattern".to_owned()
             } else {
-                "Title E01 240p H264 SDR AAC.mp4".to_owned()
+                format!("Test Pattern E{episode:02} 240p H264 SDR AAC.mp4")
             },
             indexer_name: name.clone(),
             protocol: ReleaseProtocol::RELEASE_PROTOCOL_BITTORRENT.into(),

@@ -173,10 +173,11 @@ fn key(state: &CoreState, refs: &Refs, search: &Search<'_>) -> Option<String> {
         refs.sizing,
         &refs.episode,
         &refs.search_title,
+        &refs.match_target,
     ))
     .ok()?;
     Some(format!(
-        "playback:discovery:v1:{}",
+        "playback:discovery:v2:{}",
         hex::encode(Sha256::digest(scope))
     ))
 }
@@ -401,8 +402,9 @@ plugins:
         let user_id = Uuid::now_v7();
         let profile = sample_profile(user_id, Uuid::now_v7());
         let (media, episodes) = sample_media_and_episodes();
-        let refs_ep1 = Refs::new(&media, Some(&episodes[0]), &episodes);
-        let refs_ep2 = Refs::new(&media, Some(&episodes[1]), &episodes);
+        let numbering = suyori_domain::media::numbering::Numbering::default();
+        let refs_ep1 = Refs::new(&media, Some(&episodes[0]), &episodes, &numbering);
+        let refs_ep2 = Refs::new(&media, Some(&episodes[1]), &episodes, &numbering);
 
         let webgpu_client = ClientCapabilities {
             platform: "web".into(),
@@ -494,6 +496,35 @@ plugins:
         )
         .unwrap();
         assert_ne!(webgpu_key, ep2_key);
+
+        // Changing persisted Numbering changes match_target and isolates discovery cache keys.
+        let shifted_numbering = suyori_domain::media::numbering::Numbering {
+            anchor: Some(suyori_domain::media::numbering::ProviderId::new(
+                "catalog_a",
+                "100",
+            )),
+            rules: vec![suyori_domain::media::numbering::EpisodeOffset {
+                plugin_id: "mapping_test".into(),
+                source: suyori_domain::media::numbering::ProviderId::new("catalog_a", "100"),
+                target: suyori_domain::media::numbering::ProviderId::new("guide_a", "200"),
+                target_season: Some(1),
+                start: 1,
+                end: Some(12),
+                offset: 12,
+            }],
+        };
+        let refs_shifted = Refs::new(&media, Some(&episodes[0]), &episodes, &shifted_numbering);
+        let shifted_key = key(
+            &state,
+            &refs_shifted,
+            &Search {
+                profile: &profile,
+                policy: &webgpu_policy,
+                bypass: false,
+            },
+        )
+        .unwrap();
+        assert_ne!(webgpu_key, shifted_key);
     }
 
     #[tokio::test]
@@ -795,7 +826,7 @@ plugins:
             release_first,
             candidates: vec![ReleaseCandidate {
                 candidate_id: "rel-01".into(),
-                title: "Coalesced Series E01 1080p H264 AAC.mp4".into(),
+                title: "Cache Scope Series E01 1080p H264 AAC.mp4".into(),
                 indexer_name: "mock_indexer".into(),
                 protocol: EnumValue::from(ReleaseProtocol::RELEASE_PROTOCOL_HTTP_DIRECT),
                 payload_uri: "https://origin.example.test/e01.mp4".into(),
@@ -904,7 +935,12 @@ plugins:
 
         let profile = sample_profile(Uuid::now_v7(), Uuid::now_v7());
         let (media, episodes) = sample_media_and_episodes();
-        let refs = Arc::new(Refs::new(&media, Some(&episodes[0]), &episodes));
+        let refs = Arc::new(Refs::new(
+            &media,
+            Some(&episodes[0]),
+            &episodes,
+            &suyori_domain::media::numbering::Numbering::default(),
+        ));
         let ctx = RequestContext::default();
         let policy_a = options::policy(&state, &ctx, &profile, &ClientCapabilities::default())
             .expect("policy a");
@@ -1025,7 +1061,12 @@ plugins:
 
         let profile = sample_profile(Uuid::now_v7(), Uuid::now_v7());
         let (media, episodes) = sample_media_and_episodes();
-        let refs = Arc::new(Refs::new(&media, Some(&episodes[0]), &episodes));
+        let refs = Arc::new(Refs::new(
+            &media,
+            Some(&episodes[0]),
+            &episodes,
+            &suyori_domain::media::numbering::Numbering::default(),
+        ));
         let ctx = RequestContext::default();
         let policy = options::policy(&state, &ctx, &profile, &ClientCapabilities::default())
             .expect("policy");
@@ -1135,7 +1176,12 @@ plugins:
 
         let profile = sample_profile(Uuid::now_v7(), Uuid::now_v7());
         let (media, episodes) = sample_media_and_episodes();
-        let refs = Arc::new(Refs::new(&media, Some(&episodes[0]), &episodes));
+        let refs = Arc::new(Refs::new(
+            &media,
+            Some(&episodes[0]),
+            &episodes,
+            &suyori_domain::media::numbering::Numbering::default(),
+        ));
         let ctx = RequestContext::default();
         let policy = options::policy(&state, &ctx, &profile, &ClientCapabilities::default())
             .expect("policy");

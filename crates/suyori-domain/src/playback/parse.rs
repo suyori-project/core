@@ -20,6 +20,7 @@ mod names;
 mod size;
 mod video;
 pub use audio::normalize_language;
+pub(super) use names::{parse_part, parse_season_number, strip_group};
 pub use size::EpisodeContext;
 
 /// Whether a Dolby Vision release explicitly advertises an HDR10 base layer.
@@ -78,10 +79,28 @@ pub struct ParsedRelease {
     pub is_season_pack: Option<bool>,
     /// Number of episodes explicitly present in an inclusive range.
     pub episode_count: Option<u32>,
-    /// An explicit single season number, if present.
+    /// An explicit single season number, or lower bound for a multi-season pack.
     pub season: Option<u32>,
+    /// Inclusive upper season bound for multi-season packs (e.g. `S01-S02`, `Seasons 1-2`).
+    #[serde(default)]
+    pub season_end: Option<u32>,
     /// A multi-season collection cannot use a single season's episode count.
     pub multi_season: bool,
+    /// Explicit part or cour number (e.g. `Part 2`, `Cour 2`, `Pt 2`).
+    #[serde(default)]
+    pub part: Option<u32>,
+    /// Parsed single-episode number when not a range or multi-episode pack.
+    #[serde(default)]
+    pub episode: Option<u32>,
+    /// Inclusive episode range (e.g. `01-11`, `01 ~ 11`, `E01-E12`, `S01E01-S01E11`).
+    #[serde(default)]
+    pub episode_range: Option<(u32, u32)>,
+    /// True for auxiliary or non-episode releases (`NCOP`, `NCED`, `OST`, `Trailer`, `PV`, etc.).
+    #[serde(default)]
+    pub is_auxiliary: bool,
+    /// True for special-only releases (`S00`, `Season 0`, `OVA`, `OAD`, `Special`, `SP01`, etc.).
+    #[serde(default)]
+    pub explicit_special: bool,
     /// Per-episode or film size, when known.
     pub per_episode_size_bytes: Option<u64>,
     /// Kilobits per second, advertised or estimated from size and runtime.
@@ -145,7 +164,16 @@ impl ParsedRelease {
         self.is_season_pack = self.is_season_pack.max(other.is_season_pack);
         self.multi_season |= other.multi_season;
         self.season = self.season.or(other.season);
+        self.season_end = self.season_end.or(other.season_end);
+        self.part = self.part.or(other.part);
+        self.episode = self.episode.or(other.episode);
+        self.episode_range = self.episode_range.or(other.episode_range);
         self.episode_count = self.episode_count.or(other.episode_count);
+        self.is_auxiliary |= other.is_auxiliary;
+        self.explicit_special |= other.explicit_special;
+        if self.multi_season || self.episode_range.is_some() || self.is_season_pack == Some(true) {
+            self.episode = None;
+        }
         self.per_episode_size_bytes = self
             .per_episode_size_bytes
             .max(other.per_episode_size_bytes);

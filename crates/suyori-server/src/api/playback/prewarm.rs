@@ -105,7 +105,8 @@ async fn prewarm(
     let episodes = state.store.list_episodes(media_id).await.ok()?;
     let next = following(&episodes, episode)?;
     let media = state.store.get_media(media_id).await.ok()??;
-    let refs = Refs::new(&media, Some(next), &episodes);
+    let numbering = state.store.numbering(media_id).await.unwrap_or_default();
+    let refs = Refs::new(&media, Some(next), &episodes, &numbering);
     let mut candidates = remote(state, &refs, &policy.ranking, true).await;
     super::inspection::hydrate(state, &profile, &refs, &policy.ranking, &mut candidates).await;
     let (ranked, _) = rank_candidates(

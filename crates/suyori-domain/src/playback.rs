@@ -2,6 +2,7 @@
 //! direct-play-first delivery mode negotiator with transparent `FallbackTrace` (ADR-0007).
 
 mod delivery;
+mod match_target;
 mod parse;
 mod policy;
 mod rank;
@@ -9,6 +10,9 @@ mod rank;
 pub use delivery::{
     delivery_policy_rejection, negotiate_delivery, negotiate_delivery_with_options,
     worker_can_video_transcode,
+};
+pub use match_target::{
+    EpisodeCoordinates, MatchTarget, derive_playback_coordinates, evaluate_release_match,
 };
 pub use parse::{
     DolbyVision, EpisodeContext, ParsedRelease, normalize_language, parse_release_title,
